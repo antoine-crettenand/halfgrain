@@ -1,0 +1,578 @@
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Mesh, Rect, Response, Sense, Stroke, StrokeKind,
+    TextureId, Ui, pos2, vec2,
+};
+use halfgrain::params::Rgb;
+use std::ops::RangeInclusive;
+
+pub(super) const LABEL: f32 = 110.0;
+
+pub(super) fn panel_scroll() -> egui::ScrollArea {
+    egui::ScrollArea::vertical()
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink(false)
+}
+
+pub(super) fn row_label(ui: &mut Ui, text: &str, width: f32) -> Response {
+    ui.allocate_ui_with_layout(
+        vec2(width, 20.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(text).sense(Sense::click()))
+        },
+    )
+    .inner
+}
+
+fn help(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "Pattern size" => "Changes the spacing of marks independently of the pixel grid.",
+        "Pixel size" => {
+            "Sets the pixel grid for every pattern. Lock it to keep the same grid when switching patterns."
+        }
+        "Angle" => "Turns the screen. In CMYK the four inks keep their angles to each other.",
+        "Depth" => {
+            "How far light and dark areas bend the pattern. Zero leaves it straight, and below zero bends it the other way."
+        }
+        "Ink bleed" => "Spreads the ink, as on absorbent paper. Dots grow and neighbours join up.",
+        "Spread" => {
+            "How strongly colours are mixed by dithering. Zero uses the nearest ink and gives flat areas. 80 and above mixes fully."
+        }
+        "Colours" => {
+            "How many inks to extract. Adding one splits a single colour and leaves the rest in place."
+        }
+        "Hue" => "Rotate source colours before dithering. Fixed palette inks stay unchanged.",
+        "Saturation" => {
+            "Adjust source colour intensity before dithering. At −100 the source is grey."
+        }
+        "Sharpen" => "Strengthens edges before dithering, so detail survives large cells.",
+        "Sharpen radius" => "Width of the edges that Sharpen works on.",
+        "Denoise / noise" => {
+            "Below zero smooths the picture. Above zero adds random grain, which breaks up regular texture."
+        }
+        "Blur" => "Softens the picture before dithering.",
+        _ => return None,
+    })
+}
+
+pub(super) fn slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    step: f64,
+    reset: f64,
+) {
+    slider_with_help(ui, (label, ""), help(label), value, range, step, reset);
+}
+
+fn slider_label(ui: &mut Ui, label: &str, help: Option<&str>, width: f32) -> Response {
+    row_label(ui, label, width).on_hover_ui(|ui| {
+        if let Some(text) = help {
+            ui.label(text);
+        }
+        ui.weak("Double-click to reset");
+    })
+}
+
+pub(super) fn slider_with_help(
+    ui: &mut Ui,
+    (label, suffix): (&str, &str),
+    help: Option<&str>,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    step: f64,
+    reset: f64,
+) {
+    ui.horizontal(|ui| {
+        let name = slider_label(ui, label, help, LABEL);
+        if name.double_clicked() {
+            *value = reset;
+        }
+        slider_body(ui, value, range, step, reset, suffix);
+    });
+}
+
+pub(super) fn pattern_slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    step: f64,
+    reset: f64,
+    locked: bool,
+) -> Response {
+    ui.horizontal(|ui| {
+        let width = LABEL - 22. - ui.spacing().item_spacing.x;
+        let name = slider_label(ui, label, help(label), width);
+        if name.double_clicked() {
+            *value = reset;
+        }
+        let (rect, r) = ui.allocate_exact_size(vec2(22., 22.), Sense::click());
+        let v = ui.visuals();
+        let ink = if locked {
+            v.selection.bg_fill
+        } else if r.hovered() || r.has_focus() {
+            v.strong_text_color()
+        } else {
+            v.weak_text_color().gamma_multiply(0.75)
+        };
+        if r.hovered() || r.has_focus() {
+            ui.painter().rect_filled(rect, 4., v.faint_bg_color);
+        }
+        let centre = rect.center();
+        let body = Rect::from_center_size(centre + vec2(0., 2.5), vec2(10., 7.));
+        let stroke = Stroke::new(1.3, ink);
+        let mut arc = vec![centre + vec2(-3., 0.)];
+        for i in 0..=10 {
+            let t = std::f32::consts::PI * i as f32 / 10.;
+            arc.push(centre + vec2(-3. * t.cos(), -3. - 3. * t.sin()));
+        }
+        if locked {
+            arc.push(centre + vec2(3., 0.));
+            ui.painter().rect_filled(body, 1.5, ink);
+        } else {
+            ui.painter()
+                .rect_stroke(body, 1.5, stroke, StrokeKind::Inside);
+        }
+        ui.painter().add(egui::Shape::line(arc, stroke));
+        let action = if locked { "Unlock" } else { "Lock" };
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::Button,
+                true,
+                locked,
+                format!("{action} {label}"),
+            )
+        });
+        let r = r
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if locked {
+                format!(
+                    "Unlock {label} to recall each pattern’s value.\nOption-click to unlock all."
+                )
+            } else {
+                format!("Keep {label} when switching patterns.\nOption-click to unlock all.")
+            });
+        slider_body(ui, value, range, step, reset, "");
+        r
+    })
+    .inner
+}
+
+pub(super) fn paint_heading(
+    ui: &Ui,
+    r: &Response,
+    title: &str,
+    detail: &str,
+    open: bool,
+    highlight: bool,
+    main: bool,
+) {
+    let rect = r.rect;
+    let v = ui.visuals();
+    let bright = r.hovered() || r.has_focus();
+    let colour = if r.has_focus() || highlight {
+        v.selection.bg_fill
+    } else if bright || main {
+        v.strong_text_color()
+    } else {
+        v.text_color()
+    };
+    let pen = ui.painter();
+    if bright {
+        pen.rect_filled(rect.expand2(vec2(4., 0.)), 3., v.faint_bg_color);
+    }
+    let middle = rect.center().y;
+    let origin = pos2(rect.left() + 6., middle);
+    let rotation = egui::emath::Rot2::from_angle(
+        ui.ctx().animate_bool_with_time(r.id, open, 0.09) * std::f32::consts::FRAC_PI_2,
+    );
+    let points = [vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)].map(|d| origin + rotation * d);
+    pen.add(egui::Shape::line(points.to_vec(), Stroke::new(1.5, colour)));
+    let title_rect = pen.text(
+        pos2(rect.left() + 18., middle),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(if main { 15. } else { 13. }),
+        colour,
+    );
+    let info = pen.layout_no_wrap(
+        detail.to_owned(),
+        egui::FontId::proportional(11.5),
+        v.weak_text_color(),
+    );
+    if title_rect.right() + 10. + info.size().x < rect.right() {
+        pen.galley(
+            pos2(rect.right() - info.size().x, middle - info.size().y / 2.),
+            info,
+            v.weak_text_color(),
+        );
+    }
+}
+
+pub(super) fn number(ui: &mut Ui, value: egui::DragValue<'_>, size: Option<[f32; 2]>) -> Response {
+    let value = value.update_while_editing(false);
+    let r = match size {
+        Some(size) => ui.add_sized(size, value),
+        None => ui.add(value),
+    };
+    if r.changed() && !r.dragged() {
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique("typed number"), true));
+    }
+    r
+}
+
+pub(super) fn take_typed(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("typed number")))
+        .is_some()
+}
+
+fn slider_body(
+    ui: &mut Ui,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    step: f64,
+    reset: f64,
+    suffix: &str,
+) {
+    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(40.0);
+    let opacity = ui.opacity();
+    ui.set_opacity(0.);
+    let r = ui.add(
+        egui::Slider::new(value, range.clone())
+            .step_by(step)
+            .show_value(false),
+    );
+    ui.set_opacity(opacity);
+    let track = r.rect.x_range().shrink(r.rect.height() / 2.5);
+    let pos = |v: f64| {
+        egui::remap_clamp(
+            v as f32,
+            *range.start() as f32..=*range.end() as f32,
+            track.min..=track.max,
+        )
+    };
+    let (x, zero, y) = (pos(*value), pos(reset), r.rect.center().y);
+    let v = ui.visuals();
+    let active = r.hovered() || r.dragged() || r.has_focus();
+    let pen = ui.painter();
+    let rail = if v.dark_mode {
+        Color32::from_gray(88)
+    } else {
+        Color32::from_gray(178)
+    };
+    let accent = v.selection.bg_fill;
+    pen.hline(track, y, Stroke::new(2., rail));
+    if *value != reset {
+        pen.hline(x.min(zero)..=x.max(zero), y, Stroke::new(2., accent));
+        pen.vline(
+            zero,
+            y - 3.5..=y + 3.5,
+            Stroke::new(1., v.weak_text_color()),
+        );
+    }
+    let centre = pos2(x, y);
+    pen.circle(
+        centre,
+        if active { 5.5 } else { 4.5 },
+        if active { accent } else { v.text_color() },
+        Stroke::new(1., v.panel_fill),
+    );
+    if r.has_focus() {
+        pen.circle_stroke(centre, 8., Stroke::new(1., accent));
+    }
+    let inactive = &mut ui.visuals_mut().widgets.inactive;
+    inactive.weak_bg_fill = Color32::TRANSPARENT;
+    inactive.bg_stroke = Stroke::NONE;
+    if *value != reset {
+        inactive.fg_stroke.color = accent;
+    }
+    number(
+        ui,
+        egui::DragValue::new(value)
+            .range(range)
+            .speed(step)
+            .suffix(suffix)
+            .max_decimals(if step == 0.25 || step < 0.1 { 2 } else { 1 }),
+        Some([54.0, 22.0]),
+    );
+}
+
+pub(super) fn int_slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut usize,
+    range: RangeInclusive<usize>,
+    reset: usize,
+) {
+    let mut v = *value as f64;
+    slider(
+        ui,
+        label,
+        &mut v,
+        *range.start() as f64..=*range.end() as f64,
+        1.0,
+        reset as f64,
+    );
+    *value = v.round() as usize;
+}
+
+pub(super) fn tonal_swatch(ui: &mut Ui, label: &str, colour: &mut Rgb) -> Response {
+    let swatch = ui
+        .scope(|ui| {
+            ui.spacing_mut().interact_size = vec2(24., 24.);
+            super::picker::button(ui, colour)
+        })
+        .inner;
+    let width = LABEL - swatch.rect.width() - ui.spacing().item_spacing.x;
+    swatch.on_hover_text(format!(
+        "Change {} · #{}",
+        label.to_lowercase(),
+        super::hex(*colour)
+    ));
+    row_label(ui, label, width)
+}
+
+pub(super) fn tonal_ink(ui: &mut Ui, label: &str, colour: &mut Rgb, amount: &mut f64) {
+    ui.horizontal(|ui| {
+        if tonal_swatch(ui, label, colour)
+            .on_hover_text("Ink amount · Double-click to restore 50")
+            .double_clicked()
+        {
+            *amount = 50.;
+        }
+        slider_body(ui, amount, 0.0..=100.0, 1.0, 50., "");
+    });
+}
+
+pub(super) fn ink(ui: &mut Ui, label: &str, colour: &mut Rgb, amount: &mut f64) {
+    ui.horizontal(|ui| {
+        super::picker::button(ui, colour);
+        let used = ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
+        row_label(ui, label, LABEL - used);
+        slider_body(ui, amount, 0.0..=100.0, 1.0, 50., "");
+    });
+}
+
+pub(super) fn segment<'a>(ui: &Ui, selected: bool, text: &'a str) -> egui::Button<'a> {
+    let button = egui::Button::new(text).frame_when_inactive(false);
+    if selected {
+        let v = ui.visuals();
+        button
+            .frame(true)
+            .fill(if v.dark_mode {
+                Color32::from_gray(76)
+            } else {
+                Color32::WHITE
+            })
+            .stroke(Stroke::new(
+                1.,
+                if v.dark_mode {
+                    Color32::from_gray(93)
+                } else {
+                    Color32::from_gray(190)
+                },
+            ))
+    } else {
+        button
+    }
+}
+
+pub(super) fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let w = (ui.available_width() - 2.0 * (options.len() - 1) as f32) / options.len() as f32;
+        for (v, text) in options {
+            if ui
+                .add_sized([w, 24.0], segment(ui, *value == *v, text))
+                .clicked()
+            {
+                *value = *v;
+            }
+        }
+    });
+}
+
+pub(super) fn ramp<const N: usize>(
+    ui: &mut Ui,
+    label: &str,
+    names: [&str; N],
+    values: [f64; N],
+    defaults: [f64; N],
+) -> [f64; N] {
+    let mut result = values;
+    let mut edit = None;
+    ui.horizontal(|ui| {
+        if ui
+            .add(egui::Label::new(label).sense(Sense::click()))
+            .on_hover_text("Double-click to restore the full range")
+            .double_clicked()
+        {
+            result = defaults;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            for i in (0..N).rev() {
+                let mut value = values[i];
+                let r = number(
+                    ui,
+                    egui::DragValue::new(&mut value)
+                        .range(0.0..=255.)
+                        .speed(1.)
+                        .max_decimals(0),
+                    Some([40., 21.]),
+                )
+                .on_hover_text(names[i]);
+                if r.changed() {
+                    edit = Some((i, value));
+                }
+            }
+        });
+    });
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::drag());
+    let track = rect.shrink2(vec2(7., 7.));
+    let id = ui.scope_id().with(label);
+    let start = if ui.input(|i| i.pointer.primary_down()) {
+        ui.data_mut(|d| *d.get_temp_mut_or(id, values))
+    } else {
+        ui.data_mut(|d| d.remove::<[f64; N]>(id));
+        values
+    };
+    let x_at = |v: f64| egui::lerp(track.x_range(), (v / 255.) as f32);
+    if r.dragged()
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        && let Some(pos) = r.interact_pointer_pos()
+    {
+        let distance = |i: usize| (x_at(start[i]) - origin.x).abs();
+        let i = (0..N)
+            .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+            .unwrap();
+        let offset = if distance(i) <= 6. {
+            origin.x - x_at(start[i])
+        } else {
+            0.
+        };
+        edit = Some((
+            i,
+            255. * f64::from((pos.x - offset - track.left()) / track.width()),
+        ));
+    }
+    r.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    if let Some((i, value)) = edit {
+        let last = N - 1;
+        let v = value.round().clamp(0., 255.);
+        if i == 0 {
+            result[0] = v.min((values[last] - 8.).max(0.));
+        } else if i == last {
+            result[last] = v.max((values[0] + 8.).min(255.));
+        }
+        if N == 3 {
+            let fraction = (start[1] - start[0]) / (start[2] - start[0]).max(1.);
+            let mid = if i == 1 {
+                v
+            } else {
+                (result[0] + fraction * (result[2] - result[0])).round()
+            };
+            result[1] = mid.clamp(result[0] + 3., result[2] - 3.);
+        }
+    }
+    let mut mesh = Mesh::default();
+    for (i, (x, c)) in [
+        (track.left(), Color32::BLACK),
+        (track.right(), Color32::WHITE),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mesh.colored_vertex(pos2(x, track.top()), c);
+        mesh.colored_vertex(pos2(x, track.bottom()), c);
+        if i == 1 {
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(1, 2, 3);
+        }
+    }
+    ui.painter().add(mesh);
+    for (i, &v) in result.iter().enumerate() {
+        let knob = Rect::from_center_size(pos2(x_at(v), rect.center().y), vec2(9., 16.));
+        let fill = Color32::from_gray((255 * i / (N - 1)) as u8);
+        ui.painter().rect(
+            knob,
+            CornerRadius::same(2),
+            fill,
+            Stroke::new(
+                1.0,
+                if i == 0 {
+                    Color32::WHITE
+                } else {
+                    Color32::from_gray(95)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    result
+}
+
+pub(super) fn tile(
+    ui: &mut Ui,
+    image: Option<TextureId>,
+    label: &str,
+    chosen: bool,
+    side: f32,
+) -> Response {
+    let height = (side * 0.58).round();
+    let (rect, r) = ui.allocate_exact_size(vec2(side, height + 21.0), Sense::click());
+    let pic = Rect::from_min_size(rect.min, vec2(side, height));
+    let p = ui.painter();
+    match image {
+        Some(t) => {
+            p.image(
+                t,
+                pic,
+                Rect::from_min_max(pos2(0.0, 0.21), pos2(1.0, 0.79)),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            p.rect_filled(pic, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
+        }
+    }
+    let accent = ui.visuals().selection.bg_fill;
+    if chosen || r.hovered() || r.has_focus() {
+        let w = if chosen { 2.0 } else { 1.0 };
+        p.rect_stroke(
+            pic,
+            CornerRadius::ZERO,
+            Stroke::new(
+                w,
+                if chosen || r.has_focus() {
+                    accent
+                } else {
+                    ui.visuals().weak_text_color()
+                },
+            ),
+            StrokeKind::Outside,
+        );
+    }
+    let text = if chosen {
+        accent
+    } else {
+        ui.visuals().text_color()
+    };
+    let font = FontId::proportional(11.5);
+    let width = p
+        .layout_no_wrap(label.to_owned(), font.clone(), text)
+        .size()
+        .x;
+    p.with_clip_rect(rect).text(
+        pos2(rect.left(), rect.bottom() - 1.),
+        Align2::LEFT_BOTTOM,
+        label,
+        FontId::proportional((11.5 * rect.width() / width).clamp(10., 11.5)),
+        text,
+    );
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, label));
+    r
+}

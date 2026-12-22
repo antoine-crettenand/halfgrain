@@ -1,0 +1,318 @@
+use super::{Format, FrameRaster, Process, Timeline, VideoReader, ffmpeg};
+use crate::{
+    engine::{self, RenderedFrame, Source},
+    files::{self, Result},
+    params::Params,
+};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+    process::Stdio,
+};
+
+struct Sequence<'a> {
+    timeline: &'a Timeline,
+    src: &'a Source,
+    base: &'a Params,
+    raster: FrameRaster,
+    progress: &'a mut dyn FnMut(usize),
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Timeline {
+    pub fn export_until(
+        &self,
+        src: &Source,
+        base: &Params,
+        dest: &Path,
+        mut progress: impl FnMut(usize),
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        self.validate()?;
+        if cancelled() {
+            return Err("Export cancelled".into());
+        }
+        if dest.exists() {
+            return Err("Choose a new file or sequence folder".into());
+        }
+        let raster = self.raster(src, base)?;
+
+        if let Some(ext) = self.format.extension()
+            && !dest
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+        {
+            return Err(format!("Use a .{ext} destination for {}", self.format.label()).into());
+        }
+        let shared;
+        let base = match self.sequence_palette_until(src, base, &cancelled)? {
+            Some(inks) => {
+                shared = Params {
+                    palette: Some(inks),
+                    ..base.clone()
+                };
+                &shared
+            }
+            None => base,
+        };
+        if cancelled() {
+            return Err("Export cancelled".into());
+        }
+
+        let mut sequence = Sequence {
+            timeline: self,
+            src,
+            base,
+            raster,
+            progress: &mut progress,
+            cancelled: &cancelled,
+        };
+        let staged = match self.format {
+            Format::Frames => return sequence.pngs(dest),
+            Format::Gif => files::stage(dest, |file| sequence.gif(file))?,
+            Format::Webp => files::stage(dest, |file| sequence.webp(file))?,
+            Format::Mp4 => files::stage(dest, |file| sequence.movie(file, MP4))?,
+            Format::ProRes => files::stage(dest, |file| sequence.movie(file, PRO_RES))?,
+        };
+        if cancelled() {
+            return Err("Export cancelled".into());
+        }
+        files::publish(vec![staged])?;
+        Ok(())
+    }
+}
+
+impl Sequence<'_> {
+    fn render(&mut self, mut write: impl FnMut(usize, RenderedFrame) -> Result<()>) -> Result<()> {
+        let src = self.src;
+        let timeline = self.timeline;
+        let mut decoder = timeline
+            .clip
+            .as_ref()
+            .map(|clip| {
+                VideoReader::open(
+                    &clip.path,
+                    src.size(),
+                    timeline.fps,
+                    clip.start(timeline.fps),
+                    timeline.frames,
+                )
+            })
+            .transpose()?;
+        let mut bytes = Vec::new();
+        let mut memory = engine::Memory::default();
+        let mut renderer = engine::RenderContext::default();
+        for frame in 0..timeline.frames {
+            if (self.cancelled)() {
+                return Err("Export cancelled".into());
+            }
+            (self.progress)(frame);
+            let decoded;
+            let input = if let Some(dec) = &mut decoder {
+                dec.read(&mut bytes)?;
+                decoded = Source::new(src.width, src.height, src.width, src.height, &bytes);
+                &decoded
+            } else {
+                src
+            };
+            let p = timeline.sample(self.base, frame);
+            let out = self.raster.output(input, &p);
+            let image = renderer.render(
+                engine::RenderRequest::production(input, &p, out)
+                    .temporal(timeline.smoothing / 100., &mut memory),
+            )?;
+
+            write(frame, image)?;
+        }
+        if let Some(dec) = &mut decoder {
+            dec.finish()?;
+        }
+        if (self.cancelled)() {
+            return Err("Export cancelled".into());
+        }
+        Ok(())
+    }
+
+    fn rgba(&mut self, mut write: impl FnMut(usize, Vec<u8>) -> Result<()>) -> Result<()> {
+        self.render(|frame, image| {
+            write(
+                frame,
+                image.px.into_iter().flat_map(u32::to_le_bytes).collect(),
+            )
+        })
+    }
+
+    fn pngs(&mut self, dest: &Path) -> Result<()> {
+        std::fs::create_dir(dest)?;
+        let mut pending = Vec::new();
+        let result = self
+            .render(|frame, image| {
+                let path = dest.join(format!("{:06}.png", frame + 1));
+                pending.push(files::stage_rendered(&image, &path, true)?);
+                Ok(())
+            })
+            .and_then(|()| files::publish(pending).map(|_| ()));
+        if result.is_err() {
+            let _ = std::fs::remove_dir(dest);
+        }
+        result
+    }
+
+    fn gif(&mut self, file: &mut BufWriter<File>) -> Result<()> {
+        let (w, h) = self.raster.size;
+        let (width, height) = (w as u32, h as u32);
+        let fps = self.timeline.fps;
+        use image::codecs::gif::{GifEncoder, Repeat};
+        if fps > 100 {
+            return Err("GIF supports up to 100 fps".into());
+        }
+        let mut encoder = GifEncoder::new_with_speed(file, 10);
+        encoder.set_repeat(Repeat::Infinite)?;
+        self.rgba(|n, bytes| {
+            let img =
+                image::RgbaImage::from_raw(width, height, bytes).ok_or("Invalid frame size")?;
+            encoder.encode_frame(image::Frame::from_parts(
+                img,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(10 * delay(n, 100, fps), 1),
+            ))?;
+            Ok(())
+        })
+    }
+
+    fn webp(&mut self, file: &mut BufWriter<File>) -> Result<()> {
+        let (w, h) = self.raster.size;
+        let (width, height) = (w as u32, h as u32);
+        let fps = self.timeline.fps;
+        use image::ImageEncoder;
+        use std::io::{Seek, SeekFrom};
+        file.write_all(b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0")?;
+        let dimensions = [
+            (width - 1).to_le_bytes()[..3].to_vec(),
+            (height - 1).to_le_bytes()[..3].to_vec(),
+        ]
+        .concat();
+        file.write_all(&dimensions)?;
+        file.write_all(b"ANIM\x06\0\0\0\0\0\0\0\0\0")?;
+        self.rgba(|n, bytes| {
+            let mut still = Vec::new();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut still).write_image(
+                &bytes,
+                width,
+                height,
+                image::ExtendedColorType::Rgba8,
+            )?;
+            if still.get(12..16) != Some(b"VP8L") {
+                return Err("Expected lossless WebP".into());
+            }
+            let chunk = &still[12..];
+            file.write_all(b"ANMF")?;
+            file.write_all(&(16 + chunk.len() as u32).to_le_bytes())?;
+            file.write_all(&[0; 6])?;
+            file.write_all(&dimensions)?;
+            file.write_all(&delay(n, 1000, fps).to_le_bytes()[..3])?;
+            file.write_all(&[2])?;
+            file.write_all(chunk)?;
+            if file.stream_position()? > u32::MAX as u64 {
+                return Err("Animated WebP exceeds 4 GB".into());
+            }
+            Ok(())
+        })?;
+        let size = file.stream_position()? as u32 - 8;
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&size.to_le_bytes())?;
+
+        Ok(())
+    }
+
+    fn movie(&mut self, file: &mut BufWriter<File>, options: &[&str]) -> Result<()> {
+        let (w, h) = self.raster.size;
+        let timeline = self.timeline;
+        let mut cmd = ffmpeg();
+        cmd.args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{w}x{h}"),
+            "-r",
+            &timeline.fps.to_string(),
+            "-i",
+            "pipe:0",
+        ]);
+        if let Some(clip) = &timeline.clip {
+            let first = clip.start(timeline.fps);
+            cmd.args(["-ss", &format!("{:.9}", first as f64 / timeline.fps as f64)])
+                .arg("-i")
+                .arg(&clip.path)
+                .args([
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a:0?",
+                    "-c:a",
+                    "aac",
+                    "-t",
+                    &format!("{:.9}", timeline.frames as f64 / timeline.fps as f64),
+                ]);
+        }
+        let mut enc = Process(
+            cmd.args(options)
+                .arg("pipe:1")
+                .stdin(Stdio::piped())
+                .stdout(file.get_ref().try_clone()?)
+                .spawn()?,
+        );
+        {
+            let mut input = std::io::BufWriter::new(enc.0.stdin.take().unwrap());
+            self.rgba(|_, bytes| {
+                input.write_all(&bytes)?;
+                Ok(())
+            })?;
+            input.flush()?;
+        }
+        if !enc.0.wait()?.success() {
+            return Err("FFmpeg encoding failed".into());
+        }
+        Ok(())
+    }
+}
+
+fn delay(n: usize, rate: usize, fps: usize) -> u32 {
+    let tick = |i: usize| (i * rate + fps / 2) / fps;
+    (tick(n + 1) - tick(n)) as u32
+}
+
+const MP4: &[&str] = &[
+    "-vf",
+    "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "16",
+    "-tune",
+    "grain",
+    "-pix_fmt",
+    "yuv420p",
+    "-movflags",
+    "frag_keyframe+empty_moov",
+    "-f",
+    "mp4",
+];
+const PRO_RES: &[&str] = &[
+    "-c:v",
+    "prores_ks",
+    "-profile:v",
+    "4",
+    "-pix_fmt",
+    "yuva444p10le",
+    "-movflags",
+    "frag_keyframe+empty_moov",
+    "-f",
+    "mov",
+];

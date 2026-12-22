@@ -1,0 +1,12 @@
+/target/
+/mutants.out*/
+*.profraw
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+Cargo.lock
+assets/
+/tests/
+.metrics/

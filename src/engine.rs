@@ -1,0 +1,985 @@
+use crate::params::*;
+use rayon::prelude::*;
+mod beam;
+mod composition;
+mod diffusion;
+pub mod effects;
+mod filters;
+mod glyph;
+mod palette;
+mod patterns;
+mod pipeline;
+mod plan;
+#[cfg(test)]
+mod preview_tests;
+pub mod print;
+mod screens;
+pub mod temporal;
+mod threshold;
+use filters::{blur, encoded, filter_channel, linear, weighted_filter};
+use palette::PaletteMatcher;
+pub(crate) use palette::{Clusters, mix_oklab};
+pub use palette::{extract_palette, gamut_map, oklch};
+use patterns::{Field, Kernel, halftone, kernel, matrix};
+pub(crate) use plan::MAX_PIXELS;
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+pub use pipeline::{RenderContext, RenderRequest};
+pub use plan::{
+    Layout, Quality, dither_grid, dot_spacing, layout, native_available, pixels_hide_pattern,
+};
+use plan::{RenderPlan, cell_step, period};
+use threshold::{Tones, binary_mark, grain};
+
+type Plane = Vec<f32>;
+
+fn lum(r: f64, g: f64, b: f64) -> f64 {
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+pub(crate) fn pack(c: [f64; 3]) -> u32 {
+    let b = |v: f64| v.round().clamp(0.0, 255.0) as u32;
+    0xff00_0000 | b(c[2]) << 16 | b(c[1]) << 8 | b(c[0])
+}
+pub fn unpack(p: u32) -> Rgb {
+    [p as u8, (p >> 8) as u8, (p >> 16) as u8]
+}
+fn to_f64(c: Rgb) -> [f64; 3] {
+    c.map(f64::from)
+}
+fn pack_lum(p: u32) -> f64 {
+    let [r, g, b] = to_f64(unpack(p));
+    lum(r, g, b)
+}
+fn hash(x: i64, y: i64) -> f64 {
+    let h = (x as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((y as u32).wrapping_mul(668_265_263));
+    let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    f64::from(h ^ (h >> 16)) / 4_294_967_296.0
+}
+fn fract(v: f64) -> f64 {
+    v - v.floor()
+}
+
+pub struct Source {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) rgb: [Plane; 3],
+    pub(crate) alpha: Option<Plane>,
+}
+
+pub(crate) const BASE_SIDE: usize = 1600;
+
+impl Source {
+    pub fn new(width: usize, height: usize, w: usize, h: usize, rgba: &[u8]) -> Self {
+        assert_eq!(rgba.len(), w * h * 4);
+        let plane = |c: usize| {
+            rgba.iter()
+                .skip(c)
+                .step_by(4)
+                .map(|&v| f32::from(v))
+                .collect::<Plane>()
+        };
+        let alpha = rgba
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .any(|&a| a < 255)
+            .then(|| plane(3).iter().map(|v| v / 255.0).collect());
+        Self {
+            width,
+            height,
+            w,
+            h,
+            rgb: [plane(0), plane(1), plane(2)],
+            alpha,
+        }
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    pub fn raster_size(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+
+    pub fn has_alpha(&self) -> bool {
+        self.alpha.is_some()
+    }
+
+    #[inline]
+    pub fn rgb_at(&self, x: usize, y: usize) -> [f32; 3] {
+        assert!(x < self.w && y < self.h);
+        self.rgb.each_ref().map(|plane| plane[y * self.w + x])
+    }
+
+    #[inline]
+    pub fn rgba8(&self, x: usize, y: usize) -> [u8; 4] {
+        let [r, g, b] = self.rgb_at(x, y).map(|v| v.round() as u8);
+        let a = self
+            .alpha
+            .as_ref()
+            .map_or(255, |a| (a[y * self.w + x] * 255.).round() as u8);
+        [r, g, b, a]
+    }
+
+    fn unit(&self) -> f64 {
+        (self.width.max(self.height) as f64 / BASE_SIDE as f64).max(1.0)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Adjusted {
+    w: usize,
+    h: usize,
+    rgb: [Plane; 3],
+    y: Plane,
+    alpha: Option<Plane>,
+}
+
+impl Adjusted {
+    fn sample(&self, p: &[f32], fx: f64, fy: f64) -> f64 {
+        sample(p, self.w, self.h, fx, fy, self.alpha.as_deref())
+    }
+}
+
+fn sample(p: &[f32], w: usize, h: usize, fx: f64, fy: f64, alpha: Option<&[f32]>) -> f64 {
+    let axis = |x: f64, n: usize| {
+        let v = (x - 0.5).clamp(0., (n - 1) as f64);
+        let i = v as usize;
+        [(i, 1. - v.fract()), ((i + 1).min(n - 1), v.fract())]
+    };
+    let (mut sum, mut weight) = (0., 0.);
+    for (y, dy) in axis(fy, h) {
+        for (x, dx) in axis(fx, w) {
+            let i = y * w + x;
+            let k = dx * dy * alpha.map_or(1., |a| f64::from(a[i]));
+            sum += f64::from(p[i]) * k;
+            weight += k;
+        }
+    }
+    if weight > 0. { sum / weight } else { 0. }
+}
+
+fn image_transform(p: &Params) -> impl Fn([f32; 3]) -> [f64; 3] {
+    let span = (p.white - p.black).max(1.);
+    let gamma = if (p.black, p.mid, p.white) == (0., 128., 255.) {
+        1.
+    } else {
+        0.5f64.ln() / ((p.mid - p.black) / span).clamp(0.02, 0.98).ln()
+    };
+    let level = move |v: f32| {
+        let t = ((f64::from(v) - p.black) / span).clamp(0., 1.);
+        let t = if gamma == 1. { t } else { t.powf(gamma) };
+        let v = p.out_low + t * (p.out_high - p.out_low);
+        if p.invert { 255. - v } else { v }
+    };
+
+    let colour = p.mode != Mode::Tonal;
+    let (sin, cos) = (p.hue * PI / 180.0).sin_cos();
+    let sat = 1.0 + p.saturation / 100.0;
+    move |[r, g, b]| {
+        let mut c = [level(r), level(g), level(b)];
+        if colour && (p.hue != 0. || p.saturation != 0.) {
+            let [r, g, b] = c;
+            let y = lum(r, g, b);
+            let (ci, cq) = (
+                0.596 * r - 0.274 * g - 0.322 * b,
+                0.211 * r - 0.523 * g + 0.312 * b,
+            );
+            let (i2, q2) = ((ci * cos - cq * sin) * sat, (ci * sin + cq * cos) * sat);
+            c = [
+                y + 0.956 * i2 + 0.621 * q2,
+                y - 0.272 * i2 - 0.647 * q2,
+                y - 1.106 * i2 + 1.703 * q2,
+            ];
+        }
+        c.map(|v| v.clamp(0.0, 255.0))
+    }
+}
+
+pub(crate) fn adjust(src: &Source, p: &Params) -> Adjusted {
+    let (w, h) = (src.w, src.h);
+    let rows = (4_000_000 / w).max(1);
+    let mut rgb = std::array::from_fn(|k| filter_channel(src, p, k, rows));
+    let transform = image_transform(p);
+    let [red, green, blue] = &mut rgb;
+    let y = red
+        .par_iter_mut()
+        .zip(green)
+        .zip(blue)
+        .map(|((r, g), b)| {
+            let c = transform([*r, *g, *b]);
+            [*r, *g, *b] = c.map(|v| v as f32);
+            lum(c[0], c[1], c[2]) as f32
+        })
+        .collect();
+    let mut adj = Adjusted {
+        w,
+        h,
+        rgb,
+        y,
+        alpha: src.alpha.clone(),
+    };
+    if p.effects.iter().any(|e| e.before && e.active()) {
+        let [r, g, b] = &mut adj.rgb;
+        let mut layer = effects::Layer {
+            w,
+            h,
+            planes: vec![r, g, b],
+        };
+        if let Some(a) = &mut adj.alpha {
+            layer.planes.push(a);
+        }
+        effects::apply(&p.effects, true, &mut layer);
+        let [r, g, b] = &adj.rgb;
+        adj.y = (0..w * h)
+            .into_par_iter()
+            .map(|i| lum(f64::from(r[i]), f64::from(g[i]), f64::from(b[i])) as f32)
+            .collect();
+    }
+    adj
+}
+
+fn resample(p: &[f32], w: usize, h: usize, gw: usize, gh: usize, sx: f64, sy: f64) -> Plane {
+    if sx == 1.0 && sy == 1.0 && gw == w && gh == h {
+        return p.to_vec();
+    }
+    let spans = |n: usize, count: usize, scale: f64| {
+        (0..count)
+            .map(|i| {
+                let a = (i as f64 * scale).min(n as f64);
+                let b = ((i + 1) as f64 * scale).min(n as f64);
+                (a, b, a as usize..b.ceil() as usize)
+            })
+            .collect::<Vec<_>>()
+    };
+    let xs = spans(w, gw, sx);
+    let ys = spans(h, gh, sy);
+    let mut out = vec![0.; gw * gh];
+    out.par_chunks_mut(gw)
+        .zip(ys)
+        .for_each(|(row, (top, bottom, yr))| {
+            for (v, (left, right, xr)) in row.iter_mut().zip(&xs) {
+                let mut sum = 0.;
+                for y in yr.clone() {
+                    let dy = bottom.min((y + 1) as f64) - top.max(y as f64);
+                    for x in xr.clone() {
+                        let dx = right.min((x + 1) as f64) - left.max(x as f64);
+                        sum += dx * dy * f64::from(p[y * w + x]);
+                    }
+                }
+                *v = (sum / ((right - left) * (bottom - top)).max(f64::EPSILON)) as f32;
+            }
+        });
+    out
+}
+
+fn resize(p: &[f32], (w, h): (usize, usize), (gw, gh): (usize, usize)) -> Plane {
+    resample(p, w, h, gw, gh, w as f64 / gw as f64, h as f64 / gh as f64)
+}
+
+pub(crate) const CMYK_INK: [[f64; 3]; 4] = [
+    [0., 160., 220.],
+    [228., 20., 120.],
+    [255., 228., 20.],
+    [28., 26., 30.],
+];
+pub(crate) const PLATE_NAMES: [&str; 4] = ["cyan", "magenta", "yellow", "black"];
+
+fn ink_tone(v: f64, p: &Params) -> f64 {
+    if p.inks != 1 || p.highlights_amount == 50. {
+        return v;
+    }
+    let dark = pack_lum(pack(to_f64(p.background))) <= 127.;
+    let coverage = if dark { v } else { 255. - v };
+    let density = p.highlights_amount / 50.;
+    let mapped = (coverage * density).min(255.);
+    if dark { mapped } else { 255. - mapped }
+}
+
+fn to_cmyk([r, g, b]: [f64; 3]) -> [f64; 4] {
+    let k0 = 255.0 - r.max(g).max(b);
+    let k = k0 * (k0 / 255.);
+    let d = if k == 255.0 { 1.0 } else { 255.0 - k };
+    let ink = |v: f64| ((255.0 - v - k) / d * 255.0).clamp(0.0, 255.0);
+    [ink(r), ink(g), ink(b), k]
+}
+
+enum System {
+    Tonal {
+        colours: Vec<u32>,
+        nodes: Vec<f64>,
+    },
+    Rgb {
+        nodes: Vec<f64>,
+    },
+    Cmyk {
+        mixes: [u32; 16],
+    },
+    Palette {
+        match_to: Vec<[f64; 3]>,
+        print: Vec<u32>,
+        lut: PaletteMatcher,
+    },
+}
+
+impl System {
+    fn lighten(&self, a: u32, b: u32, add: bool) -> u32 {
+        match self {
+            Self::Tonal { colours, .. } => {
+                let index = |v| colours.iter().position(|&c| c == v);
+                match (index(a), index(b)) {
+                    (Some(i), Some(j)) => {
+                        colours[if add {
+                            (i + j).min(colours.len() - 1)
+                        } else {
+                            i.max(j)
+                        }]
+                    }
+                    _ => a,
+                }
+            }
+            Self::Rgb { .. } => {
+                let (a, b) = (unpack(a), unpack(b));
+                pack(std::array::from_fn(|k| {
+                    f64::from(if add {
+                        a[k].saturating_add(b[k])
+                    } else {
+                        a[k].max(b[k])
+                    })
+                }))
+            }
+            Self::Palette { .. } => {
+                if pack_lum(b) > pack_lum(a) {
+                    b
+                } else {
+                    a
+                }
+            }
+            Self::Cmyk { .. } => a & b,
+        }
+    }
+
+    fn nodes(&self) -> &[f64] {
+        match self {
+            System::Tonal { nodes, .. } | System::Rgb { nodes } => nodes,
+            System::Cmyk { .. } => &[0.0, 255.0],
+            System::Palette { .. } => &[],
+        }
+    }
+    fn channels(&self) -> usize {
+        match self {
+            System::Tonal { .. } => 1,
+            System::Cmyk { .. } => 4,
+            _ => 3,
+        }
+    }
+    fn compose(&self, ix: &[usize; 4]) -> u32 {
+        match self {
+            System::Tonal { colours, .. } => colours[ix[0]],
+            System::Rgb { nodes } => pack([nodes[ix[0]], nodes[ix[1]], nodes[ix[2]]]),
+            System::Cmyk { .. } => 16 | (ix[0] | ix[1] << 1 | ix[2] << 2 | ix[3] << 3) as u32,
+            System::Palette { print, .. } => print[ix[0]],
+        }
+    }
+}
+
+fn system(adj: &Adjusted, p: &Params, shaped: bool) -> (System, u32, Option<Vec<Swatch>>) {
+    match p.mode {
+        Mode::Tonal => {
+            let (sys, paper) = tonal_system(p);
+            (sys, paper, None)
+        }
+        Mode::Rgb => {
+            let n = p.levels.clamp(2, 6);
+            let nodes = (0..n).map(|i| 255.0 * i as f64 / (n - 1) as f64).collect();
+            (System::Rgb { nodes }, pack([0.0; 3]), None)
+        }
+        Mode::Cmyk => {
+            let mixes = std::array::from_fn(|m| overprint(m, p.knockout));
+            (System::Cmyk { mixes }, 16, None)
+        }
+        Mode::Indexed => {
+            let swatches = match &p.palette {
+                Some(fixed) => fixed.clone(),
+                None => Clusters::new(adj).swatches(p),
+            };
+            let (sys, darkest) = palette_system(&swatches, shaped);
+            (sys, darkest, Some(swatches))
+        }
+    }
+}
+
+fn tonal_system(p: &Params) -> (System, u32) {
+    let bg = to_f64(p.background);
+    let paper = (if p.knockout { 0 } else { pack(bg) }, 1.0);
+    let ink = |c: Rgb, w: f64| (pack(to_f64(c)), (w / 50.0).max(0.04));
+    let (s, m, h) = (
+        ink(p.shadows, p.shadows_amount),
+        ink(p.midtones, p.midtones_amount),
+        ink(p.highlights, p.highlights_amount),
+    );
+    let mut list = match p.inks {
+        1 => vec![h],
+        2 => vec![s, h],
+        _ => vec![s, m, h],
+    };
+    if lum(bg[0], bg[1], bg[2]) > 127.0 {
+        list.push(paper)
+    } else {
+        list.insert(0, paper)
+    }
+    let mut pos = vec![0.0];
+    for i in 1..list.len() {
+        pos.push(pos[i - 1] + (list[i - 1].1 + list[i].1) / 2.0);
+    }
+    let top = pos[pos.len() - 1];
+    let sys = System::Tonal {
+        colours: list.iter().map(|e| e.0).collect(),
+        nodes: pos.iter().map(|v| v / top * 255.0).collect(),
+    };
+    (sys, paper.0)
+}
+
+fn overprint(mask: usize, knockout: bool) -> u32 {
+    if knockout && mask == 0 {
+        return 0;
+    }
+    let mut c = [255.0, 253.0, 248.0];
+    for (_, ink) in CMYK_INK
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask >> i & 1 == 1)
+    {
+        c = std::array::from_fn(|j| c[j] * ink[j] / 255.0);
+    }
+    pack(c)
+}
+
+const PAPER_TAG: u32 = 1 << 24;
+
+fn palette_system(swatches: &[Swatch], shaped: bool) -> (System, u32) {
+    let mut active: Vec<&Swatch> = swatches.iter().filter(|s| !s.off).collect();
+    if active.is_empty() {
+        active = swatches.iter().collect();
+    }
+    let match_to: Vec<_> = active.iter().map(|s| to_f64(s.source)).collect();
+    let mut print: Vec<u32> = active.iter().map(|s| pack(to_f64(s.print))).collect();
+    let darkest = match_to
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| lum(a[0], a[1], a[2]).total_cmp(&lum(b[0], b[1], b[2])))
+        .map_or(0, |(i, _)| {
+            if shaped {
+                print[i] &= !PAPER_TAG;
+            }
+            print[i]
+        });
+    let lut = PaletteMatcher::new(&match_to);
+    let sys = System::Palette {
+        match_to,
+        print,
+        lut,
+    };
+    (sys, darkest)
+}
+
+struct Rendered {
+    px: Vec<u32>,
+    w: usize,
+    h: usize,
+    step: usize,
+    fine: bool,
+    paper: u32,
+    palette: Option<Vec<Swatch>>,
+    cmyk: Option<[u32; 16]>,
+}
+
+#[derive(Clone, Copy)]
+struct Grid {
+    w: usize,
+    h: usize,
+    kx: f64,
+    ky: f64,
+}
+
+impl Grid {
+    fn new(src: &Source, p: &Params, target: (usize, usize), limit: f64) -> (Self, f64) {
+        if !p.draws_cells() {
+            let (tw, th) = (target.0 as f64, target.1 as f64);
+            let f = (limit / (tw * th)).sqrt().min(1.);
+            let w = (tw * f).round().max(1.) as usize;
+            let h = (th * f).round().max(1.) as usize;
+            let (kx, ky) = (
+                src.w.min(target.0) as f64 / w as f64,
+                src.h.min(target.1) as f64 / h as f64,
+            );
+            (Self { w, h, kx, ky }, src.width as f64 / w as f64)
+        } else {
+            let cell = cell_step(src, p);
+            let step = cell as f64;
+            let grid = Self {
+                w: src.width.div_ceil(cell),
+                h: src.height.div_ceil(cell),
+                kx: src.w as f64 / src.width as f64 * step,
+                ky: src.h as f64 / src.height as f64 * step,
+            };
+            (grid, step)
+        }
+    }
+    fn centre(&self, x: usize, y: usize) -> (f64, f64) {
+        ((x as f64 + 0.5) * self.kx, (y as f64 + 0.5) * self.ky)
+    }
+    fn average(&self, adj: &Adjusted, plane: &[f32]) -> Plane {
+        resample(plane, adj.w, adj.h, self.w, self.h, self.kx, self.ky)
+    }
+    fn picture(&self, adj: &Adjusted, mode: Mode) -> Adjusted {
+        let alpha = adj.alpha.as_ref().map(|a| self.average(adj, a));
+        let channel = |c: &Plane| {
+            let (Some(a), Some(averaged)) = (&adj.alpha, &alpha) else {
+                return self.average(adj, c);
+            };
+            let weighted: Plane = c.iter().zip(a).map(|(v, k)| v * k).collect();
+            let mut out = self.average(adj, &weighted);
+            filters::unpremultiply(&mut out, averaged);
+            out
+        };
+        Adjusted {
+            w: self.w,
+            h: self.h,
+            rgb: if mode == Mode::Tonal {
+                Default::default()
+            } else {
+                adj.rgb.each_ref().map(channel)
+            },
+            y: channel(&adj.y),
+            alpha,
+        }
+    }
+    fn average_colour(&self, adj: &Adjusted, plane: &[f32]) -> Plane {
+        weighted_filter(plane, adj.alpha.as_deref(), |q| self.average(adj, q))
+    }
+}
+
+fn reduce(adj: &Adjusted, target: (usize, usize)) -> Adjusted {
+    let (w, h) = (adj.w.min(target.0), adj.h.min(target.1));
+    let resize = |v: &[f32]| resize(v, (adj.w, adj.h), (w, h));
+    let channel = |v: &[f32]| weighted_filter(v, adj.alpha.as_deref(), resize);
+    Adjusted {
+        w,
+        h,
+        rgb: std::array::from_fn(|i| channel(&adj.rgb[i])),
+        y: channel(&adj.y),
+        alpha: adj.alpha.as_deref().map(resize),
+    }
+}
+
+fn soft_tone(adj: &Adjusted, p: &Params, width: f64, period: f64) -> Plane {
+    let smoothing = if p.algorithm.group() == Group::Modulation {
+        p.shape.smoothing / 100.
+    } else {
+        1.
+    };
+    let sigma = (adj.w as f64 / width * period * 0.8 * smoothing).max(1.);
+    weighted_filter(&adj.y, adj.alpha.as_deref(), |q| {
+        blur(q, adj.w, adj.h, sigma)
+    })
+}
+
+fn plate_angles(p: &Params) -> [f64; 4] {
+    let s = &p.shape;
+    match p.mode {
+        _ if p.algorithm.has_centre() => [0.; 4],
+        Mode::Cmyk => [s.angle_c, s.angle_m, s.angle_y, s.angle_k],
+        Mode::Rgb => [15., 75., 45., 0.],
+        _ => [0.; 4],
+    }
+}
+
+fn dither(
+    src: &Source,
+    adj: &Adjusted,
+    p: &Params,
+    plan: &RenderPlan,
+    previous: Option<(&Cells, f64)>,
+) -> Rendered {
+    let (mut grid, step) = (plan.grid, plan.step);
+    let (target, cells) = (plan.export.size, p.draws_cells());
+    let (sys, paper, palette) = system(adj, p, plan.export.draws_shapes(p));
+    let reduced;
+    let adj = if !cells && (target.0 < adj.w || target.1 < adj.h) {
+        reduced = reduce(adj, target);
+        &reduced
+    } else {
+        adj
+    };
+
+    let size = (
+        src.width as f64,
+        if cells {
+            src.height as f64
+        } else {
+            step * grid.h as f64
+        },
+    );
+    let mut span = size;
+    let pixelated;
+    let adj = if cells && p.algorithm.is_fine() {
+        pixelated = grid.picture(adj, p.mode);
+        (grid.kx, grid.ky) = (1., 1.);
+        span = (step * grid.w as f64, step * grid.h as f64);
+        &pixelated
+    } else {
+        adj
+    };
+    let period = period(src, p);
+    let soft = p
+        .algorithm
+        .follows_tone()
+        .then(|| soft_tone(adj, p, span.0, period));
+
+    let px = if let Some(k) = kernel(p.algorithm) {
+        diffusion::render(adj, p, &sys, k, soft.as_ref(), grid, previous)
+    } else {
+        let screen = halftone(p.algorithm);
+        let base = screen.map_or(0.0, |s| s.1);
+        let generated = patterns::generated(p.algorithm, p.shape.seed as i64);
+        let mut field = Field {
+            map: generated
+                .as_ref()
+                .or(p.screen.as_ref())
+                .filter(|m| m.valid()),
+            ranks: Vec::new(),
+            algo: p.algorithm,
+            adj,
+            soft: soft.as_ref(),
+            matrix: matrix(p.algorithm, matches!(p.mode, Mode::Rgb | Mode::Indexed)),
+            screen,
+            scale: p.shape.scale(),
+            rotation: plate_angles(p)
+                .map(|a| patterns::rotation(p.algorithm, base + p.angle + a, &p.shape)),
+            step,
+            period,
+            size: p.size * src.unit(),
+            depth: p.depth / 100.0,
+            shape: &p.shape,
+            cmyk: p.mode == Mode::Cmyk,
+            width: size.0,
+            height: size.1,
+            span,
+        };
+        let screens = match sys {
+            System::Palette { .. } => 1,
+            _ => sys.channels(),
+        };
+        field.calibrate(grid.w, grid.h, screens);
+        threshold::render(p, &sys, &field, grid)
+    };
+    Rendered {
+        px,
+        w: grid.w,
+        h: grid.h,
+        step: if cells { step as usize } else { 1 },
+        fine: !cells,
+        paper,
+        palette,
+        cmyk: match sys {
+            System::Cmyk { mixes } => Some(mixes),
+            _ => None,
+        },
+    }
+}
+
+fn process_inks(v: [f64; 3]) -> [f64; 4] {
+    to_cmyk(v.map(|v| v.clamp(0., 255.)))
+}
+
+#[derive(Clone)]
+pub struct RenderedFrame {
+    pub cover: (usize, usize),
+    pub palette: Option<Vec<Swatch>>,
+    pub coverage: Vec<Coverage>,
+    pub px: Vec<u32>,
+    pub width: usize,
+    pub height: usize,
+    pub masks: Option<Vec<u8>>,
+    pub cmyk: Option<[u32; 16]>,
+}
+
+struct Cells {
+    w: usize,
+    h: usize,
+    px: Vec<u32>,
+}
+
+#[derive(Default)]
+pub struct Memory {
+    picture: Option<Arc<Adjusted>>,
+    cells: Option<Cells>,
+}
+
+const MOTION_GATE: f32 = 16.0;
+
+impl Memory {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn steady(&mut self, adj: Arc<Adjusted>, amount: f64) -> Arc<Adjusted> {
+        let Some(last) = self
+            .picture
+            .as_mut()
+            .filter(|last| (last.w, last.h) == (adj.w, adj.h))
+        else {
+            self.picture = Some(adj.clone());
+            self.cells = None;
+            return adj;
+        };
+        let hold = (amount.clamp(0., 1.) * 0.75) as f32;
+        let picture = Arc::make_mut(last);
+        picture.alpha.clone_from(&adj.alpha);
+        let [r, g, b] = &mut picture.rgb;
+        let y = &mut picture.y;
+        r.par_iter_mut()
+            .zip(g.par_iter_mut())
+            .zip(b.par_iter_mut())
+            .zip(y.par_iter_mut())
+            .enumerate()
+            .for_each(|(i, (((r, g), b), y))| {
+                let now = [adj.rgb[0][i], adj.rgb[1][i], adj.rgb[2][i], adj.y[i]];
+                let change = (now[0] - *r)
+                    .abs()
+                    .max((now[1] - *g).abs())
+                    .max((now[2] - *b).abs())
+                    .max((now[3] - *y).abs());
+                let k = hold * (1. - change / MOTION_GATE).max(0.);
+                for (v, n) in [r, g, b, y].into_iter().zip(now) {
+                    *v = n + (*v - n) * k;
+                }
+            });
+        last.clone()
+    }
+
+    fn previous(&self, amount: f64) -> Option<(&Cells, f64)> {
+        self.cells.as_ref().map(|c| (c, amount))
+    }
+
+    fn keep(&mut self, r: &Rendered) {
+        if r.fine {
+            self.cells = None;
+            return;
+        }
+        let cells = self.cells.get_or_insert_with(|| Cells {
+            w: r.w,
+            h: r.h,
+            px: Vec::new(),
+        });
+        cells.w = r.w;
+        cells.h = r.h;
+        cells.px.clone_from(&r.px);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Coverage {
+    pub ink: Rgb,
+    pub share: f64,
+    pub plate: Option<&'static str>,
+}
+
+pub fn coverage(f: &RenderedFrame) -> Vec<Coverage> {
+    let visible: f64 = f.px.par_iter().map(|v| f64::from(v >> 24)).sum();
+    if visible == 0. {
+        return vec![];
+    }
+    if let Some(masks) = &f.masks {
+        return (0..4)
+            .map(|k| Coverage {
+                ink: CMYK_INK[k].map(|v| v as u8),
+                share: f
+                    .px
+                    .par_iter()
+                    .zip(masks)
+                    .filter(|(_, m)| *m >> k & 1 == 1)
+                    .map(|(v, _)| f64::from(v >> 24))
+                    .sum::<f64>()
+                    / visible,
+                plate: Some(PLATE_NAMES[k]),
+            })
+            .collect();
+    }
+    let add = |list: &mut Vec<(u32, u64)>, ink: u32, n: u64| {
+        if let Some(e) = list.iter_mut().find(|e| e.0 == ink) {
+            e.1 += n;
+        } else {
+            list.push((ink, n));
+        }
+    };
+    let counts =
+        f.px.par_chunks(1 << 16)
+            .map(|px| {
+                let mut list = vec![];
+                for run in px.chunk_by(|a, b| a == b) {
+                    let n = u64::from(run[0] >> 24) * run.len() as u64;
+                    if n > 0 {
+                        add(&mut list, run[0] & 0xffffff, n);
+                    }
+                }
+                list
+            })
+            .reduce(Vec::new, |mut a, b| {
+                b.into_iter().for_each(|(ink, n)| add(&mut a, ink, n));
+                a
+            });
+    let mut out: Vec<_> = counts
+        .into_iter()
+        .map(|(v, n)| Coverage {
+            ink: [v as u8, (v >> 8) as u8, (v >> 16) as u8],
+            share: n as f64 / visible,
+            plate: None,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let l = |c: &Coverage| pack_lum(pack(to_f64(c.ink)));
+        l(a).total_cmp(&l(b)).then(a.ink.cmp(&b.ink))
+    });
+    out
+}
+
+impl Source {
+    pub fn proxy(&self) -> Self {
+        self.proxy_to(BASE_SIDE)
+    }
+
+    pub fn proxy_to(&self, side: usize) -> Self {
+        let factor = (side as f64 / self.w.max(self.h) as f64).min(1.);
+        let w = ((self.w as f64 * factor).round() as usize).max(1);
+        let h = ((self.h as f64 * factor).round() as usize).max(1);
+        let resize = |q: &[f32]| resize(q, (self.w, self.h), (w, h));
+        let alpha = self.alpha.as_deref().map(resize);
+        let rgb = std::array::from_fn(|k| {
+            let mut channel = self.rgb[k].iter().copied().map(linear).collect::<Plane>();
+            if let Some(a) = &self.alpha {
+                for (v, a) in channel.iter_mut().zip(a) {
+                    *v *= a;
+                }
+            }
+            let mut small = resize(&channel);
+            for (i, v) in small.iter_mut().enumerate() {
+                let a = alpha.as_ref().map_or(1., |a| a[i]);
+                *v = if a > 0. { encoded(*v / a) } else { 0. };
+            }
+            small
+        });
+        Self {
+            width: self.width,
+            height: self.height,
+            w,
+            h,
+            rgb,
+            alpha,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adjusted_preview_stops_before_dithering_and_preserves_alpha() {
+        use effects::{Effect, EffectKind};
+        let mut rgba = [0, 0, 0, 255].repeat(64 * 48);
+        rgba[..4].copy_from_slice(&[20, 60, 100, 128]);
+        rgba[200..204].copy_from_slice(&[255; 4]);
+        let src = Arc::new(Source::new(64, 48, 64, 48, &rgba));
+        let mut context = RenderContext::default();
+        let mut p = Params {
+            effects: vec![Effect::new(EffectKind::Blur)],
+            output: Output::Custom {
+                width: 112,
+                height: 96,
+            },
+            ..Default::default()
+        };
+        p.print.enabled = true;
+        let final_frame = context
+            .render(RenderRequest::preview(&src, &p, Quality::Full, 512))
+            .unwrap();
+        let plain = context
+            .preview_adjusted(RenderRequest::preview(&src, &p, Quality::Full, 512))
+            .unwrap();
+        assert_eq!(plain.cover, (64, 48));
+        assert_eq!(
+            plain
+                .px
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+            rgba
+        );
+        assert_eq!(
+            context
+                .render(RenderRequest::preview(&src, &p, Quality::Full, 512))
+                .unwrap()
+                .px,
+            final_frame.px
+        );
+        p.effects[0].before = true;
+        p.effects[0].size = 100.;
+        let blurred = context
+            .preview_adjusted(RenderRequest::preview(&src, &p, Quality::Full, 512))
+            .unwrap();
+        assert_ne!(blurred.px, plain.px);
+        p.effects[0].on = false;
+        p.invert = true;
+        let inverted = context
+            .preview_adjusted(RenderRequest::preview(&src, &p, Quality::Full, 512))
+            .unwrap();
+        assert_eq!(inverted.px[0].to_le_bytes(), [235, 195, 155, 128]);
+    }
+
+    #[test]
+    fn fractional_area_integrates_edge_coverage() {
+        let samples = resample(&[0., 90., 240.], 3, 1, 2, 1, 1.5, 1.);
+        assert_eq!(samples, [30., 190.]);
+        assert_eq!(resample(&[0., 90., 240.], 1, 3, 1, 2, 1., 1.5), samples);
+    }
+    #[test]
+    fn levels_clip_then_map_midtones_before_inversion() {
+        let bytes: Vec<_> = [0, 30, 70, 190, 255]
+            .into_iter()
+            .flat_map(|v| [v, v, v, 255])
+            .collect();
+        let src = Source::new(5, 1, 5, 1, &bytes);
+        let mut p = Params {
+            black: 30.,
+            mid: 70.,
+            white: 190.,
+            out_low: 10.,
+            out_high: 210.,
+            ..Default::default()
+        };
+        assert_eq!(adjust(&src, &p).rgb[0], [10., 10., 110., 210., 210.]);
+        p.invert = true;
+        assert_eq!(adjust(&src, &p).rgb[0], [245., 245., 145., 45., 45.]);
+    }
+
+    #[test]
+    fn neutral_levels_preserve_each_channel() {
+        let bytes: Vec<_> = (0..=255u8).flat_map(|v| [v, 255 - v, v / 2, 255]).collect();
+        let src = Source::new(256, 1, 256, 1, &bytes);
+        let a = adjust(
+            &src,
+            &Params {
+                mode: Mode::Rgb,
+                ..Default::default()
+            },
+        );
+        assert_eq!(a.rgb, src.rgb);
+    }
+}

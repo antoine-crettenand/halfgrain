@@ -1,0 +1,443 @@
+use crate::engine::{self, PLATE_NAMES, RenderRequest, RenderedFrame, Source};
+use crate::params::{Params, hex};
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufWriter, Cursor, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub struct Picture {
+    pub source: Arc<Source>,
+    pub proxy: Arc<Source>,
+    pub view: RgbaImage,
+}
+
+const DECODE_BYTES: u64 = engine::MAX_PIXELS as u64 * 16 + (512 << 20);
+
+fn decode<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Result<Picture> {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(DECODE_BYTES);
+    reader.limits(limits);
+    let mut decoder = reader.with_guessed_format()?.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > engine::MAX_PIXELS as u64 {
+        return Err("Input must contain 1 to 200 million pixels".into());
+    }
+    let orientation = decoder.orientation()?;
+    let icc = decoder.icc_profile()?;
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    prepare_with_profile(img, icc.as_deref())
+}
+
+fn prepare_with_profile(img: DynamicImage, icc: Option<&[u8]>) -> Result<Picture> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 || w > engine::MAX_PIXELS / h {
+        return Err("Invalid source size".into());
+    }
+    let mut rgba = img.into_rgba32f();
+    if let Some(bytes) = icc {
+        crate::colour::convert_input(&mut rgba, bytes)?;
+    }
+    let channel = |k: usize| rgba.pixels().map(|p| p[k].clamp(0., 1.) * 255.).collect();
+    let alpha = rgba
+        .pixels()
+        .any(|p| p[3] < 1.)
+        .then(|| rgba.pixels().map(|p| p[3].clamp(0., 1.)).collect());
+    let source = Arc::new(Source {
+        width: w,
+        height: h,
+        w,
+        h,
+        rgb: std::array::from_fn(channel),
+        alpha,
+    });
+    drop(rgba);
+    let proxy = if w.max(h) > engine::BASE_SIDE {
+        Arc::new(source.proxy())
+    } else {
+        source.clone()
+    };
+    let view = RgbaImage::from_fn(proxy.w as u32, proxy.h as u32, |x, y| {
+        image::Rgba(proxy.rgba8(x as usize, y as usize))
+    });
+    Ok(Picture {
+        source,
+        proxy,
+        view,
+    })
+}
+
+pub fn open(path: &Path) -> Result<Picture> {
+    decode(ImageReader::open(path)?)
+}
+pub fn open_bytes(bytes: &[u8]) -> Result<Picture> {
+    decode(ImageReader::new(Cursor::new(bytes)))
+}
+
+pub fn destination_key(path: &Path) -> Result<String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let canonical = if path.exists() {
+        path.canonicalize()?
+    } else {
+        parent
+            .canonicalize()?
+            .join(path.file_name().ok_or("Missing filename")?)
+    };
+    let s = canonical.to_string_lossy();
+    Ok(if cfg!(any(target_os = "macos", windows)) {
+        s.to_lowercase()
+    } else {
+        s.into_owned()
+    })
+}
+
+fn preflight<'a>(outputs: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+    let mut used = HashSet::new();
+    for path in outputs {
+        if path.try_exists()? {
+            return Err(format!("Destination already exists: {}", path.display()).into());
+        }
+        if !used.insert(destination_key(path)?) {
+            return Err(format!("Duplicate destination: {}", path.display()).into());
+        }
+    }
+    Ok(())
+}
+
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) struct Pending {
+    tmp: Temp,
+    path: PathBuf,
+}
+
+impl Pending {
+    pub(crate) fn replace(self) -> Result<()> {
+        fs::rename(&self.tmp.0, &self.path)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn publish(files: Vec<Pending>) -> Result<Vec<PathBuf>> {
+    preflight(files.iter().map(|file| file.path.as_path()))?;
+    let mut published: Vec<PathBuf> = Vec::with_capacity(files.len());
+    for file in files {
+        if let Err(err) = fs::hard_link(&file.tmp.0, &file.path) {
+            let mut message = format!("Cannot publish {}: {err}", file.path.display());
+            for path in published.iter().rev() {
+                if let Err(e) = fs::remove_file(path) {
+                    message.push_str(&format!("\nCannot remove {}: {e}", path.display()));
+                }
+            }
+            return Err(message.into());
+        }
+        published.push(file.path);
+    }
+    Ok(published)
+}
+
+pub(crate) fn stage(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<Pending> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_file_name(format!(
+        ".halfgrain-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = BufWriter::new(File::create_new(&tmp)?);
+    let tmp = Temp(tmp);
+    write(&mut file)?;
+    file.flush()?;
+    file.get_ref().sync_all()?;
+    drop(file);
+    Ok(Pending {
+        tmp,
+        path: path.to_path_buf(),
+    })
+}
+
+fn png_rows(
+    file: &mut BufWriter<File>,
+    f: &RenderedFrame,
+    fast: bool,
+    pixel: impl Fn(usize, u32) -> u32,
+) -> Result<()> {
+    let palette = index_colours(f.px.iter().enumerate().map(|(i, &v)| pixel(i, v)));
+    let mut e = png::Encoder::new(file, f.width as u32, f.height as u32);
+    let depth = match &palette {
+        Some((colours, _)) => match colours.len() {
+            0..=2 => 1,
+            3..=4 => 2,
+            5..=16 => 4,
+            _ => 8,
+        },
+        None => 8,
+    };
+    if let Some((colours, _)) = &palette {
+        e.set_color(png::ColorType::Indexed);
+        e.set_palette(
+            colours
+                .iter()
+                .flat_map(|c| {
+                    let [r, g, b, _] = c.to_le_bytes();
+                    [r, g, b]
+                })
+                .collect::<Vec<u8>>(),
+        );
+        if colours.iter().any(|c| c >> 24 != 255) {
+            e.set_trns(colours.iter().map(|c| (c >> 24) as u8).collect::<Vec<u8>>());
+        }
+    } else {
+        e.set_color(png::ColorType::Rgba);
+    }
+    e.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+    e.set_depth(match depth {
+        1 => png::BitDepth::One,
+        2 => png::BitDepth::Two,
+        4 => png::BitDepth::Four,
+        _ => png::BitDepth::Eight,
+    });
+    if fast {
+        e.set_compression(png::Compression::Fast);
+    }
+    let mut w = e.write_header()?;
+    let mut s = w.stream_writer()?;
+    let mut bytes = Vec::with_capacity(f.width * 4);
+    for (y, row) in f.px.chunks_exact(f.width).enumerate() {
+        let offset = y * f.width;
+        bytes.clear();
+        if let Some((_, index)) = &palette {
+            let per = 8 / depth;
+            for (x, chunk) in row.chunks(per).enumerate() {
+                let mut b = 0u8;
+                for (k, v) in chunk.iter().enumerate() {
+                    b |= index[&pixel(offset + x * per + k, *v)] << (8 - depth * (k + 1));
+                }
+                bytes.push(b);
+            }
+        } else {
+            for (x, &v) in row.iter().enumerate() {
+                bytes.extend(pixel(offset + x, v).to_le_bytes());
+            }
+        }
+        s.write_all(&bytes)?;
+    }
+    s.finish()?;
+    w.finish()?;
+    Ok(())
+}
+
+fn index_colours(values: impl Iterator<Item = u32>) -> Option<(Vec<u32>, HashMap<u32, u8>)> {
+    let mut colours = Vec::new();
+    let mut index = HashMap::new();
+    let mut last = None;
+    for v in values {
+        if last == Some(v) {
+            continue;
+        }
+        last = Some(v);
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(v) {
+            if colours.len() == 256 {
+                return None;
+            }
+            slot.insert(colours.len() as u8);
+            colours.push(v);
+        }
+    }
+    Some((colours, index))
+}
+
+pub enum ExportKind {
+    Image(PathBuf),
+    Vector { path: PathBuf, black: bool },
+    Layers { dir: PathBuf, stem: String },
+}
+
+pub fn export_batch(
+    jobs: &[(Arc<Source>, ExportKind, Params)],
+    mut progress: impl FnMut(usize),
+) -> Result<Vec<PathBuf>> {
+    if jobs.is_empty() {
+        return Err("No pictures to export".into());
+    }
+    let mut paths = Vec::new();
+    for (src, kind, p) in jobs {
+        engine::layout(src, p, p.output)?;
+        if let ExportKind::Image(path) | ExportKind::Vector { path, .. } = kind {
+            paths.push(path.as_path());
+        }
+    }
+    preflight(paths)?;
+    let mut pending = Vec::with_capacity(jobs.len());
+    for (i, (src, kind, p)) in jobs.iter().enumerate() {
+        progress(i + 1);
+        match kind {
+            ExportKind::Image(path) => pending.push(stage_image(src, p, path)?),
+            ExportKind::Vector { path, black } => pending.push(stage_svg(src, p, path, *black)?),
+            ExportKind::Layers { dir, stem } => pending.extend(stage_layers(src, p, dir, stem)?),
+        }
+    }
+    publish(pending)
+}
+
+fn stage_image(src: &Source, p: &Params, path: &Path) -> Result<Pending> {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if extension.eq_ignore_ascii_case("svg") {
+        return stage_svg(src, p, path, false);
+    }
+    if !extension.eq_ignore_ascii_case("png") {
+        return Err("Use a .png or .svg extension".into());
+    }
+    stage_rendered(
+        &RenderRequest::production(src, p, p.output).render()?,
+        path,
+        false,
+    )
+}
+
+fn stage_svg(src: &Source, p: &Params, path: &Path, black: bool) -> Result<Pending> {
+    let f = RenderRequest::production(src, p, p.output)
+        .clean()
+        .render()?;
+    let svg = crate::vector::svg(&f, p, black);
+    stage(path, |file| {
+        file.write_all(svg.as_bytes())?;
+        Ok(())
+    })
+}
+
+pub(crate) fn stage_rendered(f: &RenderedFrame, path: &Path, fast: bool) -> Result<Pending> {
+    stage(path, |file| png_rows(file, f, fast, |_, v| v))
+}
+
+fn stage_layers(src: &Source, p: &Params, dir: &Path, stem: &str) -> Result<Vec<Pending>> {
+    if Path::new(stem).file_name().and_then(|s| s.to_str()) != Some(stem) {
+        return Err("Expected a filename stem".into());
+    }
+    let f = RenderRequest::production(src, p, p.output)
+        .clean()
+        .render()?;
+    enum Layer {
+        Process(usize, u32),
+        Ink(u32),
+    }
+    let layers: Vec<(String, Layer)> = if let (Some(_), Some(mixes)) = (&f.masks, &f.cmyk) {
+        PLATE_NAMES
+            .iter()
+            .enumerate()
+            .map(|(k, n)| (n.to_string(), Layer::Process(k, mixes[1 << k] & 0xffffff)))
+            .collect()
+    } else {
+        let mut counts = HashMap::new();
+        for &v in &f.px {
+            if v >> 24 == 0 {
+                continue;
+            }
+            *counts.entry(v & 0xffffff).or_insert(0usize) += 1;
+            if counts.len() > 64 {
+                return Err("Over 64 colours. Reduce steps per channel.".into());
+            }
+        }
+        let mut all: Vec<_> = counts.into_iter().collect();
+        all.sort_by_key(|&(c, n)| (std::cmp::Reverse(n), c));
+        all.into_iter()
+            .map(|(c, _)| (hex(engine::unpack(c)), Layer::Ink(c)))
+            .collect()
+    };
+    fs::create_dir_all(dir)?;
+    let paths: Vec<_> = layers
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| dir.join(format!("{stem}-{:02}-{name}.png", i + 1)))
+        .collect();
+    preflight(paths.iter().map(PathBuf::as_path))?;
+    paths
+        .iter()
+        .zip(layers)
+        .map(|(path, (_, layer))| {
+            stage(path, |file| {
+                png_rows(file, &f, false, |i, v| {
+                    let alpha = v & 0xff00_0000;
+                    match &layer {
+                        Layer::Process(k, colour) => {
+                            let masks = f.masks.as_ref().expect("process layers have masks");
+                            if alpha != 0 && masks[i] >> k & 1 == 1 {
+                                colour | alpha
+                            } else {
+                                0
+                            }
+                        }
+                        Layer::Ink(colour) => {
+                            if v & 0xffffff == *colour {
+                                v
+                            } else {
+                                0
+                            }
+                        }
+                    }
+                })
+            })
+        })
+        .collect()
+}
+
+pub fn load_params(path: &Path) -> Result<Params> {
+    let named = |e: &dyn std::error::Error| format!("{}: {e}", path.display());
+    let text = fs::read_to_string(path).map_err(|e| named(&e))?;
+    let params: Params = serde_json::from_str(&text).map_err(|e| named(&e))?;
+    Ok(params.sanitised())
+}
+pub fn save_params(path: &Path, p: &Params) -> Result<()> {
+    publish(vec![stage_settings(path, p)?])?;
+    Ok(())
+}
+fn stage_settings(path: &Path, p: &Params) -> Result<Pending> {
+    stage(path, |w| Ok(serde_json::to_writer_pretty(w, p)?))
+}
+pub fn stem(path: &Path) -> String {
+    path.file_stem().map_or_else(
+        || "image".into(),
+        |s| s.to_string_lossy().replace('\\', "_"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_exports_never_overwrite_or_leave_partial_files() {
+        let dir = std::env::temp_dir().join(format!("hg-rollback-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let existing = dir.join("old.json");
+        fs::write(&existing, b"original").unwrap();
+        let staged = |name: &str| stage_settings(&dir.join(name), &Params::default()).unwrap();
+        for name in ["old.json", "new.json"] {
+            assert!(publish(vec![staged("new.json"), staged(name)]).is_err());
+            assert_eq!(fs::read(&existing).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        let first = staged("new.json");
+        let last = staged("last.json");
+        fs::remove_file(&last.tmp.0).unwrap();
+        let error = publish(vec![first, last]).unwrap_err();
+        assert!(error.to_string().contains("last.json"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
