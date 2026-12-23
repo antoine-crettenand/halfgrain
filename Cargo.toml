@@ -1,6 +1,6 @@
 [package]
 name = "halfgrain"
-version = "0.1.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Standalone image dithering: diffusion, halftone, modulation and pattern screens"

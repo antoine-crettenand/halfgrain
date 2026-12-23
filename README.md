@@ -2,14 +2,22 @@
 
 Halfgrain is a desktop app for dithering and halftoning images and animations.
 
+## 0.9.0 feature freeze
+
+Until 1.0, prioritize correctness, performance, compatibility and macOS distribution. Defer new creative features. Keep Cargo.lock, assets/ and tests/ (including reference fixtures) in Git so a fresh checkout can build and run the regression suite.
+
+GitHub Actions checks formatting, Clippy, tests and the ad hoc signed macOS ZIP on pushes and pull requests. The video tests require FFmpeg and ffprobe. The animation benchmark and high-memory image test are manual checks.
+
 ## Build and test
 
 Install Rust 1.92 or newer. Use the Visual Studio C++ build tools on Windows, Xcode command-line tools on macOS or a desktop portal for Linux file dialogs.
 
     cargo run --release
     cargo run --release -- photo.jpg
-    cargo test --release --locked
-    cargo clippy --all-targets -- -D warnings
+    cargo fmt --all -- --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked --all-targets
+    cargo test --locked --bin halfgrain --test studio -- --ignored --skip animation_preview_benchmark
 
 The desktop executable is `target/release/halfgrain`.
 

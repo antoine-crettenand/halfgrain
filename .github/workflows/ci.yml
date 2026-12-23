@@ -1,0 +1,40 @@
+name: Halfgrain CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint all targets
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run unit and integration tests
+        run: cargo test --locked --all-targets
+      - name: Test video import, playback and export
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            brew install ffmpeg
+          fi
+          cargo test --locked --bin halfgrain --test studio -- --ignored --skip animation_preview_benchmark
+      - name: Build and verify macOS package
+        run: |
+          ./scripts/package-macos.sh
+          unzip -tq target/release/Halfgrain.zip
