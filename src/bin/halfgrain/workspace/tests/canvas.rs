@@ -54,6 +54,13 @@ fn compare_drag_and_canvas_shortcuts() {
     assert!(app.view.is_none());
     draw(&mut app, command(Key::Backslash));
     assert!(!app.workspace.hide_left && !app.workspace.hide_right);
+    for layout in [(true, false), (false, true), (false, false)] {
+        (app.workspace.hide_left, app.workspace.hide_right) = layout;
+        draw(&mut app, command(Key::Backslash));
+        assert!(app.workspace.hide_left && app.workspace.hide_right);
+        draw(&mut app, command(Key::Backslash));
+        assert_eq!((app.workspace.hide_left, app.workspace.hide_right), layout);
+    }
 }
 
 #[test]

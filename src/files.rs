@@ -38,24 +38,11 @@ fn prepare_with_profile(img: DynamicImage, icc: Option<&[u8]>) -> Result<Picture
     if w == 0 || h == 0 || w > engine::MAX_PIXELS / h {
         return Err("Invalid source size".into());
     }
-    let mut rgba = img.into_rgba32f();
-    if let Some(bytes) = icc {
-        crate::colour::convert_input(&mut rgba, bytes)?;
-    }
-    let channel = |k: usize| rgba.pixels().map(|p| p[k].clamp(0., 1.) * 255.).collect();
-    let alpha = rgba
-        .pixels()
-        .any(|p| p[3] < 1.)
-        .then(|| rgba.pixels().map(|p| p[3].clamp(0., 1.)).collect());
-    let source = Arc::new(Source {
-        width: w,
-        height: h,
-        w,
-        h,
-        rgb: std::array::from_fn(channel),
-        alpha,
+    let source = Arc::new(match (img, icc) {
+        (DynamicImage::ImageRgb8(rgb), None) => Source::from_bytes::<3>(w, h, w, h, &rgb),
+        (DynamicImage::ImageRgba8(rgba), None) => Source::new(w, h, w, h, &rgba),
+        (img, profile) => float_source(img, profile)?,
     });
-    drop(rgba);
     let proxy = if w.max(h) > engine::BASE_SIDE {
         Arc::new(source.proxy())
     } else {
@@ -68,6 +55,27 @@ fn prepare_with_profile(img: DynamicImage, icc: Option<&[u8]>) -> Result<Picture
         source,
         proxy,
         view,
+    })
+}
+
+fn float_source(img: DynamicImage, icc: Option<&[u8]>) -> Result<Source> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let mut rgba = img.into_rgba32f();
+    if let Some(bytes) = icc {
+        crate::colour::convert_input(&mut rgba, bytes)?;
+    }
+    let channel = |k: usize| rgba.pixels().map(|p| p[k].clamp(0., 1.) * 255.).collect();
+    let alpha = rgba
+        .pixels()
+        .any(|p| p[3] < 1.)
+        .then(|| rgba.pixels().map(|p| p[3].clamp(0., 1.)).collect());
+    Ok(Source {
+        width: w,
+        height: h,
+        w,
+        h,
+        rgb: std::array::from_fn(channel),
+        alpha,
     })
 }
 
@@ -111,10 +119,13 @@ fn preflight<'a>(outputs: impl IntoIterator<Item = &'a Path>) -> Result<()> {
     Ok(())
 }
 
-struct Temp(PathBuf);
+struct Temp(PathBuf, Option<PathBuf>);
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+        if let Some(dir) = &self.1 {
+            let _ = fs::remove_dir(dir);
+        }
     }
 }
 
@@ -124,6 +135,10 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+    pub(crate) fn metadata(&self) -> Result<fs::Metadata> {
+        Ok(fs::metadata(&self.tmp.0)?)
+    }
+
     pub(crate) fn replace(self) -> Result<()> {
         fs::rename(&self.tmp.0, &self.path)?;
         Ok(())
@@ -148,19 +163,43 @@ pub(crate) fn publish(files: Vec<Pending>) -> Result<Vec<PathBuf>> {
     Ok(published)
 }
 
+fn temporary_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    path.with_file_name(format!(
+        ".halfgrain-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+pub(crate) fn stage_movie(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<Pending> {
+    let ext = path.extension().ok_or("Missing movie extension")?;
+    let dir = temporary_path(path);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+    let tmp = Temp(dir.join("movie").with_extension(ext), Some(dir));
+    write(&tmp.0)?;
+    let movie = File::options().write(true).open(&tmp.0)?;
+    if movie.metadata()?.len() == 0 {
+        return Err("Empty movie".into());
+    }
+    movie.sync_all()?;
+    Ok(Pending {
+        tmp,
+        path: path.to_path_buf(),
+    })
+}
+
 pub(crate) fn stage(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
 ) -> Result<Pending> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_file_name(format!(
-        ".halfgrain-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = temporary_path(path);
     let mut file = BufWriter::new(File::create_new(&tmp)?);
-    let tmp = Temp(tmp);
+    let tmp = Temp(tmp, None);
     write(&mut file)?;
     file.flush()?;
     file.get_ref().sync_all()?;
@@ -419,6 +458,60 @@ pub fn stem(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movie_staging_cleans_up_on_failure_and_preserves_newer_files() {
+        let dir = std::env::temp_dir().join(format!("hg-native-stage-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("movie.mov");
+        let error = stage_movie(&path, |tmp| {
+            fs::write(tmp, b"partial")?;
+            Err("Export cancelled".into())
+        });
+        assert!(error.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let stage = || stage_movie(&path, |tmp| Ok(fs::write(tmp, b"complete")?)).unwrap();
+        let pending = stage();
+        fs::write(&path, b"newer").unwrap();
+        assert!(publish(vec![pending]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"newer");
+        fs::remove_file(&path).unwrap();
+        publish(vec![stage()]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn byte_sources_match_float_conversion_for_every_channel_value() {
+        let rgba = RgbaImage::from_fn(257, 257, |x, y| {
+            image::Rgba([x as u8, y as u8, (x + y) as u8, (x * 3 + y) as u8])
+        });
+        let image = DynamicImage::ImageRgba8(rgba);
+        for img in [DynamicImage::ImageRgb8(image.to_rgb8()), image] {
+            let expected = float_source(img.clone(), None).unwrap();
+            let actual = prepare_with_profile(img, None).unwrap().source;
+            assert_eq!(actual.alpha, expected.alpha);
+            assert_eq!(actual.rgb, expected.rgb);
+        }
+    }
+
+    #[test]
+    fn interrupted_stage_leaves_the_previous_project_and_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("hg-interrupted-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("work.halfgrain");
+        fs::write(&path, b"previous").unwrap();
+        let result = stage(&path, |writer| {
+            writer.write_all(b"partial")?;
+            writer.flush()?;
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn batch_exports_never_overwrite_or_leave_partial_files() {

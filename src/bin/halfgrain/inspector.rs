@@ -72,7 +72,7 @@ impl App {
     }
 
     fn controls(&mut self, ui: &mut Ui) {
-        let d = Params::default();
+        let d = crate::patterns::defaults(self.params.algorithm);
         self.pattern_section(ui, &d);
         ui.add_space(3.);
         ui.separator();

@@ -6,6 +6,69 @@ mod patterns;
 #[derive(Default)]
 pub(super) struct Browser {
     pub(super) reveal_pattern: bool,
+    reveal_palette: Option<egui::Id>,
+}
+
+fn navigate<T: Copy + PartialEq>(rows: &[impl AsRef<[T]>], current: T, key: Key) -> Option<T> {
+    let (row, col) = rows.iter().enumerate().find_map(|(i, row)| {
+        row.as_ref()
+            .iter()
+            .position(|&a| a == current)
+            .map(|j| (i, j))
+    })?;
+    let prev = (row + rows.len() - 1) % rows.len();
+    let next = (row + 1) % rows.len();
+    match key {
+        Key::ArrowLeft if col == 0 => rows[prev].as_ref().last().copied(),
+        Key::ArrowRight if col + 1 == rows[row].as_ref().len() => {
+            rows[next].as_ref().first().copied()
+        }
+        Key::ArrowLeft => Some(rows[row].as_ref()[col - 1]),
+        Key::ArrowRight => Some(rows[row].as_ref()[col + 1]),
+        Key::ArrowUp | Key::ArrowDown => {
+            let row = rows[if key == Key::ArrowUp { prev } else { next }].as_ref();
+            Some(row[col.min(row.len() - 1)])
+        }
+        _ => None,
+    }
+}
+
+fn grid_focus(ui: &Ui, r: &egui::Response) -> bool {
+    if r.clicked() {
+        r.request_focus();
+    }
+    if !r.has_focus() {
+        return false;
+    }
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            r.id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        )
+    });
+    true
+}
+
+fn grid_arrow(ui: &Ui, rect: Rect, focused: bool) -> Option<Key> {
+    if !(focused || ui.rect_contains_pointer(rect))
+        || ui.ctx().text_edit_focused()
+        || egui::Popup::is_any_open(ui.ctx())
+        || !ui.is_enabled()
+    {
+        return None;
+    }
+    [
+        Key::ArrowLeft,
+        Key::ArrowRight,
+        Key::ArrowUp,
+        Key::ArrowDown,
+    ]
+    .into_iter()
+    .find(|&key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)))
 }
 
 pub(super) fn heading(
@@ -223,12 +286,24 @@ impl App {
             .filter(|_| self.params.mode == Mode::Indexed);
         let mut choice = None;
         let mut remove = None;
-        widgets::panel_scroll()
+        let reveal = self.browser.reveal_palette.take();
+        let mut rows = Vec::new();
+        let mut focused = None;
+        let list = widgets::panel_scroll()
             .id_salt("palette grid")
             .show(ui, |ui| {
                 if saved.is_some() {
                     reveal_group(ui, SAVED);
                 }
+                let mut register = |ui: &Ui, r: &egui::Response| {
+                    if reveal == Some(r.id) {
+                        r.scroll_to_me(None);
+                        r.request_focus();
+                    }
+                    if grid_focus(ui, r) {
+                        focused = Some(r.id);
+                    }
+                };
                 let selected = |inks: &[Swatch]| current == Some(inks);
                 if !library.is_empty()
                     && heading(
@@ -249,6 +324,8 @@ impl App {
                                 ui.available_width() - 30.,
                                 selected(inks),
                             );
+                            register(ui, &r);
+                            rows.push(vec![(r.id, inks)]);
                             if saved.as_ref() == Some(name) {
                                 r.scroll_to_me(Some(egui::Align::Center));
                             }
@@ -288,17 +365,36 @@ impl App {
                     let width = ((ui.available_width() + gap) / columns as f32 - gap).floor();
                     ui.add_space(2.);
                     for row in group.palettes.chunks(columns) {
+                        let mut tiles = Vec::with_capacity(row.len());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for (name, inks) in row {
-                                if palette_tile(ui, name, inks, width, selected(inks)).clicked() {
+                                let r = palette_tile(ui, name, inks, width, selected(inks));
+                                register(ui, &r);
+                                tiles.push((r.id, inks));
+                                if r.clicked() {
                                     choice = Some(inks.clone());
                                 }
                             }
                         });
+                        rows.push(tiles);
                     }
                 }
             });
+        if let Some(key) = grid_arrow(ui, list.inner_rect, focused.is_some()) {
+            let mut tiles = rows.iter().flatten().copied();
+            let start = tiles
+                .clone()
+                .find(|(id, _)| Some(*id) == focused)
+                .or_else(|| tiles.find(|(_, inks)| current == Some(inks.as_slice())));
+            if let Some((id, inks)) = start
+                .and_then(|tile| navigate(&rows, tile, key))
+                .or_else(|| rows.first()?.first().copied())
+            {
+                self.browser.reveal_palette = Some(id);
+                choice = Some(inks.clone());
+            }
+        }
         if let Some(name) = remove {
             self.palettes.saved.remove(&name);
         } else if let Some(inks) = choice {

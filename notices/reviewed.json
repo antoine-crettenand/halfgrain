@@ -1,0 +1,128 @@
+{
+  "https://github.com/AccessKit/accesskit": {
+    "terms": "Apache-2.0",
+    "credit": "The AccessKit contributors",
+    "packages": {
+      "accesskit v0.25.2": [
+        "MIT OR Apache-2.0",
+        "f3026222559c7f5f46d8f25cb7404de68eb149f0"
+      ]
+    }
+  },
+  "https://github.com/madsmtm/objc2": {
+    "terms": "MIT",
+    "credit": "Attribution — Mads Marquart, Steven Sheldon and the objc2 contributors (including Mary for dispatch2)",
+    "packages": {
+      "block2 v0.5.1": [
+        "MIT",
+        "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2"
+      ],
+      "block2 v0.6.2": [
+        "MIT",
+        "b4167b582b2f75f9a1be75495c41b765344fd03c"
+      ],
+      "dispatch2 v0.3.1": [
+        "Zlib OR Apache-2.0 OR MIT",
+        "8852b424193ca41602281b3d7540d7c8ed51e49a"
+      ],
+      "objc-sys v0.3.5": [
+        "MIT",
+        "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2"
+      ],
+      "objc2 v0.5.3": [
+        "MIT",
+        "5237cbf081d04ef75a1f6a207b4018e7c1ae7438"
+      ],
+      "objc2 v0.6.5": [
+        "MIT",
+        "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df"
+      ],
+      "objc2-app-kit v0.2.2": [
+        "MIT",
+        "e282618be4c3a3b9542957e0c8540e9588472ce8"
+      ],
+      "objc2-app-kit v0.3.2": [
+        "Zlib OR Apache-2.0 OR MIT",
+        "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+      ],
+      "objc2-core-foundation v0.3.2": [
+        "Zlib OR Apache-2.0 OR MIT",
+        "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+      ],
+      "objc2-encode v4.1.0": [
+        "MIT",
+        "8d214f5477365ffcbcbb7de058c86ed9a518efb7"
+      ],
+      "objc2-foundation v0.2.2": [
+        "MIT",
+        "e282618be4c3a3b9542957e0c8540e9588472ce8"
+      ],
+      "objc2-foundation v0.3.2": [
+        "MIT",
+        "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+      ],
+      "objc2-uniform-type-identifiers v0.3.2": [
+        "Zlib OR Apache-2.0 OR MIT",
+        "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+      ]
+    }
+  },
+  "https://github.com/SSheldon/rust-dispatch": {
+    "terms": "MIT",
+    "credit": "Attribution — Steven Sheldon, rust-dispatch",
+    "packages": {
+      "dispatch v0.2.0": [
+        "MIT",
+        "82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748"
+      ]
+    }
+  },
+  "https://github.com/emilk/egui": {
+    "terms": "MIT",
+    "credit": "Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>",
+    "packages": {
+      "ecolor v0.38.1": [
+        "MIT OR Apache-2.0",
+        "4c9460b644b27168d16fdadf646f4390aab2250f"
+      ],
+      "eframe v0.38.1": [
+        "MIT OR Apache-2.0",
+        "4c9460b644b27168d16fdadf646f4390aab2250f"
+      ],
+      "egui v0.38.1": [
+        "MIT OR Apache-2.0",
+        "4c9460b644b27168d16fdadf646f4390aab2250f"
+      ],
+      "egui-winit v0.38.1": [
+        "MIT OR Apache-2.0",
+        "4c9460b644b27168d16fdadf646f4390aab2250f"
+      ],
+      "egui_glow v0.38.1": [
+        "MIT OR Apache-2.0",
+        "4c9460b644b27168d16fdadf646f4390aab2250f"
+      ],
+      "emath v0.38.1": [
+        "MIT OR Apache-2.0",
+        "4c9460b644b27168d16fdadf646f4390aab2250f"
+      ],
+      "epaint v0.38.1": [
+        "MIT OR Apache-2.0",
+        "4c9460b644b27168d16fdadf646f4390aab2250f"
+      ],
+      "epaint_default_fonts v0.38.1": [
+        "(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0",
+        "4c9460b644b27168d16fdadf646f4390aab2250f"
+      ]
+    }
+  },
+  "https://github.com/aclysma/profiling": {
+    "terms": "Apache-2.0",
+    "credit": "Philip Degarmo and profiling contributors",
+    "packages": {
+      "profiling v1.0.18": [
+        "MIT OR Apache-2.0",
+        "8271551172eb6fa4cba47369aedd93790c623df9"
+      ]
+    }
+  }
+}

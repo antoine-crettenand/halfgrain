@@ -45,6 +45,17 @@ pub(super) struct Editing {
     requested: HashSet<Algorithm>,
 }
 
+pub(super) fn defaults(a: Algorithm) -> Params {
+    let mut p = Params {
+        algorithm: a,
+        ..Default::default()
+    };
+    if a.group() == Group::Halftone {
+        p.size = 3.;
+    }
+    p
+}
+
 fn settings_key(a: Algorithm) -> Algorithm {
     use Algorithm::*;
     match a {
@@ -74,7 +85,7 @@ impl App {
                 previous = saved.variant;
                 p = p.sanitised();
             } else {
-                PatternSettings::capture(&Params::default()).restore(&mut p);
+                PatternSettings::capture(&defaults(a)).restore(&mut p);
             }
         }
         for (&key, &value) in locks {
@@ -128,12 +139,7 @@ impl App {
             }
             let key = settings_key(a);
             let settings = PatternSettings::capture(&self.params);
-            if settings
-                == PatternSettings::capture(&Params {
-                    algorithm: key,
-                    ..Default::default()
-                })
-            {
+            if settings == PatternSettings::capture(&defaults(key)) {
                 d.book.patterns.remove(&key);
             } else {
                 d.book.patterns.insert(key, settings);
@@ -154,12 +160,11 @@ impl App {
                 continue;
             }
             jobs.push(Params {
-                algorithm,
                 highlights: [255; 3],
                 background: [25, 23, 27],
                 sharpen: 20.,
                 output: Output::Source,
-                ..Default::default()
+                ..defaults(algorithm)
             });
         }
         if !jobs.is_empty() {

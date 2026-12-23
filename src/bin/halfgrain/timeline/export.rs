@@ -21,25 +21,25 @@ pub(super) fn controls(
         .on_hover_text("Choose an animation format and destination");
     popup(&button, 196., |ui| {
         ui.strong("Render animation");
-        let ffmpeg = halfgrain::motion::ffmpeg_available();
+        let movies = halfgrain::motion::movie_export_available();
         let mut format = timeline.format;
         for f in halfgrain::motion::Format::ALL {
-            let usable = ffmpeg || !f.needs_ffmpeg();
+            let usable = movies || !f.needs_movie_encoder();
             ui.add_enabled_ui(usable, |ui| {
                 ui.selectable_value(&mut format, f, f.label())
                     .on_hover_text(f.hint())
-                    .on_disabled_hover_text("Requires FFmpeg");
+                    .on_disabled_hover_text("Requires macOS video support or FFmpeg");
             });
         }
         if format != timeline.format {
             timeline.to_mut().format = format;
         }
         ui.separator();
-        let usable = ffmpeg || !format.needs_ffmpeg();
+        let usable = movies || !format.needs_movie_encoder();
         if ui
             .add_enabled(usable, egui::Button::new("Choose destination…"))
             .on_hover_text(format.hint())
-            .on_disabled_hover_text("Install FFmpeg, or choose GIF, WebP or PNG frames")
+            .on_disabled_hover_text("Choose GIF, WebP or PNG frames, or install FFmpeg")
             .clicked()
         {
             ui.close();

@@ -75,20 +75,28 @@ pub(crate) const BASE_SIDE: usize = 1600;
 
 impl Source {
     pub fn new(width: usize, height: usize, w: usize, h: usize, rgba: &[u8]) -> Self {
-        assert_eq!(rgba.len(), w * h * 4);
+        Self::from_bytes::<4>(width, height, w, h, rgba)
+    }
+
+    pub(crate) fn from_bytes<const N: usize>(
+        width: usize,
+        height: usize,
+        w: usize,
+        h: usize,
+        bytes: &[u8],
+    ) -> Self {
+        assert_eq!(bytes.len(), w * h * N);
+        let (pixels, _) = bytes.as_chunks::<N>();
         let plane = |c: usize| {
-            rgba.iter()
-                .skip(c)
-                .step_by(4)
-                .map(|&v| f32::from(v))
-                .collect::<Plane>()
+            let read = |p: &[u8; N]| f32::from(p[c]);
+            if pixels.len() < 65536 {
+                pixels.iter().map(read).collect::<Plane>()
+            } else {
+                pixels.par_iter().with_min_len(32768).map(read).collect()
+            }
         };
-        let alpha = rgba
-            .iter()
-            .skip(3)
-            .step_by(4)
-            .any(|&a| a < 255)
-            .then(|| plane(3).iter().map(|v| v / 255.0).collect());
+        let alpha = (N == 4 && pixels.iter().any(|p| p[3] != 255))
+            .then(|| pixels.iter().map(|p| f32::from(p[3]) / 255.).collect());
         Self {
             width,
             height,
@@ -249,6 +257,15 @@ fn resample(p: &[f32], w: usize, h: usize, gw: usize, gh: usize, sx: f64, sy: f6
     if sx == 1.0 && sy == 1.0 && gw == w && gh == h {
         return p.to_vec();
     }
+    resample_with((w, h), (gw, gh), (sx, sy), |i| p[i])
+}
+
+fn resample_with(
+    (w, h): (usize, usize),
+    (gw, gh): (usize, usize),
+    (sx, sy): (f64, f64),
+    sample: impl Fn(usize) -> f32 + Sync,
+) -> Plane {
     let spans = |n: usize, count: usize, scale: f64| {
         (0..count)
             .map(|i| {
@@ -270,7 +287,7 @@ fn resample(p: &[f32], w: usize, h: usize, gw: usize, gh: usize, sx: f64, sy: f6
                     let dy = bottom.min((y + 1) as f64) - top.max(y as f64);
                     for x in xr.clone() {
                         let dx = right.min((x + 1) as f64) - left.max(x as f64);
-                        sum += dx * dy * f64::from(p[y * w + x]);
+                        sum += dx * dy * f64::from(sample(y * w + x));
                     }
                 }
                 *v = (sum / ((right - left) * (bottom - top)).max(f64::EPSILON)) as f32;
@@ -863,13 +880,12 @@ impl Source {
         let resize = |q: &[f32]| resize(q, (self.w, self.h), (w, h));
         let alpha = self.alpha.as_deref().map(resize);
         let rgb = std::array::from_fn(|k| {
-            let mut channel = self.rgb[k].iter().copied().map(linear).collect::<Plane>();
-            if let Some(a) = &self.alpha {
-                for (v, a) in channel.iter_mut().zip(a) {
-                    *v *= a;
-                }
-            }
-            let mut small = resize(&channel);
+            let mut small = resample_with(
+                (self.w, self.h),
+                (w, h),
+                (self.w as f64 / w as f64, self.h as f64 / h as f64),
+                |i| linear(self.rgb[k][i]) * self.alpha.as_ref().map_or(1., |a| a[i]),
+            );
             for (i, v) in small.iter_mut().enumerate() {
                 let a = alpha.as_ref().map_or(1., |a| a[i]);
                 *v = if a > 0. { encoded(*v / a) } else { 0. };

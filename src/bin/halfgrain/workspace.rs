@@ -24,6 +24,7 @@ pub(super) struct Workspace {
     pub(super) styles_open: bool,
     pub(super) hide_left: bool,
     pub(super) hide_right: bool,
+    previous_panels: Option<(bool, bool)>,
     pub(super) fit_insets: Vec2,
     pub(super) zoom: f32,
     pub(super) unit: f32,
@@ -64,9 +65,13 @@ impl App {
             *self.workspace.zoom_by.get_or_insert(1.) *= 0.8;
         }
         if cmd(Key::Backslash) {
-            let hide = !(self.workspace.hide_left && self.workspace.hide_right);
-            self.workspace.hide_left = hide;
-            self.workspace.hide_right = hide;
+            let w = &mut self.workspace;
+            if w.hide_left && w.hide_right {
+                (w.hide_left, w.hide_right) = w.previous_panels.take().unwrap_or_default();
+            } else {
+                w.previous_panels = Some((w.hide_left, w.hide_right));
+                (w.hide_left, w.hide_right) = (true, true);
+            }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
             || cmd(Key::Y)
@@ -94,6 +99,9 @@ impl App {
     }
 
     pub(super) fn top_bar(&mut self, ui: &mut Ui) {
+        if !self.workspace.hide_left || !self.workspace.hide_right {
+            self.workspace.previous_panels = None;
+        }
         let width = if ui.available_width() < 900. {
             264.
         } else {
@@ -294,13 +302,15 @@ impl App {
 }
 
 fn panel_button(ui: &mut Ui, hidden: &mut bool, left: bool) {
+    let side = if left { "library" } else { "inspector" };
+    let action = if *hidden { "Show" } else { "Hide" };
     let r = ui
         .add_sized([28., 26.], egui::Button::new("").frame_when_inactive(false))
-        .on_hover_text(if left {
-            "Toggle library"
-        } else {
-            "Toggle inspector"
-        });
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{action} {side}\nHide or restore panels  ⌘\\"));
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{action} {side}"))
+    });
     if r.clicked() {
         *hidden = !*hidden;
     }

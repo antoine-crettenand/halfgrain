@@ -117,7 +117,7 @@ fn ranks(n: usize, levels: f64, r: &[u16]) -> Matrix {
         d: r.iter().map(|&v| (f64::from(v) + 0.5) / levels).collect(),
     }
 }
-fn blue_noise(n: usize) -> Matrix {
+fn blue_noise_ranks(n: usize, seed: i64) -> Vec<u16> {
     let total = n * n;
     let spread: Vec<f32> = (0..total)
         .map(|i| {
@@ -155,7 +155,7 @@ fn blue_noise(n: usize) -> Matrix {
     let start = total / 10;
     let (mut count, mut i) = (0, 0);
     while count < start {
-        let p = (hash(i, 77) * total as f64) as usize;
+        let p = (hash(i, seed) * total as f64) as usize;
         if !on[p] {
             put(&mut energy, &mut on, p, true);
             count += 1;
@@ -184,10 +184,20 @@ fn blue_noise(n: usize) -> Matrix {
         put(&mut energy, &mut on, p, true);
         rank[p] = r as u16;
     }
-    ranks(n, total as f64, &rank)
+    rank
 }
 
-static BLUE: LazyLock<Matrix> = LazyLock::new(|| blue_noise(64));
+static BLUE: LazyLock<Matrix> = LazyLock::new(|| ranks(64, 4096., &blue_noise_ranks(64, 77)));
+
+#[test]
+fn stochastic_tile_matches_generator() {
+    let ranks = blue_noise_ranks(64, 173);
+    let bytes: Vec<_> = ranks.into_iter().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(
+        bytes.as_slice(),
+        include_bytes!("../../assets/stochastic.u16le")
+    );
+}
 
 static CLUSTER: LazyLock<Matrix> = LazyLock::new(|| {
     ranks(

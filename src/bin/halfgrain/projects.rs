@@ -1,5 +1,5 @@
 use super::*;
-use halfgrain::project::{Project, Session, Snapshot, SourceFile};
+use halfgrain::project::{Project, Revision, Session, Snapshot, SourceFile};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) struct Shot {
@@ -19,6 +19,7 @@ pub(super) struct Book {
     independent: bool,
     pub(super) path: Option<PathBuf>,
     pub(super) saved: Option<Session>,
+    revision: Option<Revision>,
     pub(super) linked: bool,
     pub(super) saving: Option<PathBuf>,
     pub(super) shots: Vec<Shot>,
@@ -76,8 +77,11 @@ impl Book {
         }
     }
 
-    pub(super) fn new(source: SourceFile, project: Option<(PathBuf, Session)>) -> Self {
-        let (path, saved) = project.unzip();
+    pub(super) fn new(source: SourceFile, project: Option<(PathBuf, Session, Revision)>) -> Self {
+        let (path, saved, revision) = match project {
+            Some((path, session, revision)) => (Some(path), Some(session), Some(revision)),
+            None => (None, None, None),
+        };
         let linked = path.is_some() && source.path.is_some();
         let parked = saved.as_ref().map(|s| (s.params.clone(), vec![], vec![]));
         let shots: Vec<_> = saved
@@ -111,6 +115,7 @@ impl Book {
                 .map(|s| s.timeline.clone())
                 .unwrap_or_default(),
             saved,
+            revision,
             linked,
             saving: None,
             next: shots.len() as u64,
@@ -375,7 +380,7 @@ impl App {
     pub(super) fn finish_save(
         &mut self,
         id: u64,
-        result: Result<(PathBuf, Session, bool), String>,
+        result: Result<(PathBuf, Session, bool, Revision), String>,
     ) {
         let Some(book) = self.book_mut(id) else {
             return;
@@ -384,12 +389,13 @@ impl App {
             return;
         }
         match result {
-            Ok((path, session, linked)) => {
+            Ok((path, session, linked, revision)) => {
                 if book.saving.as_ref() != Some(&path) {
                     return;
                 }
                 book.saving = None;
                 book.saved = Some(session);
+                book.revision = Some(revision);
                 book.path = Some(path.clone());
                 book.linked = linked;
                 self.studio.remember(&path);
@@ -413,7 +419,8 @@ impl App {
             return;
         }
         let existing = b.path.clone().filter(|_| !as_new);
-        let linked = if existing.is_some() { b.linked } else { linked };
+        let current_path = existing.is_some();
+        let linked = if current_path { b.linked } else { linked };
         let Some(path) = existing.or_else(|| {
             rfd::FileDialog::new()
                 .add_filter("Halfgrain", &["halfgrain"])
@@ -437,6 +444,17 @@ impl App {
             self.status = "That project is open in another document".into();
             return;
         }
+        let expected = if b.owns(&path) {
+            b.revision
+        } else {
+            match Revision::read(&path) {
+                Ok(revision) => revision,
+                Err(e) => {
+                    self.status = format!("Cannot check destination: {e}");
+                    return;
+                }
+            }
+        };
         let id = doc.id;
         let project = Project {
             source: b.source.clone(),
@@ -449,8 +467,8 @@ impl App {
         self.docs[self.current].book.saving = Some(path.clone());
         self.status = "Saving project…".into();
         self.worker.spawn(move |send| {
-            send(match project.save(&path, linked, true) {
-                Ok(()) => Event::Saved(id, path, Box::new(project.session), linked),
+            send(match project.save_checked(&path, linked, expected) {
+                Ok(revision) => Event::Saved(id, path, Box::new(project.session), linked, revision),
                 Err(e) => Event::SaveFailed(id, format!("Cannot save project: {e}")),
             })
         });
@@ -756,9 +774,6 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.studio.closing {
             self.request_close(ctx);
         }
-        if self.export_open {
-            return;
-        }
         #[cfg(target_os = "macos")]
         while let Some(event) = self
             .studio
@@ -766,7 +781,12 @@ impl App {
             .as_ref()
             .and_then(|rx| rx.try_recv().ok())
         {
-            self.menu_command(ctx, &event.id.0);
+            if !self.export_open && self.studio.imports.is_empty() {
+                self.menu_command(ctx, &event.id.0);
+            }
+        }
+        if self.export_open || !self.studio.imports.is_empty() {
+            return;
         }
         if !ctx.text_edit_focused() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
@@ -792,7 +812,15 @@ impl App {
             self.studio.events = Some(rx);
             let menu = Menu::new();
             let app = Submenu::new("Halfgrain", true);
-            let _ = app.append(&Native::about(Some("About Halfgrain"), None));
+            let _ = app.append(&Native::about(
+                Some("About Halfgrain"),
+                Some(muda::AboutMetadata {
+                    name: Some("Halfgrain".into()),
+                    version: Some(env!("CARGO_PKG_VERSION").into()),
+                    copyright: Some("Copyright © 2026 Antoine Crettenand · MIT License".into()),
+                    ..Default::default()
+                }),
+            ));
             let _ = app.append(&Native::hide(None));
             let _ = app.append(&MenuItem::with_id("quit", "Quit Halfgrain", true, None));
             let _ = menu.append(&app);
@@ -892,6 +920,12 @@ impl Shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_revision() -> Revision {
+        Revision::read(std::path::Path::new("tests/fixtures/v1-embedded.halfgrain"))
+            .unwrap()
+            .unwrap()
+    }
     use Algorithm::*;
 
     #[test]
@@ -914,7 +948,10 @@ mod tests {
             bytes: Arc::from(SAMPLE),
         };
         let path = PathBuf::from("test.halfgrain");
-        let book = Book::new(source, Some((path.clone(), Session::default())));
+        let book = Book::new(
+            source,
+            Some((path.clone(), Session::default(), fixture_revision())),
+        );
         let draft = |crc, saved, frames| Recovery {
             crc,
             saved,
@@ -991,7 +1028,11 @@ mod tests {
         let json = serde_json::to_vec(&session).unwrap();
         let restored = Book::new(
             source.clone(),
-            Some(("test.hg".into(), serde_json::from_slice(&json).unwrap())),
+            Some((
+                "test.hg".into(),
+                serde_json::from_slice(&json).unwrap(),
+                fixture_revision(),
+            )),
         );
         assert_eq!(restored.pattern_choices[&Jarvis], Stucki);
         assert!(!restored.dirty(&params));
@@ -1018,7 +1059,10 @@ mod tests {
         app.request_close(&ctx);
         assert!(!app.studio.closing);
         let stale = app.docs[0].book.session(&app.params);
-        app.finish_save(app.docs[0].id, Ok(("other.halfgrain".into(), stale, false)));
+        app.finish_save(
+            app.docs[0].id,
+            Ok(("other.halfgrain".into(), stale, false, fixture_revision())),
+        );
         assert!(app.docs[0].book.saving.is_some());
         assert!(app.docs[0].book.path.is_none());
         app.docs[0].book.saving = None;
@@ -1082,6 +1126,16 @@ mod tests {
         let saved = Project::open(&path, None).unwrap();
         assert!(saved.session.params.invert);
         assert!(saved.session.snapshots[0].params.invert);
+        app.save_project(false, false);
+        wait(&mut app);
+        assert!(!app.docs[0].book.dirty(&app.params));
+        std::fs::write(&path, b"newer external edits").unwrap();
+        app.params.invert = true;
+        app.save_project(false, false);
+        wait(&mut app);
+        assert!(app.status.contains("Save As"), "{}", app.status);
+        assert!(app.docs[0].book.dirty(&app.params));
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer external edits");
         std::fs::remove_file(path).unwrap();
         app.exporting = true;
         app.request_close(&ctx);
@@ -1118,5 +1172,32 @@ mod tests {
             app.menu_command(&ctx, "export");
             assert!(app.export_open);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_menu_edits_do_not_replay_after_export() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, vec![]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.studio.events = Some(rx);
+        let initial = app.params.invert;
+        app.export_open = true;
+        tx.send(muda::MenuEvent {
+            id: "invert".into(),
+        })
+        .unwrap();
+        app.project_events(&ctx);
+        assert_eq!(app.params.invert, initial);
+        app.export_open = false;
+        app.project_events(&ctx);
+        assert_eq!(app.params.invert, initial);
+        tx.send(muda::MenuEvent {
+            id: "invert".into(),
+        })
+        .unwrap();
+        app.project_events(&ctx);
+        assert_ne!(app.params.invert, initial);
     }
 }

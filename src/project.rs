@@ -103,6 +103,63 @@ pub struct Project {
     pub source: SourceFile,
     pub session: Session,
 }
+const VERSION: u32 = 1;
+
+impl Manifest {
+    fn decode(data: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+
+        let Version { version } = serde_json::from_slice(data)?;
+        if version != VERSION {
+            return Err(format!("Unsupported Halfgrain project version {version}. This build reads version {VERSION}.").into());
+        }
+        let manifest: Self = serde_json::from_slice(data)
+            .map_err(|e| format!("Invalid Halfgrain project settings: {e}"))?;
+        validate_name(&manifest.name)?;
+        manifest.session.timeline.validate()?;
+        Ok(manifest)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revision {
+    modified: std::time::SystemTime,
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl Revision {
+    fn from_metadata(meta: std::fs::Metadata) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            modified: meta.modified()?,
+            size: meta.len(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+
+    pub fn read(path: &Path) -> Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(Self::from_metadata(meta)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn check(path: &Path, expected: Option<Self>) -> Result<()> {
+        if Self::read(path)? != expected {
+            return Err("Project changed on disk. Use Save As to keep both versions.".into());
+        }
+        Ok(())
+    }
+}
+
 const MAX_MANIFEST: usize = 16 << 20;
 const MAX_SOURCE: usize = 3_500_000_000;
 fn header(name: &str, size: u32, check: u32) -> Vec<u8> {
@@ -161,12 +218,30 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn matches_source(path: &Path, bytes: &[u8]) -> Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0; 65536];
+    for chunk in bytes.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..chunk.len()])?;
+        if &buffer[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
+}
+
 impl SourceFile {
     fn check_destination(&self, path: &Path, overwrite: bool) -> Result<()> {
         if let Some(input) = &self.path
             && files::destination_key(input)? == files::destination_key(path)?
         {
             return Err(format!("Cannot replace the project source: {}", path.display()).into());
+        }
+        if path.is_symlink() {
+            return Err("Cannot replace a symbolic link. Use Save As.".into());
         }
         if path.try_exists()? && (!overwrite || !path.is_file()) {
             return Err(format!("Destination already exists: {}", path.display()).into());
@@ -176,6 +251,22 @@ impl SourceFile {
 }
 impl Project {
     pub fn save(&self, path: &Path, linked: bool, overwrite: bool) -> Result<()> {
+        let expected = if overwrite {
+            Revision::read(path)?
+        } else {
+            None
+        };
+        self.save_checked(path, linked, expected).map(|_| ())
+    }
+
+    pub fn save_checked(
+        &self,
+        path: &Path,
+        linked: bool,
+        expected: Option<Revision>,
+    ) -> Result<Revision> {
+        Revision::check(path, expected)?;
+        let overwrite = expected.is_some();
         self.session.timeline.validate()?;
         let src = &self.source;
         validate_name(&src.name)?;
@@ -195,12 +286,12 @@ impl Project {
         }
         let crc = crc32fast::hash(&src.bytes);
         if let Some(file) = &link
-            && crc32fast::hash(&std::fs::read(file)?) != crc
+            && !matches_source(file, &src.bytes)?
         {
             return Err("Source changed. Save an embedded copy instead.".into());
         }
         let manifest = serde_json::to_vec_pretty(&Manifest {
-            version: 1,
+            version: VERSION,
             name: src.name.clone(),
             link,
             source_crc: crc,
@@ -208,6 +299,9 @@ impl Project {
         })?;
         if manifest.len() > MAX_MANIFEST {
             return Err("Project settings exceed 16 MB".into());
+        }
+        if Manifest::decode(&manifest)?.session != self.session {
+            return Err("Project settings cannot be saved without losing changes".into());
         }
         let pending = files::stage(path, |w| {
             let mut headers = vec![header(
@@ -226,22 +320,41 @@ impl Project {
             w.write_all(&directory(&headers))?;
             Ok(())
         })?;
+        let revision = Revision::from_metadata(pending.metadata()?)?;
         if overwrite {
+            Revision::check(path, expected)?;
             src.check_destination(path, overwrite)?;
             pending.replace()?;
         } else {
             files::publish(vec![pending])?;
         }
-        Ok(())
+        Ok(revision)
     }
     pub fn open(path: &Path, relink: Option<&Path>) -> Result<Self> {
-        let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+        Self::open_with_revision(path, relink).map(|(project, _)| project)
+    }
+
+    pub fn open_with_revision(path: &Path, relink: Option<&Path>) -> Result<(Self, Revision)> {
+        let file = std::fs::File::open(path)?;
+        let revision = Revision::from_metadata(file.metadata()?)?;
+        let mut f = std::io::BufReader::new(file);
         let mut headers = vec![];
-        let mut m: Manifest =
-            serde_json::from_slice(&entry(&mut f, "manifest.json", MAX_MANIFEST, &mut headers)?)?;
-        validate_name(&m.name)?;
-        if m.version != 1 {
-            return Err(format!("Unsupported Halfgrain project version {}", m.version).into());
+        let mut m = Manifest::decode(&entry(&mut f, "manifest.json", MAX_MANIFEST, &mut headers)?)?;
+        let embedded = if m.link.is_none() {
+            Some(entry(&mut f, "source/original", MAX_SOURCE, &mut headers)?)
+        } else {
+            None
+        };
+        let expected = directory(&headers);
+        let mut footer = vec![];
+        f.by_ref()
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut footer)?;
+        if footer != expected {
+            return Err("Incomplete project directory".into());
+        }
+        if revision != Revision::from_metadata(f.get_ref().metadata()?)? {
+            return Err("Project changed while opening. Reopen the project.".into());
         }
         let bytes = if let Some(link) = &mut m.link {
             if let Some(replacement) = relink {
@@ -253,31 +366,52 @@ impl Project {
             if link.metadata()?.len() > MAX_SOURCE as u64 {
                 return Err("Linked source exceeds 3.5 GB".into());
             }
-            std::fs::read(link)?
+            let mut bytes = Vec::new();
+            std::fs::File::open(link)?
+                .take(MAX_SOURCE as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_SOURCE {
+                return Err("Linked source exceeds 3.5 GB".into());
+            }
+            bytes
         } else {
-            entry(&mut f, "source/original", MAX_SOURCE, &mut headers)?
+            embedded.ok_or("Missing embedded source")?
         };
-        let expected = directory(&headers);
-        let mut footer = vec![];
-        f.take(expected.len() as u64 + 1).read_to_end(&mut footer)?;
-        if footer != expected {
-            return Err("Incomplete project directory".into());
-        }
         if crc32fast::hash(&bytes) != m.source_crc {
             return Err("Source differs from the saved original. Use Relink project…".into());
         }
-        m.session.timeline.validate()?;
         m.session.params = m.session.params.sanitised();
         for snap in &mut m.session.snapshots {
             snap.params = std::mem::take(&mut snap.params).sanitised();
         }
-        Ok(Self {
-            source: SourceFile {
-                name: m.name,
-                path: m.link,
-                bytes: bytes.into(),
+        Ok((
+            Self {
+                source: SourceFile {
+                    name: m.name,
+                    path: m.link,
+                    bytes: bytes.into(),
+                },
+                session: m.session,
             },
-            session: m.session,
-        })
+            revision,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn future_versions_are_identified_before_parsing_their_settings() {
+        let error =
+            Manifest::decode(br#"{"version":2,"new_field":true,"session":"different format"}"#)
+                .err()
+                .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Unsupported Halfgrain project version 2")
+        );
     }
 }

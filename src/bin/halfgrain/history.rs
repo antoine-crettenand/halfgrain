@@ -248,7 +248,7 @@ fn describe(a: &Params, b: &Params) -> String {
             }
         };
         ($field:ident,$label:literal) => {
-            field!($field, $label, |v| format!("{v}"))
+            field!($field, $label, |v| format!("{v}{}", widgets::unit($label)))
         };
     }
     let state = |on: bool| if on { "On" } else { "Off" };
@@ -279,7 +279,7 @@ fn describe(a: &Params, b: &Params) -> String {
     } else {
         "Pixel"
     });
-    field!(angle, "Angle", |v| format!("{v}°"));
+    field!(angle, "Angle");
     field!(depth, "Depth");
     field!(bleed, "Ink bleed");
     for c in halfgrain::params::CONTROLS {

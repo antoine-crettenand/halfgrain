@@ -600,3 +600,15 @@ fn changing_size_keeps_the_picture_in_place() {
     desk.draw(vec![]);
     assert_eq!(desk.app.workspace.zoom * ctx.pixels_per_point(), 1.);
 }
+
+#[test]
+fn first_halftone_selection_has_visible_dots_and_remembers_fine_spacing() {
+    let mut desk = Desk::new();
+    desk.app.select_pattern(Algorithm::Circle);
+    assert_eq!((desk.app.params.size, desk.app.params.pixel), (3., 1.));
+    desk.app.params.size = 1.;
+    desk.app.select_pattern(Algorithm::Jarvis);
+    assert_eq!(desk.app.params.size, 1.);
+    desk.app.select_pattern(Algorithm::Circle);
+    assert_eq!(desk.app.params.size, 1.);
+}

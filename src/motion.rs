@@ -1,4 +1,5 @@
 mod export;
+mod video;
 use crate::{
     engine::effects::Field,
     engine::{self, Source},
@@ -12,6 +13,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
 };
+pub use video::movie_export_available;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -334,7 +336,7 @@ impl Format {
             Format::Frames => None,
         }
     }
-    pub fn needs_ffmpeg(self) -> bool {
+    pub fn needs_movie_encoder(self) -> bool {
         matches!(self, Format::Mp4 | Format::ProRes)
     }
     pub fn destination(self, path: &Path) -> std::path::PathBuf {
@@ -353,18 +355,6 @@ impl Format {
         }
         path
     }
-}
-
-pub fn ffmpeg_available() -> bool {
-    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| {
-        tool("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -633,12 +623,11 @@ impl VideoReader {
         {
             return Err("Invalid video dimensions or timing".into());
         }
-        let mut cmd = video_input(path, fps, first, Some(size), count);
-        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        let mut cmd = video::input(path, fps, first, Some(size), count, false)?;
         let child = cmd
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Cannot start FFmpeg: {e}"))?;
+            .map_err(|e| format!("Cannot start video decoder: {e}"))?;
         Ok(Self {
             child: Process(child),
             size,
@@ -668,6 +657,21 @@ impl VideoReader {
 }
 
 pub fn video_timing(path: &Path) -> Result<(usize, usize)> {
+    video::check_import(path)?;
+    let (rate, seconds) = if let Some(cmd) = video::native() {
+        video::timing(cmd, path)?
+    } else {
+        ffprobe_timing(path)?
+    };
+    let fps = rate.round().clamp(1., 120.) as usize;
+    let frames = (seconds * fps as f64).round() as usize;
+    if frames < 2 {
+        return Err("Video is shorter than two timeline frames".into());
+    }
+    Ok((fps, frames.min(1_000_000_000)))
+}
+
+fn ffprobe_timing(path: &Path) -> Result<(f64, f64)> {
     let info = tool("ffprobe")
         .args([
             "-v",
@@ -705,12 +709,7 @@ pub fn video_timing(path: &Path) -> Result<(usize, usize)> {
         .or_else(|| num(&track["nb_frames"]).map(|n| n / rate))
         .or_else(|| num(&data["format"]["duration"]))
         .ok_or("Unknown video duration")?;
-    let fps = rate.round().clamp(1., 120.) as usize;
-    let frames = (seconds * fps as f64).round() as usize;
-    if frames < 2 {
-        return Err("Video is shorter than two timeline frames".into());
-    }
-    Ok((fps, frames.min(1_000_000_000)))
+    Ok((rate, seconds))
 }
 
 fn video_input(
@@ -749,17 +748,17 @@ pub fn poster(clip: &Clip, thumbnail: bool) -> Result<Vec<u8>> {
     if clip.fps == 0 {
         return Err("Invalid video rate".into());
     }
-    let mut cmd = video_input(
+    let mut cmd = video::input(
         &clip.path,
         clip.fps,
         clip.first,
         thumbnail.then_some((640, 360)),
         1,
-    );
+        true,
+    )?;
     let output = cmd
-        .args(["-c:v", "png", "-f", "image2pipe", "pipe:1"])
         .output()
-        .map_err(|e| format!("Cannot start FFmpeg: {e}"))?;
+        .map_err(|e| format!("Cannot start video decoder: {e}"))?;
     if !output.status.success() || output.stdout.is_empty() {
         return Err("Cannot decode first video frame".into());
     }

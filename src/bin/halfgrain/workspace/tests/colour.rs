@@ -482,3 +482,23 @@ fn automatic_ink_picker_keeps_slider_and_original_matches() {
     desk.settle();
     assert_eq!(desk.app.extracted.as_ref(), Some(&before));
 }
+
+#[test]
+fn arrows_browse_palette_rows_and_leave_text_edits_alone() {
+    let mut desk = Desk::new();
+    desk.click_left("Palettes");
+    desk.click_left("Lava lamp");
+    let group = &crate::palettes::collections()[0].palettes;
+    for (key, index) in [
+        (Key::ArrowRight, 1),
+        (Key::ArrowDown, 3),
+        (Key::ArrowLeft, 2),
+        (Key::ArrowUp, 0),
+    ] {
+        desk.key(key);
+        assert_eq!(desk.app.params.palette.as_ref(), Some(&group[index].1));
+    }
+    desk.type_in_library("Palette name", "Proof");
+    desk.key(Key::ArrowRight);
+    assert_eq!(desk.app.params.palette.as_ref(), Some(&group[0].1));
+}

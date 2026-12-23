@@ -1,0 +1,38 @@
+use eframe::egui::Context;
+use std::{
+    ffi::{CStr, OsStr, c_char},
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
+    sync::{Mutex, OnceLock},
+};
+
+static QUEUE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static CONTEXT: OnceLock<Context> = OnceLock::new();
+
+unsafe extern "C" {
+    fn halfgrain_install_documents();
+}
+
+pub(super) fn install() {
+    unsafe { halfgrain_install_documents() }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn halfgrain_open_document(path: *const c_char) {
+    if path.is_null() {
+        return;
+    }
+    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let file = PathBuf::from(OsStr::from_bytes(bytes));
+    if let Ok(mut queue) = QUEUE.lock() {
+        queue.push(file);
+    }
+    if let Some(ctx) = CONTEXT.get() {
+        ctx.request_repaint();
+    }
+}
+
+pub(super) fn take(ctx: &Context) -> Vec<PathBuf> {
+    CONTEXT.get_or_init(|| ctx.clone());
+    std::mem::take(&mut *QUEUE.lock().unwrap())
+}

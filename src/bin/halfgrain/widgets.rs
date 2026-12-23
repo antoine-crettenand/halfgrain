@@ -56,6 +56,17 @@ fn help(label: &str) -> Option<&'static str> {
     })
 }
 
+pub(super) fn unit(label: &str) -> &'static str {
+    match label {
+        "Angle" | "Hue" | "Rotation" | "Hue rotation" => "°",
+        "Ink bleed" | "Spread" | "Sharpen" | "Blur" | "Denoise / noise" | "Saturation"
+        | "Ink density" | "Dot gain" | "Softness" | "Paper grain" | "Drift" | "Pressure"
+        | "Dropout" | "Streaks" | "Ink amount" | "Midtone amount" | "Shadow amount"
+        | "Alpha cutoff" => "%",
+        _ => "",
+    }
+}
+
 pub(super) fn slider(
     ui: &mut Ui,
     label: &str,
@@ -64,7 +75,15 @@ pub(super) fn slider(
     step: f64,
     reset: f64,
 ) {
-    slider_with_help(ui, (label, ""), help(label), value, range, step, reset);
+    slider_with_help(
+        ui,
+        (label, unit(label)),
+        help(label),
+        value,
+        range,
+        step,
+        reset,
+    );
 }
 
 fn slider_label(ui: &mut Ui, label: &str, help: Option<&str>, width: f32) -> Response {
@@ -155,7 +174,7 @@ pub(super) fn pattern_slider(
             } else {
                 format!("Keep {label} when switching patterns.\nOption-click to unlock all.")
             });
-        slider_body(ui, value, range, step, reset, "");
+        slider_body(ui, value, range, step, reset, unit(label));
         r
     })
     .inner
@@ -237,11 +256,15 @@ fn slider_body(
     reset: f64,
     suffix: &str,
 ) {
-    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(40.0);
+    const VALUE_WIDTH: f32 = 60.;
+    ui.spacing_mut().slider_width =
+        (ui.available_width() - VALUE_WIDTH - ui.spacing().item_spacing.x).max(40.);
+    ui.spacing_mut().button_padding.x = 2.;
     let opacity = ui.opacity();
     ui.set_opacity(0.);
     let r = ui.add(
         egui::Slider::new(value, range.clone())
+            .clamping(egui::SliderClamping::Edits)
             .step_by(step)
             .show_value(false),
     );
@@ -293,11 +316,13 @@ fn slider_body(
         ui,
         egui::DragValue::new(value)
             .range(range)
+            .clamp_existing_to_range(false)
             .speed(step)
             .suffix(suffix)
-            .max_decimals(if step == 0.25 || step < 0.1 { 2 } else { 1 }),
-        Some([54.0, 22.0]),
-    );
+            .max_decimals(2),
+        Some([VALUE_WIDTH, 22.0]),
+    )
+    .on_hover_text("Click to type · Drag to adjust · Shift-drag for fine control");
 }
 
 pub(super) fn int_slider(
@@ -343,7 +368,7 @@ pub(super) fn tonal_ink(ui: &mut Ui, label: &str, colour: &mut Rgb, amount: &mut
         {
             *amount = 50.;
         }
-        slider_body(ui, amount, 0.0..=100.0, 1.0, 50., "");
+        slider_body(ui, amount, 0.0..=100.0, 1.0, 50., "%");
     });
 }
 
@@ -351,8 +376,10 @@ pub(super) fn ink(ui: &mut Ui, label: &str, colour: &mut Rgb, amount: &mut f64) 
     ui.horizontal(|ui| {
         super::picker::button(ui, colour);
         let used = ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
-        row_label(ui, label, LABEL - used);
-        slider_body(ui, amount, 0.0..=100.0, 1.0, 50., "");
+        if slider_label(ui, label, None, LABEL - used).double_clicked() {
+            *amount = 50.;
+        }
+        slider_body(ui, amount, 0.0..=100.0, 1.0, 50., "%");
     });
 }
 

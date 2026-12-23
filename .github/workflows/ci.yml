@@ -34,7 +34,9 @@ jobs:
             brew install ffmpeg
           fi
           cargo test --locked --bin halfgrain --test studio -- --ignored --skip animation_preview_benchmark
+      - name: Test third-party notice collection
+        run: python3 -B scripts/test-notices.py
       - name: Build and verify macOS package
         run: |
           ./scripts/package-macos.sh
-          unzip -tq target/release/Halfgrain.zip
+          ./scripts/test-macos.sh

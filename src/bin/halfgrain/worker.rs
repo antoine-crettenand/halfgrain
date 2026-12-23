@@ -3,7 +3,8 @@ use halfgrain::engine::{self, Coverage, Quality, RenderContext, RenderRequest, S
 use halfgrain::files::{self, ExportKind, Picture, Result};
 use halfgrain::motion;
 use halfgrain::params::{Algorithm, Mode, Params, Rgb, Swatch};
-use halfgrain::project::{Project, Session, SourceFile};
+use halfgrain::project::{Project, Revision, Session, SourceFile};
+use rayon::prelude::*;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Weak};
@@ -33,7 +34,7 @@ pub(super) enum Event {
     VideoImport(super::timeline::Import),
     Poster(u64, Result<ColorImage>),
     SaveFailed(u64, String),
-    Saved(u64, PathBuf, Box<Session>, bool),
+    Saved(u64, PathBuf, Box<Session>, bool, Revision),
     Snapshot(u64, u64, bool, ColorImage),
 
     Opened(OpenedDocument),
@@ -113,7 +114,14 @@ fn decode(stream: &mut Option<Stream>, job: &mut PreviewJob) -> Result<Option<Vi
     job.source = s.source.clone();
     Ok(Some(VideoFrame {
         source: s.source.clone(),
-        image: ColorImage::from_rgba_unmultiplied([size.0, size.1], &s.bytes),
+        image: ColorImage::new(
+            [size.0, size.1],
+            s.bytes
+                .par_chunks_exact(4)
+                .with_min_len(32768)
+                .map(|p| eframe::egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+                .collect(),
+        ),
     }))
 }
 
@@ -169,7 +177,8 @@ pub(super) struct Worker {
 
 fn to_image(px: &[u32], w: usize, h: usize) -> ColorImage {
     let pixels = px
-        .iter()
+        .par_iter()
+        .with_min_len(32768)
         .map(|v| {
             let [r, g, b, a] = v.to_le_bytes();
             eframe::egui::Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -309,12 +318,13 @@ impl Worker {
                         .extension()
                         .is_some_and(|x| x.eq_ignore_ascii_case("halfgrain"))
                     {
-                        let project = Project::open(&path, relink.as_deref())?;
+                        let (project, revision) =
+                            Project::open_with_revision(&path, relink.as_deref())?;
                         let picture = files::open_bytes(&project.source.bytes)?;
                         return Ok(opened(
                             project.source,
                             picture,
-                            Some((path.clone(), project.session)),
+                            Some((path.clone(), project.session, revision)),
                         ));
                     }
                     if path.extension().is_some_and(|ext| {
@@ -521,7 +531,7 @@ fn opened(
         proxy,
         view,
     }: Picture,
-    project: Option<(PathBuf, Session)>,
+    project: Option<(PathBuf, Session, Revision)>,
 ) -> Event {
     const SIDE: u32 = 84;
     let (w, h) = view.dimensions();

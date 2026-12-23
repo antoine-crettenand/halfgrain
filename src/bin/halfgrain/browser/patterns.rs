@@ -1,26 +1,6 @@
 use super::*;
 use crate::catalogue::{TILES, tile_for};
 
-fn navigate(rows: &[&[Algorithm]], current: Algorithm, key: Key) -> Option<Algorithm> {
-    let (row, col) = rows
-        .iter()
-        .enumerate()
-        .find_map(|(i, row)| row.iter().position(|&a| a == current).map(|j| (i, j)))?;
-    let prev = (row + rows.len() - 1) % rows.len();
-    let next = (row + 1) % rows.len();
-    match key {
-        Key::ArrowLeft if col == 0 => rows[prev].last().copied(),
-        Key::ArrowRight if col + 1 == rows[row].len() => rows[next].first().copied(),
-        Key::ArrowLeft => Some(rows[row][col - 1]),
-        Key::ArrowRight => Some(rows[row][col + 1]),
-        Key::ArrowUp | Key::ArrowDown => {
-            let row = &rows[if key == Key::ArrowUp { prev } else { next }];
-            Some(row[col.min(row.len() - 1)])
-        }
-        _ => None,
-    }
-}
-
 impl App {
     pub(super) fn pattern_browser(&mut self, ui: &mut Ui) {
         let Some(doc) = self.doc() else {
@@ -85,21 +65,8 @@ impl App {
                                 }
                                 if r.clicked() {
                                     choice = Some(a);
-                                    r.request_focus();
                                 }
-                                if r.has_focus() {
-                                    focused = true;
-                                    ui.memory_mut(|m| {
-                                        m.set_focus_lock_filter(
-                                            r.id,
-                                            egui::EventFilter {
-                                                horizontal_arrows: true,
-                                                vertical_arrows: true,
-                                                ..Default::default()
-                                            },
-                                        )
-                                    });
-                                }
+                                focused |= grid_focus(ui, &r);
                                 r.on_hover_cursor(egui::CursorIcon::PointingHand);
                             }
                         });
@@ -107,24 +74,9 @@ impl App {
                 }
             });
         self.request_tiles(id, thumb, visible);
-        if (focused || ui.rect_contains_pointer(list.inner_rect))
-            && !ui.ctx().text_edit_focused()
-            && !egui::Popup::is_any_open(ui.ctx())
-            && ui.is_enabled()
-        {
-            for key in [
-                Key::ArrowLeft,
-                Key::ArrowRight,
-                Key::ArrowUp,
-                Key::ArrowDown,
-            ] {
-                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
-                    self.browser.reveal_pattern = true;
-                    choice =
-                        navigate(&rows, current, key).or_else(|| rows.first()?.first().copied());
-                    break;
-                }
-            }
+        if let Some(key) = grid_arrow(ui, list.inner_rect, focused) {
+            self.browser.reveal_pattern = true;
+            choice = navigate(&rows, current, key).or_else(|| rows.first()?.first().copied());
         }
         if let Some(a) = choice {
             self.select_pattern(a);

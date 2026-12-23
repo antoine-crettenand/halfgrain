@@ -524,3 +524,53 @@ fn batch_export_validates_every_job_before_publishing() {
     assert!(paths.iter().all(|p| p.is_file()));
     assert!(export_batch(&jobs, |_| panic!("existing output reached the renderer")).is_err());
 }
+
+#[test]
+#[ignore = "large photo preview and PNG export stress test"]
+fn large_photo_previews_match_png_exports() {
+    let dir = Scratch::new("large-photo");
+    let photo = image::load_from_memory(include_bytes!("../assets/sample.jpg")).unwrap();
+    for (w, h) in [(3000, 4000), (4000, 6000), (6250, 8000)] {
+        let input = dir.0.join("source.bmp");
+        photo
+            .resize_to_fill(w, h, image::imageops::FilterType::Triangle)
+            .save(&input)
+            .unwrap();
+        let start = std::time::Instant::now();
+        let pic = files::open(&input).unwrap();
+        let opened = start.elapsed();
+        let p = Params {
+            algorithm: Algorithm::Dots45,
+            mode: Mode::Tonal,
+            size: 3.,
+            angle: 17.,
+            output: Output::Source,
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let preview = RenderContext::default()
+            .render(RenderRequest::preview(&pic.source, &p, Quality::Full, 8192))
+            .unwrap();
+        let rendered = start.elapsed();
+        assert_eq!((preview.width, preview.height), (w as usize, h as usize));
+        let path = dir.0.join(format!("{w}.png"));
+        let start = std::time::Instant::now();
+        files::export_batch(
+            &[(pic.source, files::ExportKind::Image(path.clone()), p)],
+            |_| {},
+        )
+        .unwrap();
+        let exported = start.elapsed();
+        let png = image::open(path).unwrap().into_rgba8();
+        assert_eq!(png.dimensions(), (w, h));
+        assert!(
+            png.pixels()
+                .zip(preview.px)
+                .all(|(a, b)| a.0 == b.to_le_bytes()),
+            "{w} × {h}"
+        );
+        println!(
+            "{w} × {h}: open {opened:.1?}, full preview {rendered:.1?}, export {exported:.1?}"
+        );
+    }
+}

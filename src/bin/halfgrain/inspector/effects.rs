@@ -459,7 +459,7 @@ fn registration_controls(ui: &mut Ui, p: &mut Print, knockout: bool) {
             let [x, y, angle] = &mut p.plates[plate];
             slider(ui, "X offset", x, -60.0..=60., 0.5, 0.);
             slider(ui, "Y offset", y, -60.0..=60., 0.5, 0.);
-            slider(ui, "Rotation °", angle, -10.0..=10., 0.1, 0.);
+            slider(ui, "Rotation", angle, -10.0..=10., 0.1, 0.);
         });
         slider(ui, "Drift", &mut p.drift, 0.0..=100., 1., 0.);
     }

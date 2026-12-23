@@ -5,6 +5,12 @@ use halfgrain::params::Output;
 #[test]
 #[ignore = "timing benchmark, run alone with FFmpeg and libx264"]
 fn animation_preview_benchmark() {
+    let (w, h) = if std::env::var_os("HALFGRAIN_BENCH_4K").is_some() {
+        (3840, 2160)
+    } else {
+        (1920, 1080)
+    };
+    println!("Input {w} × {h}");
     let path = std::env::temp_dir().join(format!("hg-animation-{}.mp4", std::process::id()));
     assert!(
         std::process::Command::new("ffmpeg")
@@ -16,7 +22,7 @@ fn animation_preview_benchmark() {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=1920x1080:rate=30:duration=3",
+                &format!("testsrc2=size={w}x{h}:rate=30:duration=3"),
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -28,11 +34,11 @@ fn animation_preview_benchmark() {
             .success()
     );
     let mut bytes = Vec::new();
-    motion::VideoReader::open(&path, (1920, 1080), 30, 0, 1)
+    motion::VideoReader::open(&path, (w, h), 30, 0, 1)
         .unwrap()
         .read(&mut bytes)
         .unwrap();
-    let src = Arc::new(Source::new(1920, 1080, 1920, 1080, &bytes));
+    let src = Arc::new(Source::new(w, h, w, h, &bytes));
     let proxy = Arc::new(src.proxy());
     for video in [false, true] {
         for quality in [Quality::Draft, Quality::Standard] {

@@ -45,6 +45,19 @@ const COLLECTIONS: &[(&str, &[Preset])] = &[
         ],
     ),
     (
+        "Small press",
+        &[
+            ("Carbon copy", &[0x1e2026, 0xeee6ce]),
+            ("Cyanotype", &[0x092f54, 0xc1e8e7]),
+            ("Oxide", &[0x72261c, 0xf8dfb0]),
+            ("Newsprint", &[0x242325, 0x8f8b80, 0xebe9de]),
+            ("Signal red", &[0x191827, 0xe53528, 0xfff2da]),
+            ("Quayside", &[0x102e38, 0x488d86, 0xe7d6ac]),
+            ("Night train", &[0x13152a, 0x48497e, 0xe68365, 0xf8deaf]),
+            ("Botanical", &[0x192f25, 0x596a3e, 0xafae6d, 0xf2e7c6]),
+        ],
+    ),
+    (
         "Paperbacks",
         &[
             (
@@ -707,8 +720,8 @@ mod tests {
             key.sort_unstable();
             assert!(seen.insert(key));
         }
-        assert_eq!(collections().len(), 5);
-        assert_eq!(seen.len(), 52);
+        assert_eq!(collections().len(), 6);
+        assert_eq!(seen.len(), 60);
         let lava = &collections()[0].palettes[0];
         assert_eq!(lava.0, "Lava lamp");
         assert_eq!(lava.1, preset(&[0x051f39, 0x4a2480, 0xc53a9d, 0xff8e80]));

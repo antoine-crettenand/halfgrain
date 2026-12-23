@@ -3,6 +3,8 @@
 mod browser;
 mod catalogue;
 mod design;
+#[cfg(target_os = "macos")]
+mod documents;
 mod export;
 mod history;
 mod inspector;
@@ -396,8 +398,8 @@ impl App {
         while let Ok(e) = self.events.try_recv() {
             match e {
                 Event::SaveFailed(id, error) => self.finish_save(id, Err(error)),
-                Event::Saved(id, path, session, linked) => {
-                    self.finish_save(id, Ok((path, *session, linked)))
+                Event::Saved(id, path, session, linked, revision) => {
+                    self.finish_save(id, Ok((path, *session, linked, revision)))
                 }
                 Event::Snapshot(id, key, large, img) => {
                     self.accept_snapshot(ctx, id, key, large, img);
@@ -769,7 +771,8 @@ fn split_divider(ui: &mut Ui, rect: Rect, split: bool, position: &mut Option<f32
                 ui.scope_id().with("wipe"),
                 Sense::click_and_drag(),
             )
-            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text("Drag to compare · Double-click to centre");
         if handle.double_clicked() {
             *position = None;
         } else if handle.dragged()
@@ -918,9 +921,7 @@ fn draw_divider(ui: &Ui, rect: Rect, divider: f32) {
 
 impl App {
     fn workspace_input(&mut self, ctx: &egui::Context) {
-        if self.studio.imports.is_empty() || ctx.input(|i| i.viewport().close_requested()) {
-            self.project_events(ctx);
-        }
+        self.project_events(ctx);
 
         let paths: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -930,6 +931,11 @@ impl App {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
+        #[cfg(target_os = "macos")]
+        let paths = paths
+            .into_iter()
+            .chain(documents::take(ctx))
+            .collect::<Vec<_>>();
         if !paths.is_empty() {
             self.worker.open(paths);
         }
@@ -1162,10 +1168,20 @@ fn checker(p: &egui::Painter, area: Rect, origin: Pos2) {
 }
 
 fn main() -> eframe::Result {
-    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    #[cfg(target_os = "macos")]
+    documents::install();
+    let paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .filter(|a| !a.to_string_lossy().starts_with("-psn_"))
+        .map(PathBuf::from)
+        .collect();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Halfgrain")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/Halfgrain.png"))
+                    .expect("bundled Halfgrain icon"),
+            )
             .with_inner_size([1380.0, 880.0])
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
@@ -1174,6 +1190,11 @@ fn main() -> eframe::Result {
         "halfgrain",
         options,
         Box::new(|cc| {
+            #[cfg(target_os = "macos")]
+            let paths = paths
+                .into_iter()
+                .chain(documents::take(&cc.egui_ctx))
+                .collect();
             let mut app = App::new(cc, paths);
             app.install_menu(&cc.egui_ctx);
             Ok(Box::new(app))

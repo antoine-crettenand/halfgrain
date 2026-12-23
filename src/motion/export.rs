@@ -8,7 +8,7 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     path::Path,
-    process::Stdio,
+    process::{Command, Stdio},
 };
 
 struct Sequence<'a> {
@@ -45,6 +45,9 @@ impl Timeline {
         {
             return Err(format!("Use a .{ext} destination for {}", self.format.label()).into());
         }
+        if self.format.needs_movie_encoder() && !super::movie_export_available() {
+            return Err("Movie encoding requires the macOS app bundle or FFmpeg".into());
+        }
         let shared;
         let base = match self.sequence_palette_until(src, base, &cancelled)? {
             Some(inks) => {
@@ -72,8 +75,18 @@ impl Timeline {
             Format::Frames => return sequence.pngs(dest),
             Format::Gif => files::stage(dest, |file| sequence.gif(file))?,
             Format::Webp => files::stage(dest, |file| sequence.webp(file))?,
-            Format::Mp4 => files::stage(dest, |file| sequence.movie(file, MP4))?,
-            Format::ProRes => files::stage(dest, |file| sequence.movie(file, PRO_RES))?,
+            Format::Mp4 | Format::ProRes => {
+                if let Some(cmd) = super::video::native() {
+                    files::stage_movie(dest, |path| sequence.native_movie(cmd, path))?
+                } else {
+                    let options = if self.format == Format::Mp4 {
+                        MP4
+                    } else {
+                        PRO_RES
+                    };
+                    files::stage(dest, |file| sequence.movie(file, options))?
+                }
+            }
         };
         if cancelled() {
             return Err("Export cancelled".into());
@@ -227,6 +240,23 @@ impl Sequence<'_> {
         Ok(())
     }
 
+    fn native_movie(&mut self, mut cmd: Command, path: &Path) -> Result<()> {
+        let (w, h) = self.raster.size;
+        let t = self.timeline;
+        let first = t.clip.as_ref().map_or(0, |c| c.start(t.fps));
+        cmd.arg(if t.format == Format::Mp4 {
+            "mp4"
+        } else {
+            "prores"
+        })
+        .arg(path)
+        .args([w, h, t.fps, t.frames, first].map(|v| v.to_string()));
+        if let Some(clip) = &t.clip {
+            cmd.arg(&clip.path);
+        }
+        self.encode(cmd)
+    }
+
     fn movie(&mut self, file: &mut BufWriter<File>, options: &[&str]) -> Result<()> {
         let (w, h) = self.raster.size;
         let timeline = self.timeline;
@@ -259,23 +289,36 @@ impl Sequence<'_> {
                     &format!("{:.9}", timeline.frames as f64 / timeline.fps as f64),
                 ]);
         }
-        let mut enc = Process(
-            cmd.args(options)
-                .arg("pipe:1")
-                .stdin(Stdio::piped())
-                .stdout(file.get_ref().try_clone()?)
-                .spawn()?,
-        );
+        cmd.args(options)
+            .arg("pipe:1")
+            .stdout(file.get_ref().try_clone()?);
+        self.encode(cmd)
+    }
+
+    fn encode(&mut self, mut cmd: Command) -> Result<()> {
+        let message = if super::video::native().is_some() {
+            "macOS could not encode this movie. Try PNG frames or install FFmpeg and ffprobe."
+        } else {
+            "FFmpeg could not encode this movie. Check the codec and output size."
+        };
+        let write_error = |e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::io::Error::new(e.kind(), message)
+            } else {
+                e
+            }
+        };
+        let mut enc = Process(cmd.stdin(Stdio::piped()).spawn()?);
         {
             let mut input = std::io::BufWriter::new(enc.0.stdin.take().unwrap());
             self.rgba(|_, bytes| {
-                input.write_all(&bytes)?;
+                input.write_all(&bytes).map_err(write_error)?;
                 Ok(())
             })?;
-            input.flush()?;
+            input.flush().map_err(write_error)?;
         }
         if !enc.0.wait()?.success() {
-            return Err("FFmpeg encoding failed".into());
+            return Err(message.into());
         }
         Ok(())
     }

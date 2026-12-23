@@ -322,3 +322,33 @@ fn inspector_width_tracks_only_manual_resizing() {
     }
     assert_eq!(edge(&mut desk), resized);
 }
+
+#[test]
+fn drawing_the_inspector_preserves_precise_project_values() {
+    let mut desk = Desk::new();
+    desk.app.select_pattern(Algorithm::Dots45);
+    desk.app.params.size = 5.25;
+    desk.app.params.angle = 123.75;
+    desk.app.params.bleed = 8.25;
+    let before = desk.app.params.clone();
+    desk.row("Angle");
+    desk.draw(vec![]);
+    assert_eq!(desk.app.params.size, before.size);
+    assert_eq!(desk.app.params.angle, before.angle);
+    assert_eq!(desk.app.params.bleed, before.bleed);
+}
+
+#[test]
+fn fractional_ink_amount_commits_once_and_survives_undo() {
+    let mut desk = Desk::new();
+    let (_, number) = desk.row("Ink bleed");
+    desk.type_into(number, "12.25");
+    desk.key(Key::Enter);
+    assert_eq!(desk.app.params.bleed, 12.25);
+    assert_eq!(desk.app.undo.len(), 1);
+    desk.app.step_history(Step::Back);
+    assert_eq!(desk.app.params.bleed, 0.);
+    desk.app.step_history(Step::Forward);
+    desk.draw(vec![]);
+    assert_eq!(desk.app.params.bleed, 12.25);
+}
