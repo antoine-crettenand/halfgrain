@@ -1,5 +1,263 @@
 use super::*;
 
+fn click_lock(desk: &mut Desk, name: &str) {
+    let (_, r) = desk
+        .draw(vec![])
+        .into_iter()
+        .find(|(s, r)| s == name && r.left() > 1000.)
+        .unwrap();
+    let at = pos2(r.left() + widgets::LABEL - 11., r.center().y);
+    desk.press(at, true);
+    desk.press(at, false);
+}
+
+#[test]
+fn active_split_disables_overprint_until_the_split_is_turned_off() {
+    for (dark, light) in [
+        (Algorithm::FloydSteinberg, Algorithm::Atkinson),
+        (Algorithm::Ascii, Algorithm::Bayer4),
+        (Algorithm::Ascii, Algorithm::Braille),
+    ] {
+        let mut desk = Desk::new();
+        desk.open_controls("Split by tone");
+        desk.app.select_pattern(dark);
+        desk.open_controls("Highlights");
+        desk.app.select_pattern(light);
+        desk.app.store.active.params.split.point = 62.;
+        desk.app.refresh();
+        desk.settle();
+        let before = desk.app.store.active.params.clone();
+        let history = desk.app.store.active.undo.len();
+        desk.open_controls("Tonal");
+        desk.open_controls("Overprint");
+        desk.key(Key::Escape);
+        desk.app.set_colour_mode(Mode::Overprint);
+        assert_eq!(desk.app.store.active.params, before);
+        assert_eq!(desk.app.active_algorithm(), light);
+        assert_eq!(desk.app.store.active.undo.len(), history);
+        desk.open_controls("Split by tone");
+        desk.open_controls("Tonal");
+        desk.open_controls("Overprint");
+        assert_eq!(desk.app.store.active.params.mode, Mode::Overprint);
+        desk.open_controls("Overprint");
+        desk.open_controls("Tonal");
+        assert!(!desk.app.store.active.params.split_enabled());
+        desk.open_controls("Split by tone");
+        assert_eq!(desk.app.store.active.params.split, before.split);
+    }
+}
+
+#[test]
+fn legacy_overprint_restores_a_suspended_split_on_exit() {
+    let mut desk = Desk::new();
+    desk.open_controls("Split by tone");
+    desk.open_controls("Highlights");
+    desk.click_left("Atkinson");
+    let (_, number) = desk.row("Split point");
+    desk.type_into(number, "63");
+    desk.key(Key::Enter);
+    desk.open_controls("Advanced");
+    let (_, number) = desk.row("Softness");
+    desk.type_into(number, "23");
+    desk.key(Key::Enter);
+    let split = desk.app.store.active.params.split.clone();
+    assert_eq!((split.point, split.softness), (63., 23.));
+    desk.load_suspended_split();
+    for ink in ["Ink 1", "Ink 2"] {
+        desk.open_controls(ink);
+        let labels = desk.draw(vec![]);
+        for name in [
+            "Split by tone",
+            "Shadows",
+            "Highlights",
+            "Split point",
+            "Softness",
+        ] {
+            assert!(
+                !labels.iter().any(|(t, _)| t == name),
+                "{name} visible on {ink}"
+            );
+        }
+    }
+    desk.click_left("Jarvis");
+    desk.open_controls("Ink 1");
+    desk.click_left("Bayer");
+    assert_eq!(desk.app.active_algorithm(), Algorithm::Bayer4);
+    assert_eq!(desk.app.store.active.params.split, split);
+    desk.open_controls("Overprint");
+    desk.open_controls("RGB");
+    assert_eq!(desk.app.active_algorithm(), Algorithm::FloydSteinberg);
+    assert_eq!(desk.app.store.active.params.split, split);
+    assert!(desk.draw(vec![]).iter().any(|(t, _)| t == "Split point"));
+    desk.open_controls("Highlights");
+    assert_eq!(desk.app.active_algorithm(), Algorithm::Atkinson);
+}
+
+#[test]
+fn choosing_a_palette_restores_the_split_and_its_locked_values() {
+    let mut desk = Desk::new();
+    desk.app.store.active.params.size = 4.;
+    click_lock(&mut desk, "Pixel size");
+    desk.open_controls("Split by tone");
+    let split = desk.app.store.active.params.split.clone();
+    desk.load_suspended_split();
+    desk.open_controls("Ink 2");
+    let (_, value) = desk.row("Pixel size");
+    desk.type_into(value, "7");
+    desk.key(Key::Enter);
+    assert_eq!(desk.app.store.active.params.size, 7.);
+    assert_eq!(desk.app.store.active.params.split, split);
+    desk.click_left("Palettes");
+    desk.click_left("Lava lamp");
+    let p = &desk.app.store.active.params;
+    assert_eq!(p.mode, Mode::Indexed);
+    assert_eq!(p.size, 4.);
+    assert_eq!(p.split, split);
+    desk.open_controls("Highlights");
+    desk.click_left("Atkinson");
+    let p = &desk.app.store.active.params;
+    assert_eq!(p.pattern_for(0, true).size, 4.);
+    assert_eq!(p.size, 4.);
+    desk.click_left("Palettes");
+    desk.click_left("Neon kana");
+    assert_eq!(desk.app.active_algorithm(), Algorithm::Atkinson);
+}
+
+#[test]
+fn overprint_ink_locks_link_only_the_active_patterns_until_unlocked() {
+    let mut desk = Desk::new();
+    desk.open_controls("Split by tone");
+    desk.open_controls("Highlights");
+    desk.click_left("Atkinson");
+    desk.open_controls("Split by tone");
+    let split = desk.app.store.active.params.split.clone();
+    desk.open_controls("Tonal");
+    desk.open_controls("Overprint");
+    desk.open_controls("Ink 2");
+    let (_, value) = desk.row("Pixel size");
+    desk.type_into(value, "5");
+    desk.key(Key::Enter);
+    click_lock(&mut desk, "Pixel size");
+    let p = &desk.app.store.active.params;
+    assert_eq!(p.pattern_for(1, false).pixel, 5.);
+    assert_eq!(p.size, 5.);
+    assert_eq!(p.split, split);
+    click_lock(&mut desk, "Pixel size");
+    let (_, value) = desk.row("Pixel size");
+    desk.type_into(value, "7");
+    desk.key(Key::Enter);
+    let p = &desk.app.store.active.params;
+    assert_eq!(p.pattern_for(1, false).pixel, 7.);
+    assert_eq!(p.size, 5.);
+    assert_eq!(p.split, split);
+}
+
+#[test]
+fn overprint_locks_follow_edits_from_either_ink_and_undo() {
+    let mut desk = Desk::new();
+    desk.app.store.active.params.size = 4.;
+    click_lock(&mut desk, "Pixel size");
+    desk.open_controls("Tonal");
+    desk.open_controls("Overprint");
+    assert_eq!(desk.app.store.active.params.pattern_for(1, false).pixel, 4.);
+    for (ink, size) in [("Ink 1", 3.), ("Ink 2", 6.)] {
+        desk.open_controls(ink);
+        let (_, value) = desk.row("Pixel size");
+        desk.type_into(value, &size.to_string());
+        desk.key(Key::Enter);
+        assert_eq!(desk.app.store.active.params.size, size);
+        assert_eq!(
+            desk.app.store.active.params.pattern_for(1, false).pixel,
+            size
+        );
+    }
+    desk.app.step_history(Step::Back);
+    assert_eq!(desk.app.store.active.params.size, 3.);
+    desk.click_left("Atkinson");
+    assert_eq!(desk.app.store.active.params.size, 3.);
+    assert_eq!(desk.app.store.active.params.pattern_for(1, false).size, 3.);
+}
+
+#[test]
+fn a_locked_grid_survives_editing_the_other_tone() {
+    let mut desk = Desk::new();
+    desk.app.store.active.params.size = 4.;
+    click_lock(&mut desk, "Pixel size");
+    desk.open_controls("Split by tone");
+    let mut highlights = desk.app.store.active.params.pattern_for(0, true);
+    assert_eq!(
+        *crate::patterns::Parameter::Pixel.value(&mut highlights),
+        4.
+    );
+    desk.open_controls("Highlights");
+    desk.click_left("Atkinson");
+    let params = &desk.app.store.active.params;
+    assert_eq!(params.pattern_for(0, true).size, 4.);
+    assert_eq!(params.size, 4.);
+    let (_, value) = desk.row("Pixel size");
+    desk.type_into(value, "6");
+    desk.key(Key::Enter);
+    assert_eq!(desk.app.store.active.params.size, 6.);
+    desk.open_controls("Shadows");
+    let (_, value) = desk.row("Pixel size");
+    desk.type_into(value, "3");
+    desk.key(Key::Enter);
+    assert_eq!(desk.app.store.active.params.pattern_for(0, true).size, 3.);
+}
+
+#[test]
+fn split_by_tone_targets_the_browser_without_recording_selection_changes() {
+    let mut desk = Desk::new();
+    desk.open_controls("Split by tone");
+    let labels = desk.draw(vec![]);
+    assert!(labels.iter().any(|(t, _)| t == "Split point"));
+    assert!(!labels.iter().any(|(t, _)| t == "Softness"));
+    let before = desk.app.store.active.params.clone();
+    let edits = desk.app.store.active.undo.len();
+    desk.open_controls("Highlights");
+    assert_eq!(desk.app.store.active.params, before);
+    assert_eq!(desk.app.store.active.undo.len(), edits);
+    desk.click_left("Atkinson");
+    assert_eq!(
+        desk.app.store.active.params.algorithm,
+        Algorithm::FloydSteinberg
+    );
+    assert_ne!(desk.app.store.active.params, before);
+    desk.app.step_history(Step::Back);
+    assert_eq!(desk.app.store.active.params, before);
+    desk.open_controls("Advanced");
+    assert!(desk.draw(vec![]).iter().any(|(t, _)| t == "Softness"));
+    desk.open_controls("Split by tone");
+    assert!(!desk.draw(vec![]).iter().any(|(t, _)| t == "Split point"));
+}
+
+#[test]
+fn overprint_inks_have_independent_patterns() {
+    let mut desk = Desk::new();
+    desk.open_controls("Tonal");
+    desk.open_controls("Overprint");
+    let before = desk.app.store.active.params.clone();
+    desk.open_controls("Ink 2");
+    assert_eq!(desk.app.store.active.params, before);
+    desk.click_left("Jarvis");
+    assert!(desk.draw(vec![]).iter().any(|(t, _)| t == "Zigzag"));
+    let after = desk.app.store.active.params.clone();
+    desk.open_controls("Ink 1");
+    assert!(!desk.draw(vec![]).iter().any(|(t, _)| t == "Split point"));
+    desk.open_controls("Ink 2");
+    assert!(desk.draw(vec![]).iter().any(|(t, _)| t == "Zigzag"));
+    assert_eq!(desk.app.store.active.params, after);
+    let (_, value) = desk.row("Pixel size");
+    desk.type_into(value, "4");
+    desk.key(Key::Enter);
+    let p = &desk.app.store.active.params;
+    assert_eq!(p.pattern_for(1, false).size, 4.);
+    assert_eq!(p.pattern_for(0, false), before.pattern_for(0, false));
+    desk.app.step_history(Step::Back);
+    assert_eq!(desk.app.store.active.params, after);
+    assert_eq!(desk.app.active_algorithm(), Algorithm::Jarvis);
+}
+
 #[test]
 fn pattern_grid_is_direct_and_keyboard_accessible() {
     let mut desk = Desk::new();
@@ -368,16 +626,6 @@ fn grouped_patterns_show_their_specific_controls() {
 fn inline_locks_follow_available_controls() {
     use crate::patterns::Parameter;
     let mut desk = Desk::new();
-    let click_lock = |desk: &mut Desk, name: &str| {
-        let (_, r) = desk
-            .draw(vec![])
-            .into_iter()
-            .find(|(s, r)| s == name && r.left() > 1000.)
-            .unwrap();
-        let at = pos2(r.left() + widgets::LABEL - 11., r.center().y);
-        desk.press(at, true);
-        desk.press(at, false);
-    };
     let before = desk.app.store.active.params.clone();
     click_lock(&mut desk, "Pixel size");
     assert!(

@@ -163,7 +163,7 @@ pub(super) fn render(p: &Params, sys: &System, field: &Field, tones: &Tones) -> 
         let channel = channels.get(k).map(Vec::as_slice);
         let guide = guide.as_slice();
         let (path, ink, colour) = match p.mode {
-            Mode::Tonal => (guide, None, None),
+            Mode::Tonal | Mode::Overprint => (guide, None, None),
             Mode::Cmyk => (guide, channel, None),
             Mode::Rgb => (channel.expect("RGB channel"), None, channel),
             Mode::Indexed => (guide, None, channel),

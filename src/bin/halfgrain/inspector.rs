@@ -1,6 +1,7 @@
 use super::*;
 mod effects;
 mod pattern;
+mod print_patterns;
 
 use halfgrain::engine::temporal::{MotionKind, Temporal};
 
@@ -134,8 +135,8 @@ impl App {
             ui.add_space(design::GAP / 2.);
             ui.separator();
         };
-        let d = crate::patterns::defaults(self.store.active.params.algorithm);
-        self.pattern_section(ui, &d);
+        let d = Params::default();
+        self.pattern_section(ui);
         divider(ui);
         if disclosure(ui, "colour", "Colour", &self.colour_summary(), None) {
             ui.push_id("colour controls", |ui| self.colour_controls(ui, &d));
@@ -162,8 +163,8 @@ impl App {
         ui.add_space(12.);
     }
 
-    fn pattern_section(&mut self, ui: &mut Ui, d: &Params) {
-        let a = self.store.active.params.algorithm;
+    fn pattern_section(&mut self, ui: &mut Ui) {
+        let a = self.active_algorithm();
         let tile = catalogue::tile_for(a);
         let expanded =
             ui.data_mut(|d| *d.get_persisted_mut_or(egui::Id::unique(("fold", "pattern")), true));
@@ -181,24 +182,39 @@ impl App {
         };
         let status = self.pattern_status(ui.ctx().pixels_per_point());
         let open = ui
-            .scope(|ui| {
-                let (detail, help) = status
-                    .as_ref()
-                    .map_or((summary, None), |(text, hint)| (text.as_str(), *hint));
-                if help.is_some() {
-                    ui.visuals_mut().weak_text_color = Some(ui.visuals().warn_fg_color);
-                }
-                disclosure(ui, "pattern", "Pattern", detail, help)
+            .horizontal(|ui| {
+                ui.set_height(30.);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if expanded && self.store.active.params.mode != Mode::Overprint {
+                        self.split_button(ui);
+                        ui.add_space(INSET as f32);
+                    }
+                    let (detail, help) = status
+                        .as_ref()
+                        .map_or((summary, None), |(text, hint)| (text.as_str(), *hint));
+                    if help.is_some() {
+                        ui.visuals_mut().weak_text_color = Some(ui.visuals().warn_fg_color);
+                    }
+                    disclosure(ui, "pattern", "Pattern", detail, help)
+                })
+                .inner
             })
             .inner;
         if open {
-            ui.push_id("pattern controls", |ui| self.pattern_controls(ui, d));
+            self.pattern_targets(ui);
+            ui.push_id(("pattern controls", self.pattern_target()), |ui| {
+                self.pattern_controls(ui)
+            });
         }
     }
 
     fn colour_summary(&self) -> String {
         let p = &self.store.active.params;
         match p.mode {
+            Mode::Tonal if p.split_enabled() && p.two_colour() => "Tonal · Split inks".into(),
+            Mode::Indexed if p.split_enabled() && p.two_colour() => "Indexed · Split pairs".into(),
+            Mode::Tonal if p.two_colour() => "Tonal · Ink and paper".into(),
+            Mode::Indexed if p.two_colour() => "Indexed · Ink and paper".into(),
             Mode::Tonal => format!(
                 "Tonal · {} {}",
                 p.inks,
@@ -216,6 +232,7 @@ impl App {
             ),
             Mode::Rgb => format!("RGB · {} steps", p.levels),
             Mode::Cmyk => "CMYK".into(),
+            Mode::Overprint => "Overprint · 2 inks".into(),
         }
     }
 
@@ -262,14 +279,14 @@ impl App {
 
     fn pattern_status(&self, pixels_per_point: f32) -> Option<(String, Option<&'static str>)> {
         let src = &self.doc()?.source;
-        let p = &self.store.active.params;
-        if pixels_hide_pattern(src, p) {
+        let p = self.pattern_target().view(&self.store.active.params);
+        if pixels_hide_pattern(src, &p) {
             return Some((
                 "Too coarse".into(),
                 Some("Lower Pixel size or increase pattern spacing to reveal the pattern."),
             ));
         }
-        let spacing = dot_spacing(src, p)?;
+        let spacing = dot_spacing(src, &p)?;
         let (texture, cover) = self.preview.as_ref()?;
         let drawn = spacing * f64::from(texture.resolution_vec2().x) / cover.0 as f64;
         let seen = spacing * f64::from(self.workspace.zoom * pixels_per_point);
@@ -298,9 +315,36 @@ impl App {
         Some((format!("{spacing:.1} px/dot"), None))
     }
 
+    fn colour_mode_enabled(&self, mode: Mode) -> bool {
+        mode != Mode::Overprint || !self.store.active.params.split_enabled()
+    }
+
+    pub(super) fn set_colour_mode(&mut self, mode: Mode) {
+        let previous = self.store.active.params.mode;
+        if previous == mode || !self.colour_mode_enabled(mode) {
+            return;
+        }
+        self.store.active.params.set_colour_mode(mode);
+        self.sync_pattern_colours();
+        self.patterns.target = Default::default();
+        if mode == Mode::Overprint {
+            self.sync_pattern_locks();
+        } else if previous == Mode::Overprint && self.store.active.params.split_enabled() {
+            self.restore_pattern_lock_values();
+        }
+    }
+
     fn colour_controls(&mut self, ui: &mut Ui, d: &Params) {
-        let mode = &mut self.store.active.params.mode;
-        let selected = Mode::ALL.iter().find(|(value, _)| value == mode).unwrap().1;
+        let p = &self.store.active.params;
+        let mut mode = p.mode;
+        let paired = p.two_colour()
+            || (mode == Mode::Overprint
+                && (self.active_algorithm().two_colour() || p.standard_colours.is_some()));
+        let selected = Mode::ALL
+            .iter()
+            .find(|(value, _)| *value == mode)
+            .unwrap()
+            .1;
         field(ui, "Mode", |ui| {
             egui::ComboBox::from_id_salt("Mode")
                 .width(ui.available_width())
@@ -309,10 +353,21 @@ impl App {
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
                     for (value, name) in Mode::ALL {
-                        ui.selectable_value(mode, value, name);
+                        if paired && matches!(value, Mode::Rgb | Mode::Cmyk) {
+                            continue;
+                        }
+                        if self.colour_mode_enabled(value) {
+                            ui.selectable_value(&mut mode, value, name);
+                        } else {
+                            ui.add_enabled(false, egui::Button::selectable(false, name))
+                                .on_disabled_hover_text(
+                                    "Turn off Split by tone in Pattern to use Overprint.",
+                                );
+                        }
                     }
                 });
         });
+        self.set_colour_mode(mode);
         ui.add_space(4.);
         parameter_frame(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -322,25 +377,25 @@ impl App {
 
     fn colour_parameters(&mut self, ui: &mut Ui, d: &Params) {
         let p = &mut self.store.active.params;
+        let paired = p.two_colour();
+        let split_inks = p.has_split_inks();
         if p.mode == Mode::Tonal {
-            ui.horizontal(|ui| {
-                widgets::row_label(ui, "Inks", widgets::LABEL);
-                segments(ui, &mut p.inks, &[(1, "1"), (2, "2"), (3, "3")]);
-            });
-            ui.add_space(2.);
-            widgets::tonal_ink(
-                ui,
-                if p.inks == 1 { "Ink" } else { "Highlights" },
-                &mut p.highlights,
-                &mut p.highlights_amount,
-            );
-            if p.inks == 3 {
-                widgets::tonal_ink(ui, "Midtones", &mut p.midtones, &mut p.midtones_amount);
+            if !paired {
+                tonal_inks(ui, p, split_inks);
             }
-            if p.inks > 1 {
-                widgets::tonal_ink(ui, "Shadows", &mut p.shadows, &mut p.shadows_amount);
+            if split_inks {
+                split_tonal_inks(ui, p);
+            } else if paired {
+                pattern_ink(
+                    ui,
+                    "Ink",
+                    p.algorithm,
+                    &mut p.highlights,
+                    &mut p.highlights_amount,
+                );
             }
-            ui.add_space(3.);
+        } else if p.mode == Mode::Overprint {
+            print_patterns::ink_controls(ui, p);
         } else if p.mode == Mode::Rgb {
             ui.horizontal(|ui| {
                 let label = widgets::row_label(ui, "Steps per channel", widgets::LABEL)
@@ -351,10 +406,11 @@ impl App {
                 segments(ui, &mut p.levels, &[(2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6")]);
             });
         }
-        if matches!(p.mode, Mode::Tonal | Mode::Cmyk) {
+        if matches!(p.mode, Mode::Tonal | Mode::Cmyk | Mode::Overprint) {
             ui.horizontal(|ui| {
                 if p.mode == Mode::Tonal {
-                    widgets::tonal_swatch(ui, "Background", &mut p.background)
+                    let paper = if paired || split_inks { "Paper" } else { "Background" };
+                    widgets::tonal_swatch(ui, paper, &mut p.background)
                         .on_hover_text("The background sets the light or dark end of the tonal range, even when transparent.");
                 } else {
                     widgets::row_label(ui, "Background", widgets::LABEL);
@@ -363,7 +419,7 @@ impl App {
                     .on_hover_text("Leave the paper out of the preview and export.");
             });
         }
-        if p.mode != Mode::Tonal {
+        if !paired && matches!(p.mode, Mode::Indexed | Mode::Rgb | Mode::Cmyk) {
             slider(ui, "Spread", &mut p.spread, 0.0..=100.0, 1.0, d.spread);
         }
         if p.mode == Mode::Indexed {
@@ -484,6 +540,62 @@ impl App {
         }
         source_alpha(ui, p);
     }
+}
+
+fn pattern_ink(ui: &mut Ui, label: &str, pattern: Algorithm, ink: &mut [u8; 3], amount: &mut f64) {
+    if pattern.group() == Group::Glyph {
+        widgets::tonal_ink(ui, label, ink, amount);
+    } else {
+        ui.horizontal(|ui| {
+            widgets::tonal_swatch(ui, label, ink);
+        });
+    }
+}
+
+fn split_tonal_inks(ui: &mut Ui, p: &mut Params) {
+    for (side, label) in ["Shadows", "Highlights"].into_iter().enumerate() {
+        let pattern = p.algorithm_for(0, side == 1);
+        if !pattern.two_colour() {
+            continue;
+        }
+        let (mut ink, mut amount) = p.split_tonal_ink(side == 1);
+        let before = (ink, amount);
+        ui.push_id(("split ink", side), |ui| {
+            pattern_ink(ui, label, pattern, &mut ink, &mut amount);
+        });
+        if before != (ink, amount) {
+            p.split.colours[side].ink = Some(ink);
+            p.split.colours[side].amount = Some(amount);
+        }
+    }
+}
+
+fn tonal_inks(ui: &mut Ui, p: &mut Params, mixed: bool) {
+    ui.horizontal(|ui| {
+        widgets::row_label(ui, "Inks", widgets::LABEL);
+        segments(ui, &mut p.inks, &[(1, "1"), (2, "2"), (3, "3")]);
+    });
+    ui.add_space(2.);
+    widgets::tonal_ink(
+        ui,
+        if p.inks == 1 {
+            "Ink"
+        } else if mixed {
+            "Light ink"
+        } else {
+            "Highlights"
+        },
+        &mut p.highlights,
+        &mut p.highlights_amount,
+    );
+    if p.inks == 3 {
+        widgets::tonal_ink(ui, "Midtones", &mut p.midtones, &mut p.midtones_amount);
+    }
+    if p.inks > 1 {
+        let label = if mixed { "Dark ink" } else { "Shadows" };
+        widgets::tonal_ink(ui, label, &mut p.shadows, &mut p.shadows_amount);
+    }
+    ui.add_space(3.);
 }
 
 fn source_alpha(ui: &mut Ui, p: &mut Params) {

@@ -2,12 +2,15 @@ use super::*;
 use egui::ecolor::{hsv_from_rgb, rgb_from_hsv};
 use halfgrain::params::{Rgb, parse_hex};
 
+mod tones;
+
 #[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 enum View {
     #[default]
     Spectrum,
     Channels,
-    Swatches,
+    #[serde(alias = "Swatches")]
+    Tones,
 }
 
 fn paint([r, g, b]: Rgb) -> Color32 {
@@ -21,21 +24,34 @@ pub(super) fn button(ui: &mut Ui, colour: &mut Rgb) -> egui::Response {
             .min_size(ui.spacing().interact_size),
     );
     let before = *colour;
-    egui::Popup::from_toggle_button_response(&response)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .layout(egui::Layout::top_down(egui::Align::Min))
-        .width(268.)
-        .show(|ui| {
-            ui.set_width(268.);
-            editor(ui, colour, None);
-        });
+    popup(
+        egui::Popup::from_toggle_button_response(&response),
+        colour,
+        None,
+    );
     if *colour != before {
         response.mark_changed();
     }
     response
 }
 
-pub(super) fn editor(ui: &mut Ui, colour: &mut Rgb, sampling: Option<&mut bool>) {
+pub(super) fn popup(popup: egui::Popup<'_>, colour: &mut Rgb, sampling: Option<&mut bool>) {
+    let close = if sampling.as_deref() == Some(&true) {
+        egui::PopupCloseBehavior::IgnoreClicks
+    } else {
+        egui::PopupCloseBehavior::CloseOnClickOutside
+    };
+    popup
+        .close_behavior(close)
+        .layout(egui::Layout::top_down(egui::Align::Min))
+        .width(268.)
+        .show(|ui| {
+            ui.set_width(268.);
+            editor(ui, colour, sampling);
+        });
+}
+
+fn editor(ui: &mut Ui, colour: &mut Rgb, sampling: Option<&mut bool>) {
     ui.horizontal(|ui| {
         let (chip, _) = ui.allocate_exact_size(vec2(26., 22.), Sense::hover());
         ui.painter().rect_filled(chip, design::CHIP, paint(*colour));
@@ -69,15 +85,15 @@ pub(super) fn editor(ui: &mut Ui, colour: &mut Rgb, sampling: Option<&mut bool>)
         &mut view,
         &[
             (View::Spectrum, "Spectrum"),
+            (View::Tones, "Tones"),
             (View::Channels, "RGB"),
-            (View::Swatches, "Swatches"),
         ],
     );
     ui.data_mut(|d| d.insert_persisted(id, view));
     ui.push_id(view as u8, |ui| match view {
         View::Spectrum => spectrum(ui, colour),
         View::Channels => channels(ui, colour),
-        View::Swatches => swatches(ui, colour),
+        View::Tones => tones::show(ui, colour),
     });
 }
 
@@ -128,10 +144,13 @@ fn gradient(ui: &Ui, rect: Rect, steps: u32, colours: impl Fn(f32) -> [Color32; 
     ui.painter().add(mesh);
 }
 
-fn pad(ui: &mut Ui, height: f32) -> (Rect, Option<Vec2>) {
+fn pad(ui: &mut Ui, height: f32, hint: Option<&str>) -> (Rect, Option<Vec2>) {
     let (rect, r) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
     let r = r.on_hover_cursor(egui::CursorIcon::Crosshair);
+    if let Some(hint) = hint {
+        r.clone().on_hover_text(hint);
+    }
     let point = r
         .interact_pointer_pos()
         .filter(|_| {
@@ -162,8 +181,8 @@ fn spectrum(ui: &mut Ui, colour: &mut Rgb) {
             h = hue;
         }
     }
-    let (field, sv) = pad(ui, 88.);
-    let (strip, hue) = pad(ui, 16.);
+    let (field, sv) = pad(ui, 88., None);
+    let (strip, hue) = pad(ui, 16., None);
     if let Some(p) = sv {
         s = p.x;
         v = 1. - p.y;
@@ -215,53 +234,6 @@ fn channels(ui: &mut Ui, colour: &mut Rgb) {
                 ),
             );
         });
-    }
-}
-
-fn swatches(ui: &mut Ui, colour: &mut Rgb) {
-    static SHEET: std::sync::OnceLock<[Rgb; 60]> = std::sync::OnceLock::new();
-    let sheet = SHEET.get_or_init(|| {
-        std::array::from_fn(|i| {
-            let column = i % 10;
-            if i >= 50 {
-                return [(column * 255 / 9) as u8; 3];
-            }
-            let (light, chroma) = [
-                (0.92, 0.055),
-                (0.79, 0.12),
-                (0.64, 0.20),
-                (0.48, 0.14),
-                (0.32, 0.08),
-            ][i / 10];
-            halfgrain::engine::gamut_map(light, chroma, 24. + 36. * column as f64)
-        })
-    });
-    let (rect, point) = pad(ui, 109.);
-    let hover = ui
-        .rect_contains_pointer(rect)
-        .then(|| ui.input(|i| i.pointer.hover_pos()))
-        .flatten();
-    let size = rect.size() / vec2(10., 6.);
-    if let Some(p) = point {
-        let col = ((p.x * 10.) as usize).min(9);
-        let row = ((p.y * 6.) as usize).min(5);
-        *colour = sheet[row * 10 + col];
-    }
-    for (i, &ink) in sheet.iter().enumerate() {
-        let origin = rect.min + size * vec2((i % 10) as f32, (i / 10) as f32);
-        let chip = Rect::from_min_size(origin, size).shrink(1.);
-        ui.painter().rect_filled(chip, design::CHIP, paint(ink));
-        if hover.is_some_and(|p| chip.contains(p)) {
-            ui.painter().rect_stroke(
-                chip.expand(0.5),
-                design::CHIP,
-                Stroke::new(design::BORDER, ui.visuals().weak_text_color()),
-                StrokeKind::Inside,
-            );
-        }
-        if ink == *colour {
-            marker(ui, chip.center());
-        }
     }
 }
 

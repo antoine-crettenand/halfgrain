@@ -265,21 +265,55 @@ pub fn extract_palette(src: &Source, params: &Params, n: usize) -> Vec<Rgb> {
     Clusters::new(&adjust(src, params)).palette(n, &[])
 }
 
+/// Full palette indices for the dark and light marks. An unavailable assignment
+/// falls back to matching black and white against the original swatch colours.
+pub fn indexed_pair(swatches: &[Swatch], assigned: Option<[usize; 2]>) -> Option<[usize; 2]> {
+    let available = |i: usize| {
+        swatches
+            .get(i)
+            .is_some_and(|s| !s.off && s.merged.is_none())
+    };
+    if let Some([dark, light]) = assigned
+        && dark != light
+        && available(dark)
+        && available(light)
+    {
+        return assigned;
+    }
+
+    // A merged source still participates in matching, but its visible target
+    // owns the printed colour. All-disabled palettes follow palette_system.
+    let all_off = swatches.iter().all(|s| s.off);
+    let candidates = swatches.iter().enumerate().filter_map(|(i, s)| {
+        let index = s.merged.unwrap_or(i);
+        let target = swatches.get(index)?;
+        (target.merged.is_none() && (all_off || (!s.off && !target.off)))
+            .then(|| (index, s.source.map(f64::from)))
+    });
+    Some([
+        PaletteMatcher::nearest([0.; 3], candidates.clone())?,
+        PaletteMatcher::nearest([255.; 3], candidates)?,
+    ])
+}
+
 pub(super) struct PaletteMatcher(Vec<[f64; 3]>);
 impl PaletteMatcher {
     pub(super) fn new(pal: &[[f64; 3]]) -> Self {
         Self(pal.to_vec())
     }
     pub(super) fn get(&self, c: [f64; 3]) -> usize {
+        Self::nearest(c, self.0.iter().copied().enumerate()).unwrap_or(0)
+    }
+    fn nearest(c: [f64; 3], candidates: impl Iterator<Item = (usize, [f64; 3])>) -> Option<usize> {
         let c = c.map(|v| v.clamp(0., 255.));
-        let mut best = (f64::INFINITY, 0);
-        for (i, p) in self.0.iter().enumerate() {
+        let mut best = (f64::INFINITY, None);
+        for (i, p) in candidates {
             let rm = (c[0] + p[0]) / 512.;
             let d = (2. + rm) * (c[0] - p[0]).powi(2)
                 + 4. * (c[1] - p[1]).powi(2)
                 + (3. - rm) * (c[2] - p[2]).powi(2);
             if d < best.0 {
-                best = (d, i);
+                best = (d, Some(i));
             }
         }
         best.1
@@ -363,7 +397,8 @@ pub fn oklch(c: Rgb) -> [f64; 3] {
     let [l, a, b] = oklab(c.map(f64::from));
     [l, a.hypot(b), b.atan2(a).to_degrees().rem_euclid(360.)]
 }
-pub fn gamut_map(l: f64, c: f64, hue: f64) -> Rgb {
+
+fn fit_chroma(l: f64, c: f64, hue: f64) -> [f64; 3] {
     let (b, a) = hue.to_radians().sin_cos();
     let lab = |x| [l.clamp(0., 1.), x * a, x * b];
     let (mut lo, mut hi) = (0., c.max(0.));
@@ -375,7 +410,29 @@ pub fn gamut_map(l: f64, c: f64, hue: f64) -> Rgb {
             hi = mid;
         }
     }
-    from_oklab(lab(lo))
+    lab(lo)
+}
+
+pub fn gamut_map(l: f64, c: f64, hue: f64) -> Rgb {
+    from_oklab(fit_chroma(l, c, hue))
+}
+
+pub struct ChromaRamp([f64; 3]);
+
+impl ChromaRamp {
+    pub fn new(lightness: f64, hue: f64) -> Self {
+        Self(fit_chroma(lightness, 0.4, hue))
+    }
+
+    pub fn max_chroma(&self) -> f64 {
+        self.0[1].hypot(self.0[2])
+    }
+
+    pub fn rgb(&self, fraction: f64) -> Rgb {
+        let [l, a, b] = self.0;
+        let t = fraction.clamp(0., 1.);
+        from_oklab([l, a * t, b * t])
+    }
 }
 
 pub(crate) fn mix_oklab(a: Rgb, b: Rgb, t: f64) -> Rgb {

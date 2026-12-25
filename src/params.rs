@@ -2,6 +2,10 @@ pub use crate::shape::{CONTROLS, Control, Shape};
 use serde::{Deserialize, Serialize};
 
 pub type Rgb = [u8; 3];
+mod print_patterns;
+mod two_colour;
+pub use print_patterns::{Overprint, SpotInk, ToneColours, ToneSplit};
+pub use two_colour::StandardColours;
 
 macro_rules! algorithms {
     ($($group:ident { $($v:ident $id:literal $label:literal),* $(,)? })*) => {
@@ -105,6 +109,10 @@ algorithms! {
 }
 
 impl Algorithm {
+    pub fn two_colour(self) -> bool {
+        matches!(self.group(), Group::Glyph | Group::Mosaic)
+    }
+
     pub fn fixed_scan(self) -> bool {
         use Algorithm::*;
         matches!(
@@ -162,14 +170,16 @@ impl Algorithm {
 pub enum Mode {
     Tonal,
     Indexed,
+    Overprint,
     Rgb,
     Cmyk,
 }
 
 impl Mode {
-    pub const ALL: [(Mode, &'static str); 4] = [
+    pub const ALL: [(Mode, &'static str); 5] = [
         (Mode::Tonal, "Tonal"),
         (Mode::Indexed, "Indexed"),
+        (Mode::Overprint, "Overprint"),
         (Mode::Rgb, "RGB"),
         (Mode::Cmyk, "CMYK"),
     ];
@@ -279,6 +289,15 @@ pub struct Params {
     pub invert: bool,
 
     pub mode: Mode,
+    /// Explicit dark and light slots in the full Indexed palette. None uses automatic matching.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ink_pair: Option<[usize; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standard_colours: Option<Box<StandardColours>>,
+    #[serde(skip_serializing_if = "ToneSplit::is_default")]
+    pub split: ToneSplit,
+    #[serde(skip_serializing_if = "Overprint::is_default")]
+    pub overprint: Overprint,
     pub inks: usize,
     pub highlights: Rgb,
     pub highlights_amount: f64,
@@ -343,6 +362,10 @@ impl Default for Params {
             blur: 0.0,
             invert: false,
             mode: Mode::Tonal,
+            ink_pair: None,
+            standard_colours: None,
+            split: ToneSplit::default(),
+            overprint: Overprint::default(),
             inks: 1,
             highlights: [0; 3],
             highlights_amount: 50.0,
@@ -410,7 +433,23 @@ impl Params {
         }
     }
 
+    fn sanitise_pattern(&mut self) {
+        if self.screen.as_ref().is_some_and(|m| !m.valid()) {
+            self.screen = None;
+        }
+        self.bleed = bounded(self.bleed, 0., 100., 0.);
+        self.size = bounded(self.size, 1.0, 25.0, 1.0);
+        self.pixel = bounded(self.pixel, 1.0, 25.0, 1.0);
+        self.depth = bounded(self.depth, -100.0, 100.0, 40.0);
+        self.glyph_chars = self.glyph_chars.chars().take(64).collect();
+        self.glyph_text = self.glyph_text.chars().take(256).collect();
+        self.shape.sanitise();
+        self.angle = bounded(self.angle, -360.0, 360.0, 0.0);
+    }
+
     pub fn sanitised(mut self) -> Self {
+        self.sanitise_pattern();
+        self.sanitise_print_patterns();
         self.print.sanitise();
         let mut seen = std::collections::HashSet::new();
         let reserved: std::collections::HashSet<_> = self.effects.iter().map(|e| e.id).collect();
@@ -427,9 +466,6 @@ impl Params {
         for e in &mut self.effects {
             e.sanitise();
         }
-        if self.screen.as_ref().is_some_and(|m| !m.valid()) {
-            self.screen = None;
-        }
         let pct = |v: &mut f64| {
             *v = if v.is_finite() {
                 v.clamp(0.0, 100.0)
@@ -438,7 +474,6 @@ impl Params {
             }
         };
         for v in [
-            &mut self.bleed,
             &mut self.sharpen,
             &mut self.sharpen_threshold,
             &mut self.median,
@@ -452,25 +487,16 @@ impl Params {
         ] {
             pct(v);
         }
-        let fix =
-            |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
         self.grain_seed = self.grain_seed.min(9999);
         pct(&mut self.alpha_threshold);
-        self.size = fix(self.size, 1.0, 25.0, 1.0);
-        self.pixel = fix(self.pixel, 1.0, 25.0, 1.0);
-        self.depth = fix(self.depth, -100.0, 100.0, 40.0);
-        self.glyph_chars = self.glyph_chars.chars().take(64).collect();
-        self.glyph_text = self.glyph_text.chars().take(256).collect();
-        self.shape.sanitise();
-        self.angle = fix(self.angle, -360.0, 360.0, 0.0);
-        self.noise = fix(self.noise, -100.0, 100.0, 0.0);
-        self.hue = fix(self.hue, -180.0, 180.0, 0.0);
-        self.saturation = fix(self.saturation, -100.0, 100.0, 0.0);
-        self.black = fix(self.black, 0.0, 247.0, 0.0);
-        self.white = fix(self.white, self.black + 8.0, 255.0, 255.0);
-        self.mid = fix(self.mid, self.black, self.white, 128.0);
-        self.out_low = fix(self.out_low, 0.0, 255.0, 0.0);
-        self.out_high = fix(self.out_high, 0.0, 255.0, 255.0);
+        self.noise = bounded(self.noise, -100.0, 100.0, 0.0);
+        self.hue = bounded(self.hue, -180.0, 180.0, 0.0);
+        self.saturation = bounded(self.saturation, -100.0, 100.0, 0.0);
+        self.black = bounded(self.black, 0.0, 247.0, 0.0);
+        self.white = bounded(self.white, self.black + 8.0, 255.0, 255.0);
+        self.mid = bounded(self.mid, self.black, self.white, 128.0);
+        self.out_low = bounded(self.out_low, 0.0, 255.0, 0.0);
+        self.out_high = bounded(self.out_high, 0.0, 255.0, 255.0);
         self.inks = self.inks.clamp(1, 3);
         self.levels = self.levels.clamp(2, 6);
         self.locked.truncate(64);
@@ -483,6 +509,14 @@ impl Params {
         }
         self.palette = self.palette.filter(|p| !p.is_empty());
         self
+    }
+}
+
+fn bounded(x: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if x.is_finite() {
+        x.clamp(min, max)
+    } else {
+        fallback
     }
 }
 

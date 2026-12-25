@@ -28,6 +28,103 @@ fn launch(storage: &Memory, paths: Vec<PathBuf>) -> Desk {
 }
 
 #[test]
+fn two_colour_pair_and_original_palette_survive_restart_and_project_reopen() {
+    let mut desk = Desk::new();
+    desk.app.choose_palette(None);
+    desk.app.toggle_lock([23, 40, 107]);
+    desk.app.store.active.params.disabled_inks = vec![[21; 3]];
+    desk.app.store.active.params.ink_edits = vec![([23, 40, 107], [54, 84, 100])];
+    desk.app.store.active.params.spread = 65.;
+    let original = desk.app.store.active.params.clone();
+    desk.app.select_pattern(Algorithm::Braille);
+    desk.app
+        .choose_palette(Some([0, 95, 255].map(|v| Swatch::new([v; 3])).to_vec()));
+    desk.app.store.active.params.ink_pair = Some([1, 0]);
+    desk.app.refresh();
+    let document = desk.app.doc().unwrap();
+    let project = halfgrain::project::Project {
+        source: document.book.source.clone(),
+        session: halfgrain::project::Session {
+            params: desk.app.store.active.params.clone(),
+            ..Default::default()
+        },
+    };
+    let path =
+        std::env::temp_dir().join(format!("halfgrain-pair-{}.halfgrain", std::process::id()));
+    project.save(&path, false, false).unwrap();
+    let storage = save(&mut desk);
+    for paths in [vec![], vec![path.clone()]] {
+        let mut reopened = launch(&storage, paths);
+        let p = &reopened.app.store.active.params;
+        assert_eq!(p, &desk.app.store.active.params);
+        assert!(!reopened.app.doc().unwrap().book.dirty(p));
+        reopened.app.select_pattern(Algorithm::FloydSteinberg);
+        assert_eq!(reopened.app.store.active.params, original);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn split_ink_choices_survive_overprint_and_restart() {
+    let mut desk = Desk::new();
+    desk.app.select_pattern(Algorithm::Ascii);
+    let palette = [0, 75, 170, 255].map(|c| Swatch::new([c; 3])).to_vec();
+    desk.app.choose_palette(Some(palette.clone()));
+    desk.app.store.active.params.ink_pair = Some([1, 2]);
+    desk.open_controls("Split by tone");
+    let p = &desk.app.store.active.params;
+    assert_eq!(p.mode, Mode::Indexed);
+    assert_eq!(p.palette.as_ref(), Some(&palette));
+    assert_eq!(p.split_ink_pair(false), Some([1, 2]));
+    desk.open_controls("Highlights");
+    desk.app.select_pattern(Algorithm::Braille);
+    let p = &mut desk.app.store.active.params;
+    p.split.colours[0].ink_pair = None;
+    p.split.colours[1].ink_pair = Some([2, 3]);
+    desk.app.set_colour_mode(Mode::Tonal);
+    let p = &mut desk.app.store.active.params;
+    p.split.colours[0].ink = Some([35, 12, 70]);
+    p.split.colours[1].ink = Some([240, 75, 10]);
+    p.split.colours[1].amount = Some(77.);
+    let split = p.split.clone();
+    desk.load_suspended_split();
+    let mut restored = launch(&save(&mut desk), vec![]);
+    restored.app.set_colour_mode(Mode::Tonal);
+    assert_eq!(restored.app.store.active.params.split, split);
+    restored.app.set_colour_mode(Mode::Indexed);
+    let p = &restored.app.store.active.params;
+    assert_eq!(p.split_ink_pair(false), None);
+    assert_eq!(p.split_ink_pair(true), Some([2, 3]));
+    restored.open_controls("Split by tone");
+    assert_eq!(restored.app.store.active.params.ink_pair, Some([1, 2]));
+    restored.open_controls("Split by tone");
+    assert_eq!(restored.app.store.active.params.split, split);
+}
+
+#[test]
+fn split_grid_stays_linked_after_restart() {
+    let mut desk = Desk::new();
+    desk.app.store.active.params.size = 4.;
+    desk.app
+        .store
+        .editing()
+        .unwrap()
+        .0
+        .book
+        .pattern_locks
+        .insert(Pixel, 4.);
+    desk.open_controls("Split by tone");
+    let mut restored = launch(&save(&mut desk), vec![]);
+    let mut highlights = restored.app.store.active.params.pattern_for(0, true);
+    assert_eq!(*Pixel.value(&mut highlights), 4.);
+    restored.open_controls("Highlights");
+    let (_, value) = restored.row("Pixel size");
+    restored.type_into(value, "6");
+    restored.key(Key::Enter);
+    assert_eq!(restored.app.store.active.params.size, 6.);
+}
+
+#[test]
 fn pattern_defaults_survive_restart_and_an_intervening_project() {
     let mut d = Desk::new();
     d.app.select_pattern(Algorithm::MatrixRain);
@@ -74,6 +171,57 @@ fn pattern_defaults_survive_restart_and_an_intervening_project() {
     restored.app.refresh();
     let unlocked = launch(&save(&mut restored), vec![]);
     assert!(unlocked.app.doc().unwrap().book.pattern_locks.is_empty());
+}
+
+#[test]
+fn overprint_coverage_supports_undo_and_survives_restart() {
+    let mut desk = Desk::new();
+    desk.open_controls("Tonal");
+    desk.open_controls("Overprint");
+    assert_eq!(desk.app.store.active.params.overprint.coverage, 0.);
+    let (_, number) = desk.row("Coverage");
+    desk.type_into(number, "42");
+    desk.key(Key::Enter);
+    assert_eq!(desk.app.store.active.params.overprint.coverage, 42.);
+    desk.app.step_history(Step::Back);
+    assert_eq!(desk.app.store.active.params.overprint.coverage, 0.);
+    desk.app.step_history(Step::Forward);
+    let restored = launch(&save(&mut desk), vec![]);
+    assert_eq!(restored.app.store.active.params.overprint.coverage, 42.);
+}
+
+#[test]
+fn suspended_tone_split_survives_restart_in_overprint() {
+    let mut d = Desk::new();
+    d.open_controls("Split by tone");
+    d.open_controls("Highlights");
+    d.click_left("Atkinson");
+    let (_, number) = d.row("Split point");
+    d.type_into(number, "63");
+    d.key(Key::Enter);
+    let split = d.app.store.active.params.split.clone();
+    d.load_suspended_split();
+    d.click_left("Bayer");
+    d.open_controls("Ink 2");
+    d.click_left("Jarvis");
+    let mut restored = launch(&save(&mut d), vec![]);
+    let params = &restored.app.store.active.params;
+    assert_eq!(params, &d.app.store.active.params);
+    assert_eq!(params.algorithm, Algorithm::Bayer4);
+    assert_eq!(params.algorithm_for(1, false), Algorithm::Jarvis);
+    assert_eq!(restored.app.active_algorithm(), params.algorithm);
+    assert!(
+        !restored
+            .draw(vec![])
+            .iter()
+            .any(|(t, _)| t == "Split by tone")
+    );
+    restored.open_controls("Overprint");
+    restored.open_controls("Tonal");
+    assert_eq!(restored.app.active_algorithm(), Algorithm::FloydSteinberg);
+    assert_eq!(restored.app.store.active.params.split, split);
+    restored.open_controls("Highlights");
+    assert_eq!(restored.app.active_algorithm(), Algorithm::Atkinson);
 }
 
 #[test]
@@ -177,9 +325,9 @@ fn picker_view_survives_without_keeping_the_selection() {
     let mut d = Desk::new();
     d.app
         .choose_palette(Some(vec![Swatch::new([255, 0, 0]), Swatch::new([0; 3])]));
-    d.app.selected = vec![0];
     d.app.refresh();
     d.settle();
+    d.click_ink(0);
     let rgb = d
         .draw(vec![])
         .into_iter()
@@ -191,7 +339,7 @@ fn picker_view_survives_without_keeping_the_selection() {
     d.press(rgb, false);
     let mut restored = launch(&save(&mut d), vec![]);
     assert!(restored.app.selected.is_empty());
-    restored.app.selected = vec![0];
+    restored.click_ink(0);
     let labels = restored.draw(vec![]);
     for channel in ["R", "G", "B"] {
         assert!(labels.iter().any(|(s, r)| s == channel && r.left() > 1000.));

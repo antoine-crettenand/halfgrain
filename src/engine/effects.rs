@@ -11,11 +11,25 @@ pub fn ink_choices(p: &Params, palette: Option<&[Swatch]>) -> Vec<Rgb> {
             .iter()
             .map(|s| s.print)
             .collect(),
-        Mode::Tonal => match p.inks {
-            1 => vec![p.highlights],
-            2 => vec![p.shadows, p.highlights],
-            _ => vec![p.shadows, p.midtones, p.highlights],
-        },
+        Mode::Tonal => {
+            let mut inks = match p.inks {
+                _ if p.split_enabled() && p.two_colour() => vec![],
+                1 => vec![p.highlights],
+                2 => vec![p.shadows, p.highlights],
+                _ => vec![p.shadows, p.midtones, p.highlights],
+            };
+            if p.split_enabled() {
+                for light in [false, true] {
+                    if p.algorithm_for(0, light).two_colour() {
+                        let (ink, _) = p.split_tonal_ink(light);
+                        if !inks.contains(&ink) {
+                            inks.push(ink);
+                        }
+                    }
+                }
+            }
+            inks
+        }
         _ => Vec::new(),
     }
 }

@@ -119,6 +119,35 @@ impl Desk {
         self.draw(vec![]);
     }
 
+    fn click_ink(&mut self, index: usize) {
+        let label = if self.app.store.active.params.palette.is_some() {
+            "Palette"
+        } else {
+            "Colours"
+        };
+        let at = self
+            .draw(vec![])
+            .into_iter()
+            .find(|(s, r)| s == label && r.left() > 1000.)
+            .unwrap()
+            .1
+            .left_center()
+            + vec2(14. + 33. * index as f32, 30.);
+        self.press(at, true);
+        self.press(at, false);
+        self.draw(vec![]);
+    }
+    // Older projects could suspend a live split by switching straight to Overprint.
+    fn load_suspended_split(&mut self) {
+        let mut params = self.app.store.active.params.clone();
+        assert!(params.split_enabled());
+        params.set_colour_mode(Mode::Overprint);
+        self.app.apply(params);
+        self.app.sync_pattern_locks();
+        self.app.refresh();
+        self.settle();
+    }
+
     fn open_controls(&mut self, label: &str) {
         let pos = self
             .draw(vec![])

@@ -43,7 +43,7 @@ pub(super) enum Event {
         id: u64,
         error: String,
     },
-    StyleTile(Weak<()>, String, ColorImage),
+    StyleTile(Weak<()>, String, ColorImage, Vec<Rgb>),
     Tile {
         token: Weak<()>,
         id: u64,
@@ -460,24 +460,33 @@ impl Worker {
     }
     pub(super) fn tiles(&self, id: u64, source: Arc<Source>, token: Weak<()>, jobs: Vec<Params>) {
         let jobs = jobs.into_iter().map(|p| (p.algorithm, p)).collect();
-        self.render_tiles(source, token, jobs, move |token, algorithm, image| {
-            Event::Tile {
+        self.render_tiles(
+            move || source,
+            token,
+            jobs,
+            move |token, algorithm, image, _, _| Event::Tile {
                 token,
                 id,
                 algorithm,
                 image,
-            }
-        });
+            },
+        );
     }
 
     pub(super) fn render_tiles<K: Send + 'static>(
         &self,
-        source: Arc<Source>,
+        source: impl FnOnce() -> Arc<Source> + Send + 'static,
         token: Weak<()>,
         jobs: Vec<(K, Params)>,
-        event: impl Fn(Weak<()>, K, ColorImage) -> Event + Send + 'static,
+        event: impl Fn(Weak<()>, K, ColorImage, &Params, &engine::RenderedFrame) -> Event
+        + Send
+        + 'static,
     ) {
         self.spawn(move |send| {
+            if token.strong_count() == 0 {
+                return;
+            }
+            let source = source();
             let mut cache = RenderContext::default();
             for (key, p) in jobs {
                 if token.strong_count() == 0 {
@@ -495,6 +504,8 @@ impl Worker {
                     token.clone(),
                     key,
                     to_image(&r.px, r.width, r.height),
+                    &p,
+                    &r,
                 ));
             }
         });

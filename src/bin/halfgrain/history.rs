@@ -152,6 +152,7 @@ impl App {
             let p = from.pop().unwrap().value;
             to.push(Record::new(editor.params.clone()));
             self.apply(p);
+            self.restore_pattern_lock_values();
         }
         self.workspace.feedback.applied(step, detail);
         self.dragging = false;
@@ -333,7 +334,10 @@ fn describe(a: &Params, b: &Params) -> String {
     field!(levels, "Steps per channel");
     field!(alpha_threshold, "Alpha cutoff");
     for (changed, label) in [
+        (a.split != b.split, "Split by tone"),
+        (a.overprint != b.overprint, "Overprint"),
         (a.palette != b.palette, "Palette"),
+        (a.ink_pair != b.ink_pair, "Ink and paper"),
         (a.locked != b.locked, "Locked colours"),
         (a.disabled_inks != b.disabled_inks, "Disabled inks"),
         (a.ink_edits != b.ink_edits, "Ink colour"),

@@ -73,6 +73,13 @@ impl CloseDecision {
     }
 }
 
+fn sync_session_colours(session: &mut Session) {
+    session.params.sync_pattern_colours();
+    for snapshot in &mut session.snapshots {
+        snapshot.params.sync_pattern_colours();
+    }
+}
+
 impl Book {
     fn close_decision(&self, p: &Params) -> CloseDecision {
         if self.saving.is_some() {
@@ -107,7 +114,10 @@ impl Book {
 
     pub(super) fn new(source: SourceFile, project: Option<(PathBuf, Session, Revision)>) -> Self {
         let (path, saved, revision) = match project {
-            Some((path, session, revision)) => (Some(path), Some(session), Some(revision)),
+            Some((path, mut session, revision)) => {
+                sync_session_colours(&mut session);
+                (Some(path), Some(session), Some(revision))
+            }
             None => (None, None, None),
         };
         let linked = path.is_some() && source.path.is_some();
@@ -282,8 +292,14 @@ impl Studio {
     fn take_draft(&mut self, book: &Book) -> Option<Recovery> {
         let path = book.recovery_path()?;
         let drafts = self.recovery.get_mut(path)?;
-        let index = drafts.iter().position(|r| {
-            book.crc == r.crc && book.saved == r.saved && r.draft.timeline.validate().is_ok()
+        let index = drafts.iter_mut().position(|r| {
+            if book.crc != r.crc {
+                return false;
+            }
+            if let Some(saved) = &mut r.saved {
+                sync_session_colours(saved);
+            }
+            book.saved == r.saved && r.draft.timeline.validate().is_ok()
         })?;
         let draft = drafts.remove(index);
         if drafts.is_empty() {
@@ -305,7 +321,7 @@ impl App {
         let Some(path) = book.recovery_path() else {
             return;
         };
-        let Some(r) = self.studio.take_draft(book) else {
+        let Some(mut r) = self.studio.take_draft(book) else {
             return;
         };
         if rfd::MessageDialog::new()
@@ -317,6 +333,7 @@ impl App {
         {
             return;
         }
+        sync_session_colours(&mut r.draft);
         book.pattern_locks = r.draft.pattern_locks;
         book.pattern_choices = r.draft.pattern_choices;
         book.patterns = r.draft.patterns;
@@ -462,36 +479,20 @@ impl App {
             self.dispatch(ui.ctx(), Command::Save(SaveMode::Linked));
         }
     }
-    pub(super) fn project_menu(&mut self, ui: &mut Ui) {
+    pub(super) fn project_menu(&mut self, ui: &mut Ui, compact: bool) {
         let dirty = self
             .doc()
             .is_some_and(|d| d.book.dirty(self.store.params_for(d)));
         ui.menu_button(
-            (Icon::File.atom(), if dirty { "File •" } else { "File" }),
+            Icon::File.toolbar_label(if dirty { "File •" } else { "File" }, compact),
             |ui| {
                 self.open_menu(ui);
                 ui.separator();
                 self.save_menu(ui);
                 ui.separator();
-                if ui.button("Capture snapshot    ⌘K").clicked() {
-                    ui.close();
-                    self.dispatch(ui.ctx(), Command::Edit(EditAction::Capture));
-                }
-                for (mut checked, label, command) in [
-                    (
-                        self.studio.show,
-                        "Snapshots",
-                        Command::View(ViewAction::Snapshots),
-                    ),
-                    (
-                        self.show_tooltips,
-                        "Show tooltips",
-                        Command::View(ViewAction::Tooltips),
-                    ),
-                ] {
-                    if ui.checkbox(&mut checked, label).changed() {
-                        self.dispatch(ui.ctx(), command);
-                    }
+                let mut tooltips = self.show_tooltips;
+                if ui.checkbox(&mut tooltips, "Show tooltips").changed() {
+                    self.dispatch(ui.ctx(), Command::View(ViewAction::Tooltips));
                 }
                 ui.separator();
                 if ui.button("Export…    ⌘E").clicked() {

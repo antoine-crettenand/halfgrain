@@ -368,7 +368,7 @@ impl Threshold<'_> {
 
 pub(super) fn render(p: &Params, sys: &System, field: &Field, grid: Grid) -> Vec<u32> {
     let tones = Tones::new(field.adj, p, grid);
-    let dark_ink = p.mode == Mode::Tonal && pack_lum(pack(to_f64(p.background))) > 127.;
+    let dark_ink = p.mode == Mode::Tonal && light_paper(p.background);
     match p.algorithm {
         Algorithm::BeamModulation => return beam::render(p, sys, field, &tones),
         Algorithm::LineWarp => return line_warp(p, sys, field, &tones),

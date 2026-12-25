@@ -1,6 +1,8 @@
 use super::*;
 use halfgrain::params::Rgb;
 
+mod pair;
+
 #[derive(Default)]
 pub(super) struct Palettes {
     pub(super) sampling: Option<usize>,
@@ -218,7 +220,20 @@ fn ink_status(ink: &Swatch, coverage: &[Coverage]) -> Option<String> {
         .map(|c| format!("{:.1}% coverage", c.share * 100.))
 }
 
+enum InkAction {
+    Edit(usize),
+    Shortcut(usize, Modifiers),
+    Toggle(usize),
+    Remove(usize),
+    Add,
+}
+
+fn ink_picker_id(index: usize) -> egui::Id {
+    egui::Id::unique(("indexed picker", index))
+}
+
 fn ink_shortcuts(
+    picker_open: bool,
     index: usize,
     selected: &[usize],
     off: bool,
@@ -233,7 +248,7 @@ fn ink_shortcuts(
     let merge = selected.iter().any(|&other| other != index);
     [
         Some((
-            if selected == [index] {
+            if picker_open {
                 "Close picker"
             } else {
                 "Edit colour"
@@ -258,9 +273,14 @@ fn ink_shortcuts(
 }
 
 impl App {
+    pub(super) fn clear_ink_pairs(&mut self) {
+        remap_ink_pairs(&mut self.store.active.params, |_| None);
+    }
+
     pub(super) fn choose_palette(&mut self, pal: Option<Vec<Swatch>>) {
-        self.store.active.params.mode = Mode::Indexed;
+        self.set_colour_mode(Mode::Indexed);
         self.store.active.params.palette = pal;
+        self.clear_ink_pairs();
         self.store.active.params.disabled_inks.clear();
         self.store.active.params.ink_edits.clear();
         self.selected.clear();
@@ -268,7 +288,39 @@ impl App {
     }
 }
 
-fn remove_ink(pal: &mut Vec<Swatch>, index: usize) -> bool {
+fn new_ink(pal: &[Swatch]) -> Swatch {
+    let colour = (0..=255)
+        .map(|v| [v; 3])
+        .max_by_key(|c| {
+            pal.iter()
+                .map(|s| {
+                    s.source
+                        .iter()
+                        .map(|v| u32::from(v.abs_diff(c[0])).pow(2))
+                        .sum::<u32>()
+                })
+                .min()
+        })
+        .unwrap_or([128; 3]);
+    Swatch::new(colour)
+}
+
+// All assignments refer to slots in the same palette, even while the split is off.
+fn remap_ink_pairs(p: &mut Params, remap: impl Fn(usize) -> Option<usize>) {
+    let [shadows, highlights] = &mut p.split.colours;
+    for pair in [
+        &mut p.ink_pair,
+        &mut shadows.ink_pair,
+        &mut highlights.ink_pair,
+    ] {
+        *pair = pair.and_then(|[dark, light]| {
+            let slots = [remap(dark)?, remap(light)?];
+            (slots[0] != slots[1]).then_some(slots)
+        });
+    }
+}
+
+fn remove_ink(pal: &mut Vec<Swatch>, index: usize, p: &mut Params) -> bool {
     let keep = |i: usize, s: &Swatch| i != index && s.merged != Some(index);
     if !pal
         .iter()
@@ -277,17 +329,19 @@ fn remove_ink(pal: &mut Vec<Swatch>, index: usize) -> bool {
     {
         return false;
     }
-    let mut indices = vec![0; pal.len()];
+    let mut indices = vec![None; pal.len()];
     let mut next = Vec::new();
     for (i, s) in pal.iter().enumerate() {
         if keep(i, s) {
-            indices[i] = next.len();
+            indices[i] = Some(next.len());
             next.push(s.clone());
         }
     }
+    let remap = |i: usize| indices.get(i).copied().flatten();
     for s in &mut next {
-        s.merged = s.merged.and_then(|i| indices.get(i).copied());
+        s.merged = s.merged.and_then(remap);
     }
+    remap_ink_pairs(p, remap);
     *pal = next;
     true
 }
@@ -305,6 +359,22 @@ fn padlock(painter: &egui::Painter, swatch: Rect, rgb: Rgb) {
 
 impl App {
     pub(super) fn palette_ui(&mut self, ui: &mut Ui) {
+        let p = &self.store.active.params;
+        let automatic = p.palette.is_none();
+        let count = p.colours;
+        let pal = p
+            .palette
+            .as_ref()
+            .or(self.extracted.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let waiting = automatic && (pal.is_empty() || (self.rendering && self.selected.is_empty()));
+        if p.mode == Mode::Indexed && !p.split_enabled() && p.two_colour() {
+            let negative = pair::negative(p);
+            ui.add_enabled_ui(!waiting, |ui| {
+                pair::row(ui, &pal, &mut self.store.active.params.ink_pair, negative);
+            });
+        }
         let name = match self.store.active.params.palette.as_ref() {
             None => "Current image".to_owned(),
             Some(pal) => self
@@ -357,8 +427,6 @@ impl App {
                     }
                 });
         });
-        let automatic = self.store.active.params.palette.is_none();
-        let count = self.store.active.params.colours;
         if automatic {
             let least = self.store.active.params.locked.len().max(2);
             int_slider(
@@ -372,27 +440,18 @@ impl App {
                 self.selected.clear();
             }
         }
-        let pal = self
-            .store
-            .active
-            .params
-            .palette
-            .as_ref()
-            .or(self.extracted.as_ref())
-            .cloned()
-            .unwrap_or_default();
-        let waiting = automatic
-            && (count != self.store.active.params.colours
-                || pal.is_empty()
-                || (self.rendering && self.selected.is_empty()));
         ui.scope(|ui| {
-            if waiting {
+            if waiting || count != self.store.active.params.colours {
                 let alpha = ui.visuals().disabled_alpha;
                 ui.visuals_mut().disabled_alpha = 1.;
                 ui.disable();
                 ui.visuals_mut().disabled_alpha = alpha;
             }
             self.edit_inks(ui, pal, automatic);
+            let p = &mut self.store.active.params;
+            if p.mode == Mode::Indexed && p.split_enabled() {
+                pair::split_rows(ui, p, self.extracted.as_deref());
+            }
         });
     }
 
@@ -466,6 +525,7 @@ impl App {
         });
         ui.separator();
         for (action, shortcut) in ink_shortcuts(
+            egui::Popup::is_id_open(ui.ctx(), ink_picker_id(index)),
             index,
             &self.selected,
             ink.off,
@@ -504,7 +564,7 @@ impl App {
         false
     }
 
-    fn ink_click(&mut self, pal: &mut [Swatch], i: usize, m: Modifiers) -> bool {
+    fn ink_shortcut(&mut self, pal: &mut [Swatch], i: usize, m: Modifiers) -> bool {
         if m.alt {
             self.toggle_lock(pal[i].source);
         } else if m.command && !self.selected.is_empty() {
@@ -513,6 +573,9 @@ impl App {
                 return false;
             }
             merge(pal, &from, i);
+            remap_ink_pairs(&mut self.store.active.params, |slot| {
+                Some(if from.contains(&slot) { i } else { slot })
+            });
             self.selected = vec![i];
             return true;
         } else if m.shift {
@@ -521,98 +584,134 @@ impl App {
             } else {
                 self.selected.push(i)
             }
-        } else if self.selected == [i] {
-            self.selected.clear();
         } else {
             self.selected = vec![i];
         }
 
         false
     }
+
+    fn ink_grid(&self, ui: &mut Ui, pal: &[Swatch]) -> egui::InnerResponse<Option<InkAction>> {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+            let mut action = None;
+            let m = ui.input(|input| input.modifiers);
+            for (i, ink) in pal
+                .iter()
+                .enumerate()
+                .filter(|(_, ink)| ink.merged.is_none())
+            {
+                let r = self.swatch(ui, i, ink);
+                if r.secondary_clicked() {
+                    action = Some(if m.alt {
+                        InkAction::Remove(i)
+                    } else {
+                        InkAction::Toggle(i)
+                    });
+                } else if r.clicked() {
+                    action = Some(if m.alt || m.shift || m.command {
+                        InkAction::Shortcut(i, m)
+                    } else {
+                        InkAction::Edit(i)
+                    });
+                }
+            }
+            if ui
+                .add_enabled(
+                    pal.len() < 256,
+                    egui::Button::new("+").min_size(vec2(28., 28.)),
+                )
+                .on_hover_text("Add ink")
+                .clicked()
+            {
+                return Some(InkAction::Add);
+            }
+            action
+        })
+    }
+
     fn edit_inks(&mut self, ui: &mut Ui, mut pal: Vec<Swatch>, automatic: bool) {
         self.selected
             .retain(|i| pal.get(*i).is_some_and(|s| s.merged.is_none()));
-        let mut edited = false;
-        let mut remove = None;
-        let mut grid = |ui: &mut Ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                for i in 0..pal.len() {
-                    if pal[i].merged.is_some() {
-                        continue;
-                    }
-
-                    let r = self.swatch(ui, i, &pal[i]);
-                    if r.secondary_clicked() {
-                        if ui.input(|input| input.modifiers.alt) {
-                            remove = Some(i);
-                        } else {
-                            edited |= self.toggle_ink(&mut pal, i);
-                        }
-                    } else if r.clicked() {
-                        edited |= self.ink_click(&mut pal, i, ui.input(|input| input.modifiers));
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        pal.len() < 256,
-                        egui::Button::new("+").min_size(vec2(28., 28.)),
-                    )
-                    .on_hover_text("Add ink")
-                    .clicked()
-                {
-                    let c = (0..=255)
-                        .map(|v| [v; 3])
-                        .max_by_key(|c| {
-                            pal.iter()
-                                .map(|s| {
-                                    s.source
-                                        .iter()
-                                        .map(|v| u32::from(v.abs_diff(c[0])).pow(2))
-                                        .sum::<u32>()
-                                })
-                                .min()
-                        })
-                        .unwrap_or([128; 3]);
-                    pal.push(Swatch::new(c));
-                    self.selected = vec![pal.len() - 1];
-                    edited = true;
-                }
-            });
-        };
-        if automatic {
+        let grid = if automatic {
             widgets::panel_scroll()
                 .id_salt("automatic-inks")
                 .auto_shrink([false, true])
                 .min_scrolled_height(61.)
                 .max_height(61.)
-                .show(ui, grid);
+                .show(ui, |ui| self.ink_grid(ui, &pal))
+                .inner
         } else {
-            grid(ui);
-        }
-        if let Some(index) = remove
-            && remove_ink(&mut pal, index)
-        {
-            self.selected.clear();
-            edited = true;
-        }
-        if let Some(&last) = self.selected.last() {
-            let mut colour = pal[last].print;
-            let mut sampling = self.palettes.sampling == Some(last);
-            ui.push_id(last, |ui| {
-                ui.add_space(2.);
-                picker::editor(ui, &mut colour, Some(&mut sampling));
-            });
-            self.palettes.sampling = sampling.then_some(last);
-            if colour != pal[last].print {
-                self.palettes.sampling = None;
-                self.set_ink_colour(&mut pal, last, colour);
-                edited |= !automatic;
+            self.ink_grid(ui, &pal)
+        };
+        let toggle = matches!(grid.inner, Some(InkAction::Edit(_) | InkAction::Add));
+        let mut edited = match grid.inner {
+            Some(InkAction::Edit(i)) => {
+                self.selected = vec![i];
+                false
             }
+            Some(InkAction::Add) => {
+                pal.push(new_ink(&pal));
+                self.selected = vec![pal.len() - 1];
+                true
+            }
+            Some(InkAction::Shortcut(i, m)) => self.ink_shortcut(&mut pal, i, m),
+            Some(InkAction::Toggle(i)) => self.toggle_ink(&mut pal, i),
+            Some(InkAction::Remove(i))
+                if remove_ink(&mut pal, i, &mut self.store.active.params) =>
+            {
+                self.selected.clear();
+                true
+            }
+            _ => false,
+        };
+        let anchor = grid.response;
+        if let [index] = self.selected[..]
+            && anchor.interact_rect.is_positive()
+            && self.ink_picker(&anchor, index, toggle, &mut pal)
+        {
+            edited |= !automatic;
         }
         if edited {
             self.store.active.params.palette = Some(pal);
         }
+    }
+
+    fn ink_picker(
+        &mut self,
+        anchor: &egui::Response,
+        index: usize,
+        toggle: bool,
+        pal: &mut [Swatch],
+    ) -> bool {
+        let id = ink_picker_id(index);
+        let popup = egui::Popup::from_response(anchor)
+            .id(id)
+            .open_memory(toggle.then_some(egui::SetOpenCommand::Toggle));
+        if !toggle && !popup.is_open() {
+            return false;
+        }
+        let mut colour = pal[index].print;
+        let mut sampling = self.palettes.sampling == Some(index);
+        if sampling
+            && anchor
+                .ctx
+                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            sampling = false;
+        }
+        picker::popup(popup, &mut colour, Some(&mut sampling));
+        if !egui::Popup::is_id_open(&anchor.ctx, id) {
+            self.selected.clear();
+            sampling = false;
+        }
+        self.palettes.sampling = sampling.then_some(index);
+        if colour == pal[index].print {
+            return false;
+        }
+        self.palettes.sampling = None;
+        self.set_ink_colour(pal, index, colour);
+        true
     }
 
     pub(super) fn sample_ink(&mut self, colour: Rgb) {
@@ -779,18 +878,99 @@ mod tests {
     }
 
     #[test]
+    fn compact_split_pairs_align_and_fit_the_colour_box() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut p = Params {
+            algorithm: Algorithm::Ascii,
+            mode: Mode::Indexed,
+            palette: Some(preset(&[0x191827, 0xe53528, 0xfff2da])),
+            ..Params::default()
+        };
+        p.split.enabled = true;
+        let mut highlights = p.clone();
+        highlights.algorithm = Algorithm::MosaicRound;
+        p.set_pattern_for(0, true, &highlights);
+        for width in [258., 274., 438.] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                pair::split_rows(ui, &mut p, None);
+                assert!(ui.min_rect().width() <= width + 0.5);
+            });
+            output.textures_delta.clear();
+            let positions = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let rows = [positions("Shadows")[0], positions("Highlights")[0]];
+            for name in ["Ink", "Paper"] {
+                let labels = positions(name);
+                assert_eq!(labels.len(), 2);
+                assert_eq!(labels[0].x, labels[1].x);
+                for (label, tone) in labels.iter().zip(rows) {
+                    assert!((label.y - tone.y).abs() <= 1.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merging_or_replacing_a_palette_updates_dormant_tone_pairs() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = App::new(&cc, vec![]);
+        let mut inks = preset(&[0x191827, 0xe53528, 0xfff2da]);
+        app.choose_palette(Some(inks.clone()));
+        let p = &mut app.store.active.params;
+        p.ink_pair = Some([0, 2]);
+        p.split.colours[0].ink_pair = Some([1, 2]);
+        p.split.colours[1].ink_pair = Some([0, 1]);
+        p.split.colours[1].ink = Some([23; 3]);
+        app.selected = vec![1];
+        assert!(app.ink_shortcut(&mut inks, 0, Modifiers::COMMAND));
+        let p = &app.store.active.params;
+        assert_eq!(p.ink_pair, Some([0, 2]));
+        assert_eq!(p.split.colours[0].ink_pair, Some([0, 2]));
+        assert_eq!(p.split.colours[1].ink_pair, None);
+        app.choose_palette(None);
+        let p = &app.store.active.params;
+        assert_eq!(p.ink_pair, None);
+        assert!(p.split.colours.iter().all(|c| c.ink_pair.is_none()));
+        assert_eq!(p.split.colours[1].ink, Some([23; 3]));
+    }
+
+    #[test]
     fn removing_inks_preserves_merge_targets_and_last_active_ink() {
         let mut inks = preset(&[0x101010, 0x305050, 0x656565, 0xaaaaaa, 0xffffff]);
         merge(&mut inks, &[1, 2], 4);
-        assert!(remove_ink(&mut inks, 0));
+        let mut p = Params {
+            ink_pair: Some([3, 4]),
+            ..Params::default()
+        };
+        p.split.colours[0].ink_pair = Some([0, 4]);
+        p.split.colours[1].ink_pair = Some([4, 3]);
+        assert!(remove_ink(&mut inks, 0, &mut p));
+        assert_eq!(p.ink_pair, Some([2, 3]));
+        assert_eq!(p.split.colours[0].ink_pair, None);
+        assert_eq!(p.split.colours[1].ink_pair, Some([3, 2]));
         assert_eq!(inks[0].merged, Some(3));
         assert_eq!(inks[1].merged, Some(3));
         assert!(toggle(&mut inks, 3));
         assert!(inks[0].off && inks[1].off);
-        assert!(!remove_ink(&mut inks, 2));
-        assert!(remove_ink(&mut inks, 3));
+        assert!(!remove_ink(&mut inks, 2, &mut p));
+        assert_eq!(p.ink_pair, Some([2, 3]));
+        assert!(remove_ink(&mut inks, 3, &mut p));
+        assert_eq!(p.ink_pair, None);
+        assert_eq!(p.split.colours[1].ink_pair, None);
         assert_eq!(inks.len(), 1);
-        assert!(!remove_ink(&mut inks, 0));
+        assert!(!remove_ink(&mut inks, 0, &mut p));
     }
 }
 
@@ -830,6 +1010,8 @@ mod hint_tests {
                 .collect::<Vec<_>>()
         };
         app.selected = vec![0];
+        assert!(labels(&app, &ink, false).iter().any(|s| s == "Edit colour"));
+        egui::Popup::open_id(&ctx, ink_picker_id(0));
         let first = labels(&app, &ink, false);
         for label in [
             "#102030",
@@ -843,6 +1025,7 @@ mod hint_tests {
             assert!(first.iter().any(|s| s == label), "{first:?}");
         }
         assert!(!first.iter().any(|s| s == "Merge here"));
+        egui::Popup::close_id(&ctx, ink_picker_id(0));
         app.selected = vec![1];
         ink.off = true;
         let disabled = labels(&app, &ink, true);

@@ -2,6 +2,11 @@ use super::*;
 
 const TILE: &[u8; 8192] = include_bytes!("../../assets/stochastic.u16le");
 
+pub(super) fn stochastic(x: usize, y: usize) -> f64 {
+    let i = 2 * (x % 64 + 64 * (y % 64));
+    (u16::from_le_bytes([TILE[i], TILE[i + 1]]) as f64 + 0.5) / 4096.
+}
+
 pub(super) fn coordinates(field: &Field, x: usize, y: usize, k: usize) -> [f64; 2] {
     let (x, y) = (x as f64 * field.step, y as f64 * field.step);
     let (c, s) = field.rotation[k];
@@ -24,8 +29,7 @@ pub(super) fn distance(field: &Field, x: usize, y: usize, k: usize) -> f64 {
     if field.algo == Stochastic {
         let (x, y) = (x as f64 * field.step, y as f64 * field.step);
         let stride = (field.period / 8.).round().max(1.);
-        let i = 2 * ((x / stride) as usize % 64 + 64 * ((y / stride) as usize % 64));
-        return 0.8 * (u16::from_le_bytes([TILE[i], TILE[i + 1]]) as f64 + 0.5) / 4096.;
+        return 0.8 * stochastic((x / stride) as usize, (y / stride) as usize);
     }
     let [u, v] = coordinates(field, x, y, k).map(|v| (v.rem_euclid(1.) - 0.5).abs());
     match field.algo {

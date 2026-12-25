@@ -6,6 +6,7 @@ mod diffusion;
 pub mod effects;
 mod filters;
 mod glyph;
+mod layers;
 mod palette;
 mod patterns;
 mod pipeline;
@@ -18,8 +19,8 @@ pub mod temporal;
 mod threshold;
 use filters::{blur, encoded, filter_channel, linear, weighted_filter};
 use palette::PaletteMatcher;
+pub use palette::{ChromaRamp, extract_palette, gamut_map, indexed_pair, oklch};
 pub(crate) use palette::{Clusters, mix_oklab};
-pub use palette::{extract_palette, gamut_map, oklch};
 use patterns::{Field, Kernel, halftone, kernel, matrix};
 pub(crate) use plan::MAX_PIXELS;
 use std::f64::consts::PI;
@@ -461,6 +462,7 @@ impl System {
 
 fn system(adj: &Adjusted, p: &Params, shaped: bool) -> (System, u32, Option<Vec<Swatch>>) {
     match p.mode {
+        Mode::Overprint => unreachable!("spot inks are rendered as individual tonal passes"),
         Mode::Tonal => {
             let (sys, paper) = tonal_system(p);
             (sys, paper, None)
@@ -479,10 +481,15 @@ fn system(adj: &Adjusted, p: &Params, shaped: bool) -> (System, u32, Option<Vec<
                 Some(fixed) => fixed.clone(),
                 None => Clusters::new(adj).swatches(p),
             };
-            let (sys, darkest) = palette_system(&swatches, shaped);
-            (sys, darkest, Some(swatches))
+            let (sys, paper) = palette_system(&swatches, p, shaped);
+            (sys, paper, Some(swatches))
         }
     }
+}
+
+pub(crate) fn light_paper(background: Rgb) -> bool {
+    let [r, g, b] = to_f64(background);
+    lum(r, g, b) > 127.
 }
 
 fn tonal_system(p: &Params) -> (System, u32) {
@@ -499,7 +506,7 @@ fn tonal_system(p: &Params) -> (System, u32) {
         2 => vec![s, h],
         _ => vec![s, m, h],
     };
-    if lum(bg[0], bg[1], bg[2]) > 127.0 {
+    if light_paper(p.background) {
         list.push(paper)
     } else {
         list.insert(0, paper)
@@ -514,6 +521,10 @@ fn tonal_system(p: &Params) -> (System, u32) {
         nodes: pos.iter().map(|v| v / top * 255.0).collect(),
     };
     (sys, paper.0)
+}
+
+pub(crate) fn black_plate_colours() -> [Rgb; 2] {
+    [8, 0].map(|mask| unpack(overprint(mask, false)))
 }
 
 fn overprint(mask: usize, knockout: bool) -> u32 {
@@ -533,7 +544,24 @@ fn overprint(mask: usize, knockout: bool) -> u32 {
 
 const PAPER_TAG: u32 = 1 << 24;
 
-fn palette_system(swatches: &[Swatch], shaped: bool) -> (System, u32) {
+fn palette_system(swatches: &[Swatch], p: &Params, shaped: bool) -> (System, u32) {
+    if p.algorithm.two_colour()
+        && let Some(pair) = indexed_pair(swatches, p.ink_pair)
+    {
+        // A binary pass only needs the two endpoints. Keep the full palette
+        // on the frame and give shaped cells the same paper as the pattern.
+        let mut colours = pair.map(|i| pack(to_f64(swatches[i].print)));
+        let negative = p.algorithm.group() == Group::Glyph && p.shape.glyph_negative >= 0.5;
+        let paper = usize::from(!negative);
+        if shaped {
+            colours[paper] &= !PAPER_TAG;
+        }
+        let sys = System::Tonal {
+            colours: colours.to_vec(),
+            nodes: vec![0., 255.],
+        };
+        return (sys, colours[paper]);
+    }
     let mut active: Vec<&Swatch> = swatches.iter().filter(|s| !s.off).collect();
     if active.is_empty() {
         active = swatches.iter().collect();
@@ -593,14 +621,15 @@ impl Grid {
             (Self { w, h, kx, ky }, src.width as f64 / w as f64)
         } else {
             let cell = cell_step(src, p);
-            let step = cell as f64;
-            let grid = Self {
-                w: src.width.div_ceil(cell),
-                h: src.height.div_ceil(cell),
-                kx: src.w as f64 / src.width as f64 * step,
-                ky: src.h as f64 / src.height as f64 * step,
-            };
-            (grid, step)
+            (Self::cells(src, cell), cell as f64)
+        }
+    }
+    fn cells(src: &Source, cell: usize) -> Self {
+        Self {
+            w: src.width.div_ceil(cell),
+            h: src.height.div_ceil(cell),
+            kx: src.w as f64 / src.width as f64 * cell as f64,
+            ky: src.h as f64 / src.height as f64 * cell as f64,
         }
     }
     fn centre(&self, x: usize, y: usize) -> (f64, f64) {
@@ -644,7 +673,13 @@ fn reduce(adj: &Adjusted, target: (usize, usize)) -> Adjusted {
     Adjusted {
         w,
         h,
-        rgb: std::array::from_fn(|i| channel(&adj.rgb[i])),
+        rgb: adj.rgb.each_ref().map(|plane| {
+            if plane.is_empty() {
+                Plane::new()
+            } else {
+                channel(plane)
+            }
+        }),
         y: channel(&adj.y),
         alpha: adj.alpha.as_deref().map(resize),
     }
@@ -789,6 +824,21 @@ pub struct RenderedFrame {
     pub height: usize,
     pub masks: Option<Vec<u8>>,
     pub cmyk: Option<[u32; 16]>,
+    spot_inks: bool,
+}
+
+impl RenderedFrame {
+    pub fn is_overprint(&self) -> bool {
+        self.spot_inks
+    }
+
+    pub(crate) fn plate_labels(&self) -> &'static [&'static str] {
+        if self.is_overprint() {
+            &["Ink 1", "Ink 2"]
+        } else {
+            &PLATE_NAMES
+        }
+    }
 }
 
 struct Cells {
@@ -801,7 +851,7 @@ struct Cells {
 pub struct Memory {
     trails: Vec<effects::Trail>,
     picture: Option<Arc<Adjusted>>,
-    cells: Option<Cells>,
+    cells: [Option<Cells>; 2],
 }
 
 const MOTION_GATE: f32 = 16.0;
@@ -818,7 +868,7 @@ impl Memory {
             .filter(|last| (last.w, last.h) == (adj.w, adj.h))
         else {
             self.picture = Some(adj.clone());
-            self.cells = None;
+            self.cells = Default::default();
             return adj;
         };
         let hold = (amount.clamp(0., 1.) * 0.75) as f32;
@@ -846,16 +896,16 @@ impl Memory {
         last.clone()
     }
 
-    fn previous(&self, amount: f64) -> Option<(&Cells, f64)> {
-        self.cells.as_ref().map(|c| (c, amount))
+    fn previous(&self, index: usize, amount: f64) -> Option<(&Cells, f64)> {
+        self.cells[index].as_ref().map(|c| (c, amount))
     }
 
-    fn keep(&mut self, r: &Rendered) {
+    fn keep(&mut self, index: usize, r: &Rendered) {
         if r.fine {
-            self.cells = None;
+            self.cells[index] = None;
             return;
         }
-        let cells = self.cells.get_or_insert_with(|| Cells {
+        let cells = self.cells[index].get_or_insert_with(|| Cells {
             w: r.w,
             h: r.h,
             px: Vec::new(),
@@ -878,10 +928,17 @@ pub fn coverage(f: &RenderedFrame) -> Vec<Coverage> {
     if visible == 0. {
         return vec![];
     }
-    if let Some(masks) = &f.masks {
-        return (0..4)
-            .map(|k| Coverage {
-                ink: CMYK_INK[k].map(|v| v as u8),
+    if let (Some(masks), Some(mixes)) = (&f.masks, f.cmyk) {
+        return f
+            .plate_labels()
+            .iter()
+            .enumerate()
+            .map(|(k, &name)| Coverage {
+                ink: if f.is_overprint() {
+                    unpack(mixes[1 << k])
+                } else {
+                    CMYK_INK[k].map(|v| v as u8)
+                },
                 share: f
                     .px
                     .par_iter()
@@ -890,7 +947,7 @@ pub fn coverage(f: &RenderedFrame) -> Vec<Coverage> {
                     .map(|(v, _)| f64::from(v >> 24))
                     .sum::<f64>()
                     / visible,
-                plate: Some(PLATE_NAMES[k]),
+                plate: Some(name),
             })
             .collect();
     }

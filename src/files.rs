@@ -1,4 +1,4 @@
-use crate::engine::{self, PLATE_NAMES, RenderRequest, RenderedFrame, Source};
+use crate::engine::{self, RenderRequest, RenderedFrame, Source};
 use crate::params::{Params, hex};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 use std::collections::{HashMap, HashSet};
@@ -364,6 +364,59 @@ pub(crate) fn stage_rendered(f: &RenderedFrame, path: &Path, fast: bool) -> Resu
     stage(path, |file| png_rows(file, f, fast, |_, v| v))
 }
 
+enum Layer<'a> {
+    Plate(&'a [u8], usize, u32),
+    Ink(u32),
+}
+
+impl Layer<'_> {
+    fn pixel(&self, i: usize, v: u32) -> u32 {
+        let alpha = v & 0xff00_0000;
+        match self {
+            Self::Plate(masks, k, colour) if alpha != 0 && masks[i] & (1 << k) != 0 => {
+                colour | alpha
+            }
+            Self::Ink(colour) if v & 0xffffff == *colour => v,
+            _ => 0,
+        }
+    }
+}
+
+fn ink_layers(f: &RenderedFrame) -> Result<Vec<(String, Layer<'_>)>> {
+    if let (Some(masks), Some(mixes)) = (&f.masks, &f.cmyk) {
+        return Ok(f
+            .plate_labels()
+            .iter()
+            .enumerate()
+            .map(|(k, &name)| {
+                let colour = mixes[1 << k] & 0xffffff;
+                let name = if f.is_overprint() {
+                    hex(engine::unpack(colour))
+                } else {
+                    name.to_owned()
+                };
+                (name, Layer::Plate(masks, k, colour))
+            })
+            .collect());
+    }
+    let mut counts = HashMap::new();
+    for &v in &f.px {
+        if v >> 24 == 0 {
+            continue;
+        }
+        *counts.entry(v & 0xffffff).or_insert(0usize) += 1;
+        if counts.len() > 64 {
+            return Err("Over 64 colours. Reduce steps per channel.".into());
+        }
+    }
+    let mut all: Vec<_> = counts.into_iter().collect();
+    all.sort_by_key(|&(c, n)| (std::cmp::Reverse(n), c));
+    Ok(all
+        .into_iter()
+        .map(|(c, _)| (hex(engine::unpack(c)), Layer::Ink(c)))
+        .collect())
+}
+
 fn stage_layers(src: &Source, p: &Params, dir: &Path, stem: &str) -> Result<Vec<Pending>> {
     if Path::new(stem).file_name().and_then(|s| s.to_str()) != Some(stem) {
         return Err("Expected a filename stem".into());
@@ -371,33 +424,7 @@ fn stage_layers(src: &Source, p: &Params, dir: &Path, stem: &str) -> Result<Vec<
     let f = RenderRequest::production(src, p, p.output)
         .clean()
         .render()?;
-    enum Layer {
-        Process(usize, u32),
-        Ink(u32),
-    }
-    let layers: Vec<(String, Layer)> = if let (Some(_), Some(mixes)) = (&f.masks, &f.cmyk) {
-        PLATE_NAMES
-            .iter()
-            .enumerate()
-            .map(|(k, n)| (n.to_string(), Layer::Process(k, mixes[1 << k] & 0xffffff)))
-            .collect()
-    } else {
-        let mut counts = HashMap::new();
-        for &v in &f.px {
-            if v >> 24 == 0 {
-                continue;
-            }
-            *counts.entry(v & 0xffffff).or_insert(0usize) += 1;
-            if counts.len() > 64 {
-                return Err("Over 64 colours. Reduce steps per channel.".into());
-            }
-        }
-        let mut all: Vec<_> = counts.into_iter().collect();
-        all.sort_by_key(|&(c, n)| (std::cmp::Reverse(n), c));
-        all.into_iter()
-            .map(|(c, _)| (hex(engine::unpack(c)), Layer::Ink(c)))
-            .collect()
-    };
+    let layers = ink_layers(&f)?;
     fs::create_dir_all(dir)?;
     let paths: Vec<_> = layers
         .iter()
@@ -410,26 +437,7 @@ fn stage_layers(src: &Source, p: &Params, dir: &Path, stem: &str) -> Result<Vec<
         .zip(layers)
         .map(|(path, (_, layer))| {
             stage(path, |file| {
-                png_rows(file, &f, false, |i, v| {
-                    let alpha = v & 0xff00_0000;
-                    match &layer {
-                        Layer::Process(k, colour) => {
-                            let masks = f.masks.as_ref().expect("process layers have masks");
-                            if alpha != 0 && masks[i] >> k & 1 == 1 {
-                                colour | alpha
-                            } else {
-                                0
-                            }
-                        }
-                        Layer::Ink(colour) => {
-                            if v & 0xffffff == *colour {
-                                v
-                            } else {
-                                0
-                            }
-                        }
-                    }
-                })
+                png_rows(file, &f, false, |i, v| layer.pixel(i, v))
             })
         })
         .collect()

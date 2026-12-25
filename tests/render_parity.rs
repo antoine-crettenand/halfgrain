@@ -27,7 +27,8 @@ fn production_fingerprints() {
     let src = picture(79, 53);
     let mut actual = String::new();
     for &algorithm in Algorithm::ALL {
-        for (mode, _) in Mode::ALL {
+        // The original fixture includes native-grid output for each single-pattern colour mode.
+        for mode in [Mode::Tonal, Mode::Indexed, Mode::Rgb, Mode::Cmyk] {
             let p = Params {
                 algorithm,
                 mode,

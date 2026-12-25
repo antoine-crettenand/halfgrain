@@ -12,14 +12,14 @@ static CONTEXT: OnceLock<Context> = OnceLock::new();
 
 unsafe extern "C" {
     fn halfgrain_install_documents();
-    fn halfgrain_set_window_srgb(view: *mut std::ffi::c_void);
+    fn halfgrain_configure_window(view: *mut std::ffi::c_void);
 }
 
-pub(super) fn set_window_srgb(cc: &eframe::CreationContext<'_>) {
+pub(super) fn configure_window(cc: &eframe::CreationContext<'_>) {
     if let Ok(handle) = cc.window_handle()
         && let RawWindowHandle::AppKit(view) = handle.as_raw()
     {
-        unsafe { halfgrain_set_window_srgb(view.ns_view.as_ptr()) }
+        unsafe { halfgrain_configure_window(view.ns_view.as_ptr()) }
     }
 }
 

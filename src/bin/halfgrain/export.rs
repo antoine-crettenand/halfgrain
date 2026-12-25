@@ -187,7 +187,11 @@ pub(super) fn dialog(ctx: &egui::Context, id: &'static str) -> egui::Modal {
 }
 
 pub(super) fn header(ui: &mut Ui, title: &str, name: &str) {
-    ui.set_width(384.);
+    header_with_width(ui, title, name, 384.);
+}
+
+pub(super) fn header_with_width(ui: &mut Ui, title: &str, name: &str, width: f32) {
+    ui.set_width(width);
     ui.spacing_mut().item_spacing.y = design::DIALOG_GAP;
     ui.spacing_mut().interact_size.y = 24.;
     ui.horizontal(|ui| {

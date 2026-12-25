@@ -49,12 +49,12 @@ impl Output {
 }
 
 pub fn native_available(p: &Params) -> bool {
-    p.draws_cells() && !p.shapes_cells()
+    !p.multiple_patterns() && p.draws_cells() && !p.shapes_cells()
 }
 
 pub fn dither_grid(src: &Source, p: &Params) -> Option<(usize, usize)> {
     let step = cell_step(src, p);
-    p.draws_cells()
+    (p.draws_cells() && !p.multiple_patterns())
         .then(|| (src.width.div_ceil(step), src.height.div_ceil(step)))
 }
 
@@ -115,6 +115,23 @@ impl Layout {
     }
 }
 
+fn native_dimensions(src: &Source, p: &Params, k: usize) -> crate::files::Result<(usize, usize)> {
+    if p.multiple_patterns() {
+        return Err("Multiple patterns use separate grids. Choose Auto, Source or Custom.".into());
+    }
+    if !native_available(p) {
+        return Err(
+            "Native requires plain square cells. Raise Pixel size, or choose Source or Custom."
+                .into(),
+        );
+    }
+    if !matches!(k, 1 | 2 | 4 | 8 | 16) {
+        return Err("Native scale must be 1, 2, 4, 8 or 16".into());
+    }
+    let (w, h) = dither_grid(src, p).unwrap();
+    Ok((w * k, h * k))
+}
+
 pub fn layout(src: &Source, p: &Params, out: Output) -> crate::files::Result<Layout> {
     let (sw, sh) = (src.width, src.height);
     if sw == 0 || sh == 0 || sw > MAX_PIXELS / sh {
@@ -123,19 +140,7 @@ pub fn layout(src: &Source, p: &Params, out: Output) -> crate::files::Result<Lay
     let out = out.resolved(p);
     let step = cell_step(src, p) as f64;
     let (width, height) = match out {
-        Output::Native(k) => {
-            if !native_available(p) {
-                return Err(
-                    "Native requires plain square cells. Raise Pixel size, or choose Source or Custom."
-                        .into(),
-                );
-            }
-            if !matches!(k, 1 | 2 | 4 | 8 | 16) {
-                return Err("Native scale must be 1, 2, 4, 8 or 16".into());
-            }
-            let (w, h) = dither_grid(src, p).unwrap();
-            (w * k, h * k)
-        }
+        Output::Native(k) => native_dimensions(src, p, k)?,
         Output::Custom { width, height } => (width, height),
         Output::Source | Output::Auto => (sw, sh),
     };
@@ -185,6 +190,31 @@ impl Quality {
             Self::Full => None,
         }
     }
+    fn limits(
+        self,
+        max_side: usize,
+        size: (usize, usize),
+        algorithm: Algorithm,
+        shared: bool,
+    ) -> (f64, f64) {
+        let (w, h) = (size.0 as f64, size.1 as f64);
+        let fits = w * h * (max_side.max(1) as f64 / w.max(h)).min(1.).powi(2);
+        let (screen, cells) = self.budget();
+        if shared {
+            let limit = if self == Quality::Full {
+                screen
+            } else {
+                screen.min(fits)
+            };
+            return (limit, limit);
+        }
+        let letters = algorithm.group() == Group::Glyph || algorithm == Algorithm::Text;
+        if self == Quality::Full || (letters && w * h <= screen) {
+            (screen, cells)
+        } else {
+            (screen.min(fits), cells.min(fits))
+        }
+    }
     fn budget(self) -> (f64, f64) {
         match self {
             Self::Draft => (0.8e6, 1.25e6),
@@ -206,24 +236,21 @@ impl RenderPlan {
     pub(super) fn new(
         src: &Source,
         p: &Params,
-        export: Layout,
+        mut export: Layout,
         preview: Option<(Quality, usize)>,
+        shared: bool,
     ) -> Self {
+        if shared {
+            let step = cell_step(src, p) as f64;
+            export.pitch = (
+                export.size.0 as f64 / src.width as f64 * step,
+                export.size.1 as f64 / src.height as f64 * step,
+            );
+        }
         let mut raster = export;
-        let (screen, cells) = match preview {
-            None => (f64::MAX, f64::MAX),
-            Some((quality, max_side)) => {
-                let (w, h) = (export.size.0 as f64, export.size.1 as f64);
-                let fits = w * h * (max_side.max(1) as f64 / w.max(h)).min(1.).powi(2);
-                let (screen, cells) = quality.budget();
-                let letters = p.algorithm.group() == Group::Glyph || p.algorithm == Algorithm::Text;
-                if quality == Quality::Full || (letters && w * h <= screen) {
-                    (screen, cells)
-                } else {
-                    (screen.min(fits), cells.min(fits))
-                }
-            }
-        };
+        let (screen, cells) = preview.map_or((f64::MAX, f64::MAX), |(quality, max_side)| {
+            quality.limits(max_side, export.size, p.algorithm, shared)
+        });
         let (grid, step) = Grid::new(src, p, export.size, screen);
         if preview.is_some() {
             if !p.draws_cells() {

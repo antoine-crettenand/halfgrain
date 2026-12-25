@@ -175,7 +175,6 @@ impl App {
             && library
                 .iter()
                 .any(|(_, p)| Some(p) == self.store.active.params.palette.as_ref());
-        ui.separator();
         let mut start = false;
         let open = ui
             .horizontal(|ui| {
@@ -186,7 +185,9 @@ impl App {
                     if ui
                         .add_enabled(indexed, plus)
                         .on_hover_text("Save current palette")
-                        .on_disabled_hover_text("Select a palette to save it")
+                        .on_disabled_hover_text(
+                            "Select Indexed mode in Colour to enable palette saving.",
+                        )
                         .clicked()
                     {
                         start = self.palettes.name.is_none();
@@ -241,18 +242,28 @@ impl App {
         let auto = self.store.active.params.mode == Mode::Indexed
             && self.store.active.params.palette.is_none();
         self.update_image_palette(ui, auto);
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            let image = palette_tile(
+                ui,
+                "Current image",
+                &self.browser.image_palette.inks,
+                ui.available_width(),
+                auto,
+                true,
+            );
+            ui.separator();
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                self.palette_collections(ui, auto, &image);
+            });
+        });
+    }
+
+    fn palette_collections(&mut self, ui: &mut Ui, auto: bool, image: &egui::Response) {
         let reveal = self.browser.reveal_palette.take();
+        let bounds = ui.available_rect_before_wrap().union(image.rect);
         let list = widgets::panel_scroll()
             .id_salt("palette grid")
             .show(ui, |ui| {
-                let r = palette_tile(
-                    ui,
-                    "Current image",
-                    &self.browser.image_palette.inks,
-                    ui.available_width(),
-                    auto,
-                    true,
-                );
                 let (open, saved) = self.saved_header(ui, auto);
                 let current = self
                     .store
@@ -266,16 +277,16 @@ impl App {
                     reveal,
                     ..Default::default()
                 };
-                grid.register(ui, &r, None);
-                grid.rows.push(vec![(r.id, None)]);
                 if open {
                     grid.saved(ui, &self.palettes.saved, saved.as_deref());
                 }
                 for group in palettes::collections() {
                     grid.collection(ui, group);
                 }
-                let next = grid_arrow(ui, ui.clip_rect(), grid.focused.is_some())
-                    .and_then(|key| grid.next(key));
+                grid.register(ui, image, None);
+                grid.rows.push(vec![(image.id, None)]);
+                let next =
+                    grid_arrow(ui, bounds, grid.focused.is_some()).and_then(|key| grid.next(key));
                 if let Some((id, inks)) = next {
                     grid.choice = Some(inks);
                     self.browser.reveal_palette = Some(id);
@@ -310,7 +321,9 @@ impl<'a> PaletteGrid<'a> {
     }
     fn register(&mut self, ui: &Ui, r: &egui::Response, inks: Option<&'a [Swatch]>) {
         if self.reveal == Some(r.id) {
-            r.scroll_to_me(None);
+            if inks.is_some() {
+                r.scroll_to_me(None);
+            }
             r.request_focus();
         }
         if grid_focus(ui, r) {

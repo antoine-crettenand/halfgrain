@@ -122,7 +122,8 @@ impl App {
         let saved = |key| cc.storage.and_then(|s| s.get_string(key));
         let show_tooltips = saved("show_tooltips").as_deref() != Some("false");
         design::tooltips(&cc.egui_ctx, show_tooltips);
-        let params = preference::<Params>(saved("params")).sanitised();
+        let mut params = preference::<Params>(saved("params")).sanitised();
+        params.sync_pattern_colours();
         let saved_settings =
             saved("user_settings").map_or_else(Library::default, |s| Library::read(&s));
         let (worker, events) = Worker::new(cc.egui_ctx.clone());
@@ -247,6 +248,7 @@ impl App {
     }
 
     fn document_changed(&mut self, previous: Algorithm) {
+        self.patterns.target = Default::default();
         if previous != self.store.active.params.algorithm {
             self.browser.reveal_pattern = true;
         }
@@ -268,10 +270,13 @@ impl App {
         self.refresh();
     }
 
-    fn apply(&mut self, p: Params) {
-        if self.store.active.params.algorithm != p.algorithm {
+    fn apply(&mut self, mut p: Params) {
+        p.sync_pattern_colours();
+        let target = self.patterns.target.active(&p);
+        if self.active_algorithm() != target.algorithm(&p) {
             self.browser.reveal_pattern = true;
         }
+        self.patterns.target = target;
         self.selected.clear();
         self.store.active.params = p;
     }
@@ -405,9 +410,9 @@ impl App {
                 Event::Opened(document) => self.accept_document(ctx, document),
                 Event::Preview(result) => self.accept_preview(ctx, result),
                 Event::Failed { id, error } => self.reject_preview(id, error),
-                Event::StyleTile(token, name, image) => {
+                Event::StyleTile(token, name, image, colours) => {
                     if let Some(styles) = &mut self.workspace.styles {
-                        styles.receive(ctx, token, name, image);
+                        styles.receive(ctx, token, name, image, colours);
                     }
                 }
                 Event::Tile {
@@ -427,6 +432,7 @@ impl App {
                     }
                     self.selected.clear();
                     self.store.active.params.palette = Some(p);
+                    self.clear_ink_pairs();
                 }
                 Event::SequencePalette(key, inks) => self.sequence_inks(key, inks),
                 Event::Message(m) => self.status = m,
@@ -489,6 +495,10 @@ impl App {
         self.studio.player.open && self.doc().is_some()
     }
 
+    fn snapshots_visible(&self) -> bool {
+        self.studio.show && !self.studio.player.open && self.doc().is_some()
+    }
+
     fn panels(&mut self, ui: &mut Ui) {
         let frame = egui::Frame::side_top_panel(ui.style());
         egui::Panel::top("bar")
@@ -528,7 +538,7 @@ impl App {
         if self.store.docs().len() > 1 {
             egui::Panel::bottom("pictures").show(ui, |ui| self.strip(ui));
         }
-        if !self.studio.player.open && self.studio.show && self.doc().is_some() {
+        if self.snapshots_visible() {
             egui::Panel::bottom("snapshots").show(ui, |ui| self.snapshots_ui(ui));
         }
         let insets = &mut self.workspace.fit_insets;
@@ -773,7 +783,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             #[cfg(target_os = "macos")]
-            documents::set_window_srgb(cc);
+            documents::configure_window(cc);
             #[cfg(target_os = "macos")]
             let paths = paths
                 .into_iter()

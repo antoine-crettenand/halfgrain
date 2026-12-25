@@ -49,6 +49,87 @@ fn path(w: usize, h: usize, inked: impl Fn(usize) -> bool) -> String {
         .unwrap_or_default()
 }
 
+fn layer(out: &mut String, label: &str, fill: &str, blend: bool, d: String) {
+    if d.is_empty() {
+        return;
+    }
+    let style = if blend {
+        " style=\"mix-blend-mode:multiply\""
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "<g inkscape:groupmode=\"layer\" inkscape:label=\"{label}\" fill=\"{fill}\"{style}><path d=\"{d}\"/></g>"
+    );
+}
+
+fn plate_layers(out: &mut String, f: &RenderedFrame, masks: &[u8], mixes: &[u32; 16]) {
+    let (w, h) = (f.width, f.height);
+    let paper = if f.is_overprint() {
+        mixes[0]
+    } else {
+        crate::engine::pack([255., 253., 248.])
+    };
+    if paper != 0 {
+        let _ = writeln!(
+            out,
+            r#"<rect width="{w}" height="{h}" fill="{}"/>"#,
+            hex(paper)
+        );
+    }
+    for (k, &name) in f.plate_labels().iter().enumerate() {
+        let d = path(w, h, |i| f.px[i] >> 24 != 0 && masks[i] & (1 << k) != 0);
+        let ink = if f.is_overprint() {
+            mixes[1 << k]
+        } else {
+            crate::engine::pack(crate::engine::CMYK_INK[k])
+        };
+        let mut label = name.to_owned();
+        label[..1].make_ascii_uppercase();
+        layer(out, &label, &hex(ink), true, d);
+    }
+}
+
+fn alpha_mask(out: &mut String, f: &RenderedFrame, black: bool) -> bool {
+    let (w, h) = (f.width, f.height);
+    let masked = if f.masks.is_some() && !black {
+        f.px.iter().any(|v| v >> 24 != 255)
+    } else {
+        f.px.iter().any(|v| (1..255).contains(&(v >> 24)))
+    };
+    if !masked {
+        return false;
+    }
+    let _ = writeln!(
+        out,
+        r#"<defs><mask id="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="{w}" height="{h}" fill="white">"#
+    );
+    for (alpha, d) in paths(w, h, |i| {
+        let a = f.px[i] >> 24;
+        (a > 0).then_some(a)
+    }) {
+        let _ = writeln!(
+            out,
+            r#"<path fill-opacity="{:.6}" d="{d}"/>"#,
+            alpha as f64 / 255.
+        );
+    }
+    out.push_str("</mask></defs>\n<g mask=\"url(#alpha)\">\n");
+    true
+}
+
+fn black_ink(f: &RenderedFrame, p: &Params) -> String {
+    let bg = crate::engine::pack(p.background.map(f64::from)) & 0xffffff;
+    path(f.width, f.height, |i| {
+        f.px[i] >> 24 != 0
+            && match &f.masks {
+                Some(m) => m[i] != 0,
+                None => p.mode != Mode::Tonal || p.knockout || (f.px[i] & 0xffffff) != bg,
+            }
+    })
+}
+
 pub fn svg(f: &RenderedFrame, p: &Params, black: bool) -> String {
     let (w, h) = (f.width, f.height);
     let mut out = String::new();
@@ -63,62 +144,13 @@ pub fn svg(f: &RenderedFrame, p: &Params, black: bool) -> String {
         ),
         w, h, w, h
     );
-    let layer = |out: &mut String, label: &str, fill: &str, blend: bool, d: String| {
-        if d.is_empty() {
-            return;
-        }
-        let style = if blend {
-            " style=\"mix-blend-mode:multiply\""
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "<g inkscape:groupmode=\"layer\" inkscape:label=\"{label}\" fill=\"{fill}\"{style}><path d=\"{d}\"/></g>"
-        );
-    };
-    let masked = if f.masks.is_some() && !black {
-        f.px.iter().any(|v| v >> 24 != 255)
-    } else {
-        f.px.iter().any(|v| (1..255).contains(&(v >> 24)))
-    };
-    if masked {
-        let _ = writeln!(
-            out,
-            r#"<defs><mask id="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="{w}" height="{h}" fill="white">"#
-        );
-        for (alpha, d) in paths(w, h, |i| {
-            let a = f.px[i] >> 24;
-            (a > 0).then_some(a)
-        }) {
-            let _ = writeln!(
-                out,
-                r#"<path fill-opacity="{:.6}" d="{d}"/>"#,
-                alpha as f64 / 255.
-            );
-        }
-        out.push_str("</mask></defs>\n<g mask=\"url(#alpha)\">\n");
-    }
-    let visible = |i: usize| f.px[i] >> 24 != 0;
+    let masked = alpha_mask(&mut out, f, black);
     if black {
-        let bg = crate::engine::pack(p.background.map(f64::from)) & 0xffffff;
-        let d = path(w, h, |i| {
-            visible(i)
-                && match &f.masks {
-                    Some(m) => m[i] != 0,
-                    None => p.mode != Mode::Tonal || p.knockout || (f.px[i] & 0xffffff) != bg,
-                }
-        });
-        layer(&mut out, "Ink", "#000000", false, d);
-    } else if let Some(masks) = &f.masks {
-        let _ = writeln!(out, "<rect width=\"{w}\" height=\"{h}\" fill=\"#fffdf8\"/>");
-        for (k, name) in ["Cyan", "Magenta", "Yellow", "Black"].iter().enumerate() {
-            let d = path(w, h, |i| visible(i) && masks[i] >> k & 1 == 1);
-            let colour = hex(crate::engine::pack(crate::engine::CMYK_INK[k]));
-            layer(&mut out, name, &colour, true, d);
-        }
+        layer(&mut out, "Ink", "#000000", false, black_ink(f, p));
+    } else if let (Some(masks), Some(mixes)) = (&f.masks, &f.cmyk) {
+        plate_layers(&mut out, f, masks, mixes);
     } else {
-        for (c, d) in paths(w, h, |i| visible(i).then_some(f.px[i] & 0xffffff)) {
+        for (c, d) in paths(w, h, |i| (f.px[i] >> 24 != 0).then_some(f.px[i] & 0xffffff)) {
             let colour = hex(c);
             layer(&mut out, &format!("Ink {colour}"), &colour, false, d);
         }

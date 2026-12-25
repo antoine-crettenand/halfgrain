@@ -319,3 +319,97 @@ fn vertical_separation_and_erosion_leave_transparent_paper() {
     }]);
     assert_eq!(worn, [0; 25]);
 }
+
+#[test]
+fn split_effects_follow_the_shadow_grid_in_preview_and_export() {
+    use EffectKind::*;
+    use halfgrain::engine::Quality;
+    let src = std::sync::Arc::new(picture());
+    let render = |p: &Params, preview| {
+        if preview {
+            RenderRequest::preview(&src, p, Quality::Full, 1024)
+        } else {
+            RenderRequest::production(&src, p, p.output)
+        }
+        .render()
+        .unwrap()
+        .px
+    };
+    for kind in [
+        Split, Chromatic, Crt, Sort, Blocks, Slices, Erosion, Separation,
+    ] {
+        for mode in [Mode::Indexed, Mode::Overprint] {
+            let mut p = Params {
+                mode,
+                size: 4.,
+                effects: vec![Effect::new(kind)],
+                ..base()
+            };
+            for output in [
+                Output::Source,
+                Output::Custom {
+                    width: 240,
+                    height: 120,
+                },
+            ] {
+                p.output = output;
+                p.split.enabled = false;
+                let expected = render(&p, false);
+                for size in [4., 2.] {
+                    let highlights = Params { size, ..p.clone() };
+                    p.set_pattern_for(0, true, &highlights);
+                    p.split.enabled = true;
+                    p.split.point = if size == 4. { 50. } else { 100. };
+                    p.split.softness = 0.;
+                    for preview in [false, true] {
+                        assert!(
+                            render(&p, preview) == expected,
+                            "{mode:?} {kind:?} {output:?} highlights {size} preview {preview}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overprint_scanlines_always_use_ink_one() {
+    let src = std::sync::Arc::new(Source::new(24, 24, 24, 24, &[255; 24 * 24 * 4]));
+    let mut p = Params {
+        mode: Mode::Overprint,
+        size: 4.,
+        effects: vec![Effect {
+            amount: 100.,
+            size: 2.,
+            spread: 0.,
+            ..Effect::new(EffectKind::Crt)
+        }],
+        ..Default::default()
+    };
+    p.set_pattern_for(
+        1,
+        false,
+        &Params {
+            algorithm: Algorithm::Circle,
+            pixel: 3.,
+            ..Default::default()
+        },
+    );
+    for split in [false, true] {
+        p.split.enabled = split;
+        for request in [
+            RenderRequest::production(&src, &p, Output::Source),
+            RenderRequest::preview(&src, &p, halfgrain::engine::Quality::Full, 128),
+        ] {
+            let frame = request.render().unwrap();
+            for y in 0..frame.height {
+                assert_eq!(
+                    frame.px[y * frame.width] & 0xffffff == 0,
+                    (y / 4) % 2 == 0,
+                    "stored split {split} row {y}"
+                );
+            }
+        }
+    }
+}

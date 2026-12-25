@@ -113,8 +113,16 @@ fn side_panels_scroll_without_visible_bars() {
         desk.app.workspace.tab = tab;
         desk.draw(vec![]);
         let at = desk.left_text(label);
+        let footer = (tab == Tab::Palettes).then(|| desk.left_text("Current image"));
+        if let Some(image) = footer {
+            assert!(desk.left_text("My palettes").y < at.y);
+            assert!(image.y > 750.);
+        }
         scroll(&mut desk, at);
         assert!(desk.left_text(label).y < at.y);
+        if let Some(image) = footer {
+            assert_eq!(desk.left_text("Current image"), image);
+        }
     }
     let image = |desk: &mut Desk| {
         desk.draw(vec![])
@@ -366,7 +374,8 @@ fn style_control(d: &mut Desk, label: &str) -> Pos2 {
     d.draw(vec![]);
     d.draw(vec![])
         .into_iter()
-        .find(|(t, r)| t == label && (490.0..890.0).contains(&r.center().x))
+        .rev()
+        .find(|(t, _)| t == label)
         .unwrap_or_else(|| panic!("Missing style control {label}"))
         .1
         .center()
@@ -394,8 +403,28 @@ fn styles_browse_without_editing_and_apply_on_confirmation() {
     click_style(&mut d, "Etching");
     click_style(&mut d, "Apply");
     assert_eq!(d.app.store.active.params.algorithm, Algorithm::Lines45);
+    assert!(d.app.store.active.params.split_enabled());
+    assert_eq!(
+        d.app.store.active.params.algorithm_for(0, true),
+        Algorithm::Stipple
+    );
     assert_eq!(d.app.store.active.params.output, original.output);
     assert!(!d.app.commands_blocked());
+}
+
+#[test]
+fn styles_apply_both_poolside_plates_as_one_edit() {
+    let mut d = Desk::new();
+    let original = d.app.store.active.params.clone();
+    d.click_left("Styles");
+    click_style(&mut d, "Poolside");
+    click_style(&mut d, "Apply");
+    let p = &d.app.store.active.params;
+    assert_eq!(p.mode, Mode::Overprint);
+    assert_eq!(p.algorithm_for(0, false), Algorithm::Circle);
+    assert_eq!(p.algorithm_for(1, false), Algorithm::BlueNoise);
+    d.app.step_history(Step::Back);
+    assert_eq!(d.app.store.active.params, original);
 }
 
 #[test]
@@ -485,6 +514,7 @@ fn toolbar_actions_fit_beside_preview_modes() {
         for name in [
             "File",
             "Styles",
+            "Snapshots",
             "Original",
             "Split",
             "Dithered",

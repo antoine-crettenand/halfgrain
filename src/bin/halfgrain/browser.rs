@@ -101,7 +101,10 @@ fn heading_row(
 ) -> bool {
     let id = egui::Id::unique(("fold", key));
     let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, default));
-    let (_, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
+    let (_, r) = ui.allocate_exact_size(
+        vec2(ui.available_width(), design::CONTROL_HEIGHT),
+        Sense::click(),
+    );
     if r.clicked() {
         open = !open;
         if open {
@@ -194,7 +197,7 @@ impl App {
                 r.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
         });
-        ui.add_space(2.);
+        ui.add_space(design::SEGMENT_GAP);
         ui.push_id(self.workspace.tab, |ui| match self.workspace.tab {
             Tab::Patterns => self.pattern_browser(ui),
             Tab::Palettes => self.palette_browser(ui),

@@ -26,7 +26,7 @@ fn preview_pixels_match_decoded_png_at_native_and_limited_texture_sizes() {
                 Mode::Tonal => Algorithm::FloydSteinberg,
                 Mode::Indexed => Algorithm::Bayer4,
                 Mode::Rgb => Algorithm::Dots45,
-                Mode::Cmyk => Algorithm::RoundDot,
+                Mode::Cmyk | Mode::Overprint => Algorithm::RoundDot,
             },
             mode,
             output: Output::Custom {

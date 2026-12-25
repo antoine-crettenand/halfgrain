@@ -132,18 +132,7 @@ impl RenderContext {
         let mut job = request.prepare(&mut self.cache, adjusted)?;
         let mut frame = job.clean_frame(&mut self.cache);
         if job.finishing {
-            let layout = job.export.unwrap();
-            let step = |pitch: f64, actual: usize, target: usize| {
-                if job.params.draws_cells() {
-                    (pitch * actual as f64 / target as f64).round().max(1.) as usize
-                } else {
-                    1
-                }
-            };
-            let pitch = (
-                step(layout.pitch.0, frame.width, layout.size.0),
-                step(layout.pitch.1, frame.height, layout.size.1),
-            );
+            let pitch = job.effect_pitch(&frame);
             self.finish(&mut frame, &job.params, pitch, job.history.map(|(_, m)| m));
         }
         if let Some((_, max_side)) = job.preview {
@@ -162,7 +151,11 @@ impl RenderContext {
         if p.print.enabled {
             print::composite(
                 p,
-                frame.masks.as_deref().zip(frame.cmyk.as_ref()),
+                frame
+                    .masks
+                    .as_deref()
+                    .zip(frame.cmyk.as_ref())
+                    .filter(|_| !frame.is_overprint()),
                 &mut frame.px,
                 frame.width,
                 frame.cover,
@@ -242,6 +235,21 @@ impl<'a> RenderRequest<'a> {
 }
 
 impl PreparedRender<'_> {
+    fn effect_pitch(&self, frame: &RenderedFrame) -> (usize, usize) {
+        let p = &self.params;
+        let scaled = |pitch: f64, actual: usize, target: usize| {
+            (pitch * actual as f64 / target as f64).round().max(1.) as usize
+        };
+        if !p.draws_cells() {
+            return (1, 1);
+        }
+        let layout = self.export.unwrap();
+        (
+            scaled(layout.pitch.0, frame.width, layout.size.0),
+            scaled(layout.pitch.1, frame.height, layout.size.1),
+        )
+    }
+
     fn clean_key(&self, cache: &PreviewCache) -> Option<CleanKey> {
         let (quality, side) = self.preview?;
         if self.export.is_none()
@@ -302,26 +310,11 @@ impl PreparedRender<'_> {
         };
         let Some(export) = self.export else {
             if let Some((_, memory)) = history {
-                memory.cells = None;
+                memory.cells = Default::default();
             }
             return adjusted_frame(&adj, src.size(), p.palette.take());
         };
-        let plan = RenderPlan::new(src, p, export, preview);
-        let previous = history
-            .as_ref()
-            .and_then(|(amount, memory)| memory.previous(*amount));
-        let raster = dither(src, &adj, p, &plan, previous);
-        if let Some((_, memory)) = history {
-            memory.keep(&raster);
-        }
-        let mut frame = composition::compose(
-            src,
-            adj.alpha.as_deref(),
-            raster,
-            plan.raster,
-            plan.export,
-            p,
-        );
+        let mut frame = layers::render(src, &adj, p, export, preview, history);
         if preview.is_some() {
             frame.coverage = coverage(&frame);
         }
@@ -489,5 +482,6 @@ fn adjusted_frame(
         coverage: vec![],
         masks: None,
         cmyk: None,
+        spot_inks: false,
     }
 }

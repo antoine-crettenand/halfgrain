@@ -9,6 +9,52 @@ pub(super) struct Editing {
     source: Option<u64>,
     token: Arc<()>,
     requested: HashSet<Algorithm>,
+    pub(super) target: Target,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct Target {
+    pub(super) plate: usize,
+    pub(super) highlights: bool,
+}
+
+impl Target {
+    pub(super) fn active(self, p: &Params) -> Self {
+        let plate = if p.mode == Mode::Overprint {
+            self.plate
+        } else {
+            0
+        };
+        Self {
+            plate,
+            highlights: self.highlights && p.split_enabled(),
+        }
+    }
+
+    pub(super) fn algorithm(self, p: &Params) -> Algorithm {
+        p.algorithm_for(self.plate, self.highlights)
+    }
+
+    pub(super) fn view(self, p: &Params) -> std::borrow::Cow<'_, Params> {
+        if self == Self::default() {
+            std::borrow::Cow::Borrowed(p)
+        } else {
+            std::borrow::Cow::Owned(p.pattern_for(self.plate, self.highlights))
+        }
+    }
+
+    pub(super) fn edit<T>(self, p: &mut Params, edit: impl FnOnce(&mut Params) -> T) -> T {
+        if self == Self::default() {
+            return edit(p);
+        }
+        let mut current = p.pattern_for(self.plate, self.highlights);
+        let before = PatternSettings::capture(&current);
+        let result = edit(&mut current);
+        if PatternSettings::capture(&current) != before {
+            p.set_pattern_for(self.plate, self.highlights, &current);
+        }
+        result
+    }
 }
 
 pub(super) fn defaults(a: Algorithm) -> Params {
@@ -20,6 +66,37 @@ pub(super) fn defaults(a: Algorithm) -> Params {
         p.size = 3.;
     }
     p
+}
+
+fn apply_locks(p: &mut Params, locks: &HashMap<Parameter, f64>) {
+    for (&key, &value) in locks {
+        apply_lock(p, key, value);
+    }
+}
+
+fn apply_lock(p: &mut Params, key: Parameter, value: f64) {
+    if key.applies(p.algorithm) {
+        *key.value(p) = if key == Parameter::Depth && p.algorithm == Algorithm::Contour {
+            value.max(0.)
+        } else {
+            value
+        };
+    }
+}
+
+fn remember_locks(locks: &mut HashMap<Parameter, f64>, p: &mut Params) {
+    for (&key, value) in locks {
+        if key == Parameter::Depth
+            && p.algorithm == Algorithm::Contour
+            && *value < 0.
+            && p.depth == 0.
+        {
+            continue;
+        }
+        if key.applies(p.algorithm) {
+            *value = *key.value(p);
+        }
+    }
 }
 
 fn settings_key(a: Algorithm) -> Algorithm {
@@ -38,14 +115,26 @@ fn settings_key(a: Algorithm) -> Algorithm {
 }
 
 impl App {
+    pub(super) fn pattern_target(&self) -> Target {
+        self.patterns.target.active(&self.store.active.params)
+    }
+
+    pub(super) fn active_algorithm(&self) -> Algorithm {
+        self.pattern_target().algorithm(&self.store.active.params)
+    }
+
     fn settings_for(&self, a: Algorithm) -> Params {
-        let from = &self.store.active.params;
-        let mut p = from.clone();
+        let target = self.pattern_target();
+        let mut p = self
+            .store
+            .active
+            .params
+            .pattern_for(target.plate, target.highlights);
+        let mut previous = p.algorithm;
         p.algorithm = a;
         let empty = HashMap::new();
         let locks = self.doc().map_or(&empty, |doc| &doc.book.pattern_locks);
         let key = settings_key(a);
-        let mut previous = from.algorithm;
         let mut sanitise = !locks.is_empty();
         if key != settings_key(previous) {
             if let Some(saved) = self.doc().and_then(|d| d.book.patterns.get(&key)) {
@@ -56,11 +145,7 @@ impl App {
                 PatternSettings::capture(&defaults(a)).restore(&mut p);
             }
         }
-        for (&key, &value) in locks {
-            if key.applies(a) {
-                *key.value(&mut p) = value;
-            }
-        }
+        apply_locks(&mut p, locks);
         if sanitise {
             p = p.sanitised();
         }
@@ -80,28 +165,66 @@ impl App {
     }
 
     pub(super) fn select_pattern(&mut self, a: Algorithm) {
-        if a == self.store.active.params.algorithm {
+        if a == self.active_algorithm() {
             return;
         }
         self.remember_pattern();
-        self.store.active.params = self.settings_for(a);
+        let target = self.pattern_target();
+        let p = self.settings_for(a);
+        self.store
+            .active
+            .params
+            .set_pattern_for(target.plate, target.highlights, &p);
+        self.sync_pattern_colours();
+        self.sync_pattern_locks();
+    }
+
+    pub(super) fn sync_pattern_colours(&mut self) {
+        let p = &mut self.store.active.params;
+        let paired = p.standard_colours.is_some();
+        p.sync_pattern_colours();
+        if paired != p.standard_colours.is_some() {
+            self.selected.clear();
+            self.palettes.sampling = None;
+            self.extracted = None;
+        }
+    }
+
+    fn visit_linked_patterns(
+        &mut self,
+        mut visit: impl FnMut(&mut HashMap<Parameter, f64>, &mut Params),
+    ) {
+        if let Some((doc, editor)) = self.store.editing()
+            && editor.params.multiple_patterns()
+            && !doc.book.pattern_locks.is_empty()
+        {
+            let second = Target {
+                plate: usize::from(editor.params.mode == Mode::Overprint),
+                highlights: editor.params.split_enabled(),
+            };
+            visit(&mut doc.book.pattern_locks, &mut editor.params);
+            second.edit(&mut editor.params, |p| {
+                visit(&mut doc.book.pattern_locks, p)
+            });
+        }
+    }
+
+    pub(super) fn sync_pattern_locks(&mut self) {
+        self.visit_linked_patterns(|locks, p| apply_locks(p, locks));
+    }
+
+    pub(super) fn restore_pattern_lock_values(&mut self) {
+        self.visit_linked_patterns(remember_locks);
     }
 
     pub(super) fn remember_pattern(&mut self) {
+        let target = self.pattern_target();
         if let Some((d, editor)) = self.store.editing() {
-            for (&key, value) in &mut d.book.pattern_locks {
-                if key == Parameter::Depth
-                    && editor.params.algorithm == Algorithm::Contour
-                    && *value < 0.
-                    && editor.params.depth == 0.
-                {
-                    continue;
-                }
-                if key.applies(editor.params.algorithm) {
-                    *value = *key.value(&mut editor.params);
-                }
+            if !editor.params.multiple_patterns() {
+                remember_locks(&mut d.book.pattern_locks, &mut editor.params);
             }
-            let a = editor.params.algorithm;
+            let p = target.view(&editor.params);
+            let a = p.algorithm;
             let tile = catalogue::tile_for(a).key();
             if tile == a {
                 d.book.pattern_choices.remove(&tile);
@@ -109,7 +232,7 @@ impl App {
                 d.book.pattern_choices.insert(tile, a);
             }
             let key = settings_key(a);
-            let settings = PatternSettings::capture(&editor.params);
+            let settings = PatternSettings::capture(&p);
             if settings == PatternSettings::capture(&defaults(key)) {
                 d.book.patterns.remove(&key);
             } else {

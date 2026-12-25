@@ -6,6 +6,14 @@ Press ⌘\ to hide the side panels. Press it again to restore the previous layou
 
 Click a slider value to type a precise number. Enter commits the change and Escape cancels it. Drag the number to adjust it, or hold Shift while dragging for finer control. Double-click a slider label to restore its default.
 
+## Styles
+
+Open **Styles → Presets** to compare six treatments on a centre crop of the current picture. The colour chips show the inks and, for tonal presets, the paper. Hover over a tile to see how it was made. Select a tile and click **Apply** to use it. You can undo the whole change with ⌘Z.
+
+**Saved styles** uses the same grid. Each preview shows up to eight colour chips. Larger indexed palettes show a selection across the active inks. RGB shows the most common colours in the preview. Hover to see the full style name, pattern and colour mode.
+
+**Save current** stores the settings already on the canvas. To save a variation, apply a preset, adjust it in the inspector, then reopen **Styles** and give it a name.
+
 ## Pattern size and pixel size
 
 **Pixel size** controls the pixel grid for every pattern. Click its padlock to keep the same grid when switching patterns. **Pattern size** adjusts the spacing of marks independently where available. Its lock carries through patterns without that control. Option-click a padlock to release all locks. Halftones start at Pattern size 3 with Pixel size 1. Remembered settings and locks take precedence.
@@ -20,7 +28,7 @@ The **Palettes** tab offers 60 palettes. **Small press** contains eight original
 
 Extraction groups the picture into up to 64 clusters in OKLab and merges them in a fixed order. Adding a colour splits one swatch in two and leaves the others in place. Small clusters count for more than their area, so rare vivid details tend to keep an ink.
 
-Click a swatch to edit its colour. Click it again to close the editor. **Spectrum** pairs a hue strip with saturation and brightness. **RGB** offers three gradient sliders with editable 0–255 values. **Swatches** gives you five rows of tints and shades plus a neutral scale. You can paste a six-digit hex colour in any view.
+Click a swatch to open the floating colour picker. Click another swatch to switch inks. Click the same swatch again, click outside the picker or press Esc to close it. **Spectrum** pairs a hue strip with saturation and brightness. **Tones** lets you change hue from left to right and lightness from top to bottom. Hold Shift while dragging to keep the ink’s lightness steady. Use the strip below to go from grey to vivid, or pick a grey directly from the left edge. **RGB** offers three gradient sliders with editable 0–255 values. You can paste a six-digit hex colour in any view.
 
 In Indexed mode, **Sample** temporarily shows the original image. Click a pixel to apply its colour to the selected ink, or press Esc to cancel.
 
@@ -79,7 +87,46 @@ Find character patterns under **Typography** and connected tiles under **Experim
 - **Glyph Circuit** connects neighbouring marks. **Topographic** draws contours. **Maze** and **Truchet** use edge direction and seeded randomness. **Matrix** and **Typewriter** also use a repeatable seed.
 - **Type Halftone** repeats up to 256 characters and scales each letter with tone. Supported characters depend on the font. Unsupported characters are skipped.
 
-The six bitmap faces in `assets/unscii.hex` come from [Unscii by viznut](https://viznut.fi/unscii/) and are public domain. Glyphs use two marks in every colour mode. Tonal uses the outer inks, Indexed uses the nearest black and white swatches, RGB uses black and white, and CMYK uses the black plate. Transparent pixels carry no weight. Masks larger than 128 pixels per axis are sampled from a bounded raster cache. Saved images start their grid at the image origin.
+The six bitmap faces in `assets/unscii.hex` come from [Unscii by viznut](https://viznut.fi/unscii/) and are public domain. Transparent pixels carry no weight. Masks larger than 128 pixels per axis are sampled from a bounded raster cache. Saved images start their grid at the image origin.
+
+### Ink and paper
+
+ASCII, Braille, Retro type, Typewriter, Type Halftone, Mosaic and the Truchet, Maze, Glyph Circuit and Topographic variants use two colours per pass. The **Text** variant under Typewriter supports the full palette.
+
+- **Tonal** gives you one ink and paper. You can make the paper transparent. RGB and CMYK switch temporarily to Tonal using black and white or the black plate and its paper.
+- **Indexed** keeps the full palette. Click **Ink** or **Paper** to assign an enabled swatch. The arrows between them swap the two colours. Choose **Auto** in either menu to match the original swatches nearest black and white. Choosing a new palette resets the pair to Auto.
+- **Overprint** keeps the two plates independent. Each pattern controls where its ink prints.
+
+Try **ASCII** with **Small press → Signal red**. Choose **#E53528** under **Ink** to print red characters on cream paper. Switching between two-colour patterns keeps that pair. Returning to a standard pattern restores your previous colour mode, palette, ink locks and colour settings. A tone split keeps the full set of modes if either pattern needs them.
+
+For a dot-matrix effect, try **Cell shape → Round** with **Pixel size** at 4 and **Pattern size** at 7. This rounds the pixels inside each mark. At small output sizes the corners can look square.
+
+## Two-ink overprint
+
+Choose **Colour → Mode → Overprint**. Click either swatch to change its ink. Blue and vermilion are the starting pair. Halfgrain separates the adjusted colours into two plates, then multiplies the inks wherever the marks cross. Choose **Transparent** to leave unprinted paper clear.
+
+In **Pattern**, select **Ink 1** or **Ink 2** and pick a pattern in the left browser. Ink 1 starts with your current pattern and Ink 2 starts with Dots. Use a parameter’s padlock to share its value across both inks. Editing either ink updates every pattern that supports the parameter. Unlock it to adjust each pattern independently. Try Lines on Ink 1 and turn up Pattern size until you can see the dots between the lines.
+
+**Coverage** fills bare paper with the closer of the two ink colours. At 0%, only the original marks print. At 50%, roughly half the gaps receive ink. At 100%, every gap on the image receives ink if either ink is enabled. Existing marks and source transparency stay intact. The added marks follow the same pixel grid as Channel shift.
+
+Open **Colour → Advanced** and choose the plate to adjust. Opacity changes ink strength. X and Y offsets move the plate in output pixels. Rotation turns the printed plate around its centre, while the pattern's Angle control changes the direction of the marks. The registration adjustments travel with the exported ink layers. Use **Paper and ink** under Effects to try different paper stocks.
+
+## Split by tone
+
+Click **Split by tone** in the expanded **Pattern** header. Choose **Shadows** or **Highlights**, then select a pattern from the left browser. Lock a parameter to link its value across both patterns wherever they support it. Edits on either side update the other. Unlock it to adjust each side independently. The existing pattern stays in Shadows and Highlights starts with Stipple.
+
+Set the colours in **Colour**. Each side that uses a two-colour pattern gets its own row. You can edit either row while working on the other pattern.
+
+- In **Indexed**, both sides share one palette. Choose **Ink** and **Paper** below the swatches. Swap and **Auto** affect only that row. Selecting a different palette resets both rows to Auto. With ASCII in Shadows and Bayer in Highlights, Bayer can still use every enabled swatch. **Spread** disappears when both sides use two colours.
+- In **Tonal**, pick a separate ink for each two-colour side. Lettering also has an ink amount slider. Both sides share **Paper** and **Transparent**.
+
+Try **Small press → Signal red** with ASCII in Shadows and Braille in Highlights. Set the Shadows ink to navy and the Highlights ink to red. Keep cream paper on both sides.
+
+**Split point** sets the brightness where the pattern changes. **Pattern → Advanced → Softness** scatters the transition over a wider range of tones while retaining individual marks. Set it to zero for a hard boundary. Switching the split off restores a single pattern and keeps the highlight settings for later.
+
+Grid-aligned effects such as Channel shift use the **Shadows** pixel size across the combined image, even when Highlights uses a different size. In Overprint, the reference grid always comes from **Ink 1**.
+
+**Overprint** is disabled while **Split by tone** is active. Turn off the split in **Pattern** to select Overprint. To use the split again, leave Overprint and turn **Split by tone** back on. Timeline tracks animate Shadows in Split by tone and Ink 1 in Overprint.
 
 ## Effects and paper
 
@@ -105,7 +152,7 @@ Grid offsets and scanline spacing count logical pixels on native exports. Phosph
 
 Press ⌘S to save a **.halfgrain** project with the original image embedded. **File → Save linked copy** keeps the source at its current absolute path. Use **Relink project** to locate a moved original. The source checksum has to match.
 
-- Press ⌘K to capture a treatment. Snapshots store settings. Their thumbnails and still exports use the base image, including when the timeline is open. Edit its name below the thumbnail. Click to restore, Shift-click for split comparison, or right-click to duplicate, export or delete. Use **End comparison** to restore the source as the reference.
+- Click **Snapshots** beside **Styles** to show or hide the snapshot strip. Click **+ Capture** or press ⌘K to keep a treatment. Snapshots store settings. Their thumbnails and still exports use the base image, including when the timeline is open. Edit the name below the thumbnail. Click to restore, Shift-click for split comparison, or right-click to duplicate, export or delete. Use **End comparison** to restore the source as the reference.
 - Ordinary images share the batch settings. Projects and imported movies keep individual settings. Undo and redo cover settings, timeline edits, clip trims, snapshot creation and deletion. Saving records settings, snapshots, custom screens and timeline keys. Undo history ends when you close the project.
 - A dot beside File marks unsaved changes. Every 30 seconds the app stores local recovery settings for edited files, including those without a saved project. After an interruption, reopen the same project or source to recover the draft. For movies, select the same starting frame so the poster checksum matches. Recovery stores settings only. Keep the original media available.
 
@@ -137,7 +184,7 @@ The packaged app includes a Swift helper that uses AVFoundation for MOV, MP4 and
 
 Choose PNG, SVG or Ink layers, then select **Export…** to pick a destination. Hover over the output dimensions to see the source dimensions and dither grid. With several pictures open, PNG offers a batch option that uses each picture’s own settings.
 
-**Auto** selects Native for square-cell dithering, including any pattern with a Pixel size above 1. It selects Source for mosaics, screens, glyphs, halftones, Beam modulation, other modulation patterns, Xerox and Text at Pixel size 1, and for round dots and bleeding cells.
+**Auto** selects Source for Overprint and Split by tone because the patterns can have different grids. Custom size is also available. For single patterns, Auto selects Native for square-cell dithering, including any pattern with a Pixel size above 1. It selects Source for mosaics, screens, glyphs, halftones, Beam modulation, other modulation patterns, Xerox and Text at Pixel size 1, and for round dots and bleeding cells.
 
 | Mode | Output |
 |---|---|
@@ -161,7 +208,7 @@ Embedded RGB and grayscale ICC profiles are converted to sRGB. Untagged images a
 
 PNG files contain 8-bit sRGB pixels with straight alpha and an sRGB tag. Pictures with 256 colours or fewer are written as indexed PNGs, which is lossless. SVG files use pixel units. Partial transparency uses an SVG mask. CMYK layers require multiply blending support. Use at least two pixels per dot period. Dots finer than two pixels of the preview or the output show up as a false, coarser pattern, and the inspector says when that happens.
 
-CMYK is a creative look: the picture is split into cyan, magenta, yellow and black and the 16 overlap colours are mixed on screen. **Ink layers** in Export writes one transparent PNG per ink, coloured with that ink, for compositing in other tools. In CMYK that is four layers; in other modes, one per colour, up to 64.
+CMYK splits the picture into cyan, magenta, yellow and black and mixes the 16 overlap colours on screen. **Ink layers** in Export writes one transparent PNG per ink for compositing in other tools. Overprint produces two layers and CMYK produces four. Use Multiply to combine those layers. Other modes produce one layer per colour, up to 64.
 
 ## File safety and limits
 

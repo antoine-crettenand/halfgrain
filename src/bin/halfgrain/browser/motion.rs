@@ -46,7 +46,7 @@ impl App {
             .show(ui, |ui| {
                 let gap = design::GRID_GAP;
                 let side = ((ui.available_width() - gap) / 2.).floor();
-                ui.add_space(design::SEGMENT_GAP);
+                ui.add_space(design::GAP + design::EMPHASIS);
                 let mut textures = self.browser.motion_tiles.iter();
                 for row in &rows {
                     ui.horizontal(|ui| {

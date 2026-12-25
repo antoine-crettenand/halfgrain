@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum Icon {
     File,
     Styles,
+    Snapshots,
     Undo,
     Redo,
     Fit,
@@ -24,6 +25,15 @@ pub(super) enum Icon {
 }
 
 impl Icon {
+    pub(super) fn toolbar_label(self, label: &'static str, compact: bool) -> egui::Atoms<'static> {
+        use egui::IntoAtoms;
+        if compact {
+            label.into_atoms()
+        } else {
+            (self.atom(), label).into_atoms()
+        }
+    }
+
     pub(super) fn atom(self) -> egui::Atom<'static> {
         egui::Atom::paint([14., 14.], move |ui, args| {
             let colour = match self {
@@ -133,6 +143,15 @@ impl Icon {
                     line(&[(x + 1.5, y), (6., y)]);
                     pen.circle_stroke(at(x, y), 1.5, stroke);
                 }
+            }
+            Self::Snapshots => {
+                pen.rect_stroke(
+                    Rect::from_center_size(at(1.5, -1.5), vec2(10., 8.)),
+                    1.5,
+                    stroke,
+                    StrokeKind::Middle,
+                );
+                line(&[(-6.5, -2.5), (-6.5, 4.), (-5., 5.5), (3.5, 5.5)]);
             }
             Self::Undo | Self::Redo => {
                 let s = if matches!(self, Self::Undo) { 1. } else { -1. };

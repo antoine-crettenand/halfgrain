@@ -140,39 +140,18 @@ impl App {
         if !self.workspace.hide_left || !self.workspace.hide_right {
             self.workspace.previous_panels = None;
         }
-        let width = if ui.available_width() < 900. {
-            198.
-        } else {
-            231.
-        };
-        let wing = (ui.available_width() - width - 2. * design::GAP) / 2.;
+        let compact = ui.available_width() < 900.;
+        let button_width = if compact { 64. } else { 76. };
+        let width = 3. * button_width + 2. * design::SEGMENT_GAP;
+        let wing = (ui.available_width() - width) / 2. - ui.spacing().item_spacing.x;
         ui.spacing_mut().interact_size.y = design::CONTROL_HEIGHT;
         ui.spacing_mut().button_padding.x = design::GAP;
         ui.horizontal(|ui| {
             ui.set_height(28.);
-            ui.allocate_ui_with_layout(
-                vec2(wing, 28.),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_width(wing);
-                    ui.spacing_mut().item_spacing.x = design::BUTTON_GAP;
-                    panel_button(ui, &mut self.workspace.hide_left, true);
-                    self.project_menu(ui);
-                    if ui
-                        .add(
-                            egui::Button::new((Icon::Styles.atom(), "Styles"))
-                                .frame_when_inactive(false),
-                        )
-                        .clicked()
-                    {
-                        self.workspace.styles = Some(styles::Styles::new(self));
-                    }
-                    ui.separator();
-                    self.history_buttons(ui);
-                    if ui.ctx().content_rect().width() >= 1050. {
-                        self.workspace.feedback.show(ui);
-                    }
-                },
+            let (_, left) = ui.allocate_space(vec2(wing, 28.));
+            self.toolbar_actions(
+                &mut ui.new_child(egui::UiBuilder::new().max_rect(left)),
+                compact,
             );
             ui.allocate_ui_with_layout(
                 vec2(width, design::CONTROL_HEIGHT),
@@ -227,6 +206,41 @@ impl App {
                 }
             });
         });
+    }
+
+    fn toolbar_actions(&mut self, ui: &mut Ui, compact: bool) {
+        ui.spacing_mut().item_spacing.x = design::BUTTON_GAP;
+        if compact {
+            ui.spacing_mut().item_spacing.x = design::SEGMENT_GAP;
+            ui.spacing_mut().button_padding.x = design::BUTTON_GAP;
+        }
+        panel_button(ui, &mut self.workspace.hide_left, true);
+        self.project_menu(ui, compact);
+        let styles = Icon::Styles.toolbar_label("Styles", compact);
+        if ui
+            .add(egui::Button::new(styles).frame_when_inactive(false))
+            .clicked()
+        {
+            self.workspace.styles = Some(styles::Styles::new(self));
+        }
+        let open = self.snapshots_visible();
+        let snapshots = Icon::Snapshots.toolbar_label("Snapshots", compact);
+        if ui
+            .add_enabled(self.doc().is_some(), widgets::segment(open, snapshots))
+            .on_hover_text(if open {
+                "Hide snapshots\nCapture snapshot  ⌘K"
+            } else {
+                "Show snapshots\nCapture snapshot  ⌘K"
+            })
+            .clicked()
+        {
+            self.dispatch(ui.ctx(), Command::View(ViewAction::Snapshots));
+        }
+        ui.separator();
+        self.history_buttons(ui);
+        if ui.ctx().content_rect().width() >= 1050. {
+            self.workspace.feedback.show(ui);
+        }
     }
 
     pub(super) fn footer(&mut self, ui: &mut Ui) {

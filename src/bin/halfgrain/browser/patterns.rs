@@ -8,7 +8,7 @@ impl App {
             return;
         };
         let (id, thumb) = (doc.id, doc.thumb.clone());
-        let current = self.store.active.params.algorithm;
+        let current = self.active_algorithm();
         let items: Vec<_> = TILES
             .iter()
             .map(|tile| tile.selected(current, doc.book.pattern_choices.get(&tile.key()).copied()))
@@ -24,7 +24,8 @@ impl App {
                 let gap = design::GRID_GAP;
                 let columns = if ui.available_width() >= 312. { 3 } else { 2 };
                 let mut remaining = items.as_slice();
-                for section in TILES.chunk_by(|a, b| a.section == b.section) {
+                let sections = TILES.chunk_by(|a, b| a.section == b.section);
+                for (index, section) in sections.enumerate() {
                     let (items, tail) = remaining.split_at(section.len());
                     remaining = tail;
                     let name = section[0].section;
@@ -32,7 +33,8 @@ impl App {
                     if selected && reveal {
                         reveal_group(ui, name);
                     }
-                    if !heading(ui, name, name, items.len(), true, selected) {
+                    let header = if index == 0 { heading_row } else { heading };
+                    if !header(ui, name, name, items.len(), true, selected) {
                         continue;
                     }
                     ui.add_space(design::SEGMENT_GAP);

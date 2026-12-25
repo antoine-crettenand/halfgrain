@@ -180,10 +180,10 @@ pub(super) fn pattern_slider(
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if locked {
                 format!(
-                    "Unlock {label} to recall each pattern’s value.\nOption-click to unlock all."
+                    "Unlock {label} to adjust each pattern independently.\nOption-click to unlock all."
                 )
             } else {
-                format!("Keep {label} when switching patterns.\nOption-click to unlock all.")
+                format!("Keep {label} across patterns, inks and tone splits.\nOption-click to unlock all.")
             });
         slider_body(ui, value, range, step, reset, unit(label));
         r
@@ -329,6 +329,46 @@ pub(super) fn take_typed(ctx: &egui::Context) -> bool {
         .is_some()
 }
 
+fn paint_slider(ui: &Ui, r: &Response, value: f64, range: &RangeInclusive<f64>) {
+    let track = r.rect.x_range().shrink(r.rect.height() / 2.5);
+    let pos = |v: f64| {
+        egui::remap_clamp(
+            v as f32,
+            *range.start() as f32..=*range.end() as f32,
+            track.min..=track.max,
+        )
+    };
+    let (x, y) = (pos(value), r.rect.center().y);
+    let bipolar = *range.start() < 0. && *range.end() > 0.;
+    let origin = if bipolar { pos(0.) } else { track.min };
+    let v = ui.visuals();
+    let active = r.hovered() || r.dragged() || r.has_focus();
+    let pen = ui.painter();
+    let rail = design::rail(v);
+    let accent = v.selection.bg_fill;
+    pen.hline(track, y, Stroke::new(2., rail));
+    if x != origin {
+        pen.hline(x.min(origin)..=x.max(origin), y, Stroke::new(2., accent));
+        if bipolar {
+            pen.vline(
+                origin,
+                y - 3.5..=y + 3.5,
+                Stroke::new(1., v.weak_text_color()),
+            );
+        }
+    }
+    let centre = pos2(x, y);
+    pen.circle(
+        centre,
+        if active { 5.5 } else { 4.5 },
+        if active { accent } else { v.text_color() },
+        Stroke::new(1., v.panel_fill),
+    );
+    if r.has_focus() {
+        pen.circle_stroke(centre, 8., design::accent(v));
+    }
+}
+
 fn slider_body(
     ui: &mut Ui,
     value: &mut f64,
@@ -350,39 +390,8 @@ fn slider_body(
             .show_value(false),
     );
     ui.set_opacity(opacity);
-    let track = r.rect.x_range().shrink(r.rect.height() / 2.5);
-    let pos = |v: f64| {
-        egui::remap_clamp(
-            v as f32,
-            *range.start() as f32..=*range.end() as f32,
-            track.min..=track.max,
-        )
-    };
-    let (x, zero, y) = (pos(*value), pos(reset), r.rect.center().y);
-    let v = ui.visuals();
-    let active = r.hovered() || r.dragged() || r.has_focus();
-    let pen = ui.painter();
-    let rail = design::rail(v);
-    let accent = v.selection.bg_fill;
-    pen.hline(track, y, Stroke::new(2., rail));
-    if *value != reset {
-        pen.hline(x.min(zero)..=x.max(zero), y, Stroke::new(2., accent));
-        pen.vline(
-            zero,
-            y - 3.5..=y + 3.5,
-            Stroke::new(1., v.weak_text_color()),
-        );
-    }
-    let centre = pos2(x, y);
-    pen.circle(
-        centre,
-        if active { 5.5 } else { 4.5 },
-        if active { accent } else { v.text_color() },
-        Stroke::new(1., v.panel_fill),
-    );
-    if r.has_focus() {
-        pen.circle_stroke(centre, 8., design::accent(v));
-    }
+    paint_slider(ui, &r, *value, &range);
+    let accent = ui.visuals().selection.bg_fill;
     let inactive = &mut ui.visuals_mut().widgets.inactive;
     inactive.weak_bg_fill = Color32::TRANSPARENT;
     inactive.bg_stroke = Stroke::NONE;
@@ -619,6 +628,8 @@ pub(super) fn ramp<const N: usize>(
     result
 }
 
+pub(super) const TILE_LABEL_HEIGHT: f32 = 21.;
+
 pub(super) fn tile(
     ui: &mut Ui,
     image: Option<TextureId>,
@@ -626,16 +637,28 @@ pub(super) fn tile(
     chosen: bool,
     side: f32,
 ) -> Response {
-    let height = (side * 0.58).round();
-    let (rect, r) = ui.allocate_exact_size(vec2(side, height + 21.0), Sense::click());
-    let pic = Rect::from_min_size(rect.min, vec2(side, height));
+    image_tile(ui, image, label, chosen, vec2(side, side * 0.58), 0.)
+}
+
+pub(super) fn image_tile(
+    ui: &mut Ui,
+    image: Option<TextureId>,
+    label: &str,
+    chosen: bool,
+    size: egui::Vec2,
+    reserved: f32,
+) -> Response {
+    let crop = (1. - size.y / size.x) * 0.5;
+    let size = vec2(size.x, size.y.round());
+    let (rect, r) = ui.allocate_exact_size(size + vec2(0., TILE_LABEL_HEIGHT), Sense::click());
+    let pic = Rect::from_min_size(rect.min, size);
     let p = ui.painter();
     match image {
         Some(t) => {
             p.image(
                 t,
                 pic,
-                Rect::from_min_max(pos2(0.0, 0.21), pos2(1.0, 0.79)),
+                Rect::from_min_max(pos2(0., crop), pos2(1., 1. - crop)),
                 Color32::WHITE,
             );
         }
@@ -651,21 +674,18 @@ pub(super) fn tile(
         ui.visuals().text_color()
     };
     let font = FontId::proportional(design::SMALL);
-    let width = p
-        .layout_no_wrap(label.to_owned(), font.clone(), text)
-        .size()
-        .x;
-    p.with_clip_rect(rect).text(
-        pos2(rect.left(), rect.bottom() - 1.),
-        Align2::LEFT_BOTTOM,
-        label,
-        if width > rect.width() {
-            FontId::proportional(design::CAPTION)
-        } else {
-            font
-        },
-        text,
-    );
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, text);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - reserved);
+    let mut title = p.layout_job(job);
+    if reserved == 0. && title.elided {
+        title = p.layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(design::CAPTION),
+            text,
+        );
+    }
+    let pos = pos2(rect.left(), rect.bottom() - 1. - title.size().y);
+    p.with_clip_rect(rect).galley(pos, title, text);
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, label));
     r
 }

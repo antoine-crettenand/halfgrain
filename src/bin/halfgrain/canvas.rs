@@ -15,6 +15,7 @@ impl App {
     pub(super) fn stage(&mut self, ui: &mut Ui, framing: Rect) {
         let (rect, r) = canvas_frame(ui);
         let sampling = self.doc().is_some() && self.sampling_ink(ui);
+        let target = self.pattern_target();
         let Some((d, editor)) = self.store.editing() else {
             ui.painter().text(
                 rect.center(),
@@ -49,6 +50,7 @@ impl App {
             ui,
             area,
             rect,
+            target,
             &mut editor.params,
             original,
             self.workspace.mode,
@@ -93,13 +95,15 @@ fn canvas_centre(
     ui: &mut Ui,
     area: Rect,
     rect: Rect,
+    target: patterns::Target,
     params: &mut Params,
     original: bool,
     mode: Preview,
 ) -> Option<(Pos2, bool)> {
-    (params.algorithm.has_centre() && !original && mode != Preview::Adjusted)
-        .then(|| pattern_centre(ui, area, rect, &mut params.shape))
+    (!original && mode != Preview::Adjusted && target.algorithm(params).has_centre())
+        .then(|| target.edit(params, |p| pattern_centre(ui, area, rect, &mut p.shape)))
 }
+
 fn canvas_frame(ui: &mut Ui) -> (Rect, egui::Response) {
     let (rect, r) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     ui.painter().rect_filled(

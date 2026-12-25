@@ -162,8 +162,8 @@ impl App {
             ViewAction::Fit => self.fit_canvas(),
             ViewAction::ActualSize => self.actual_size(ctx),
             ViewAction::Snapshots => {
+                self.studio.show = !self.snapshots_visible();
                 self.hide_timeline();
-                self.studio.show = !self.studio.show;
             }
             ViewAction::Timeline => {
                 self.workspace.timeline_open = !self.studio.player.open;

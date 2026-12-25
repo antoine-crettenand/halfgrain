@@ -188,7 +188,7 @@ fn file_menu_exposes_document_actions() {
     let mut d = Desk::new();
     d.click_left("File");
     let labels = d.draw(vec![]);
-    for title in ["Save project ⌘S", "Capture snapshot ⌘K", "Open…  ⌘O"] {
+    for title in ["Save project ⌘S", "Open…  ⌘O"] {
         assert!(
             labels
                 .iter()
@@ -196,6 +196,9 @@ fn file_menu_exposes_document_actions() {
             "{title}"
         );
     }
+    assert!(!labels.iter().any(|(s, rect)| {
+        rect.top() >= 40. && (s == "Snapshots" || s.starts_with("Capture snapshot"))
+    }));
 }
 
 #[test]
@@ -236,9 +239,29 @@ fn worker_messages_respect_revisions_and_finish_pending_operations() {
 }
 
 #[test]
+fn snapshots_toggle_tracks_the_visible_strip_when_switching_from_timeline() {
+    let mut desk = Desk::new();
+    for (label, snapshots, timeline) in [
+        ("Snapshots", true, false),
+        ("Timeline", false, true),
+        ("Snapshots", true, false),
+        ("Snapshots", false, false),
+    ] {
+        desk.click_left(label);
+        assert_eq!(desk.app.snapshots_visible(), snapshots);
+        assert_eq!(desk.app.timeline_visible(), timeline);
+        assert_eq!(
+            desk.draw(vec![]).iter().any(|(s, _)| s == "+ Capture"),
+            snapshots
+        );
+    }
+    assert!(desk.app.doc().unwrap().book.shots.is_empty());
+}
+
+#[test]
 fn snapshot_strip_captures_compares_and_restores() {
     let mut desk = Desk::new();
-    desk.app.studio.show = true;
+    desk.click_left("Snapshots");
     let click = |desk: &mut Desk, text: &str| {
         let pos = desk
             .draw(vec![])
