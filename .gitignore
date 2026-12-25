@@ -1,4 +1,5 @@
 /target/
+/generated_images/
 /mutants.out*/
 *.profraw
 .DS_Store

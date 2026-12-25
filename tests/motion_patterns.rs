@@ -92,12 +92,9 @@ fn tracks_drive_effect_sliders_by_id() {
     let mut base = Params::default();
     let mut glow = Effect::new(EffectKind::Glow);
     glow.id = 7;
-    base.effects = vec![Effect::new(EffectKind::Blur), glow];
+    base.effects = vec![Effect::new(EffectKind::Crt), glow];
     let mut t = Timeline::default();
-    let mut track = Track::new(Property::Effect {
-        id: 7,
-        field: Field::Amount,
-    });
+    let mut track = Track::new(Property::effect(&glow, Field::Amount));
     track.ease = Ease::Linear;
     track.keys.insert(0, 0.);
     track.keys.insert(10, 100.);
@@ -189,6 +186,73 @@ fn recolour_preserves_dot_positions_when_brightness_reverses() {
     }
 }
 
+fn split_diffusion(kind: SplitKind, algorithm: Algorithm, second: bool) -> Params {
+    let mut p = Params {
+        mode: Mode::Indexed,
+        output: Output::Source,
+        ..Default::default()
+    };
+    // Route the entire grey test frame through the requested diffusion pass.
+    p.split.enabled = true;
+    p.split.kind = kind;
+    p.split.softness = 0.;
+    p.split.point = if second { 50. } else { 75. };
+    p.split.sensitivity = if second { 100. } else { 0. };
+    let mut pass = Params {
+        algorithm: Algorithm::Bayer4,
+        ..Default::default()
+    };
+    p.set_pattern_for(0, !second, &pass);
+    pass.algorithm = algorithm;
+    if algorithm != Algorithm::GridDiffusion {
+        pass.shape.mod_weight = 1.;
+    }
+    p.set_pattern_for(0, second, &pass);
+    p
+}
+
+#[test]
+fn recolour_preserves_overlapping_dots_on_either_side_of_a_split() {
+    let t = palette_loop();
+    let src = grey();
+    for kind in [SplitKind::Tone, SplitKind::Detail] {
+        for algorithm in [
+            Algorithm::GridDiffusion,
+            Algorithm::Horizontal,
+            Algorithm::Vertical,
+        ] {
+            for second in [false, true] {
+                let p = split_diffusion(kind, algorithm, second);
+                let [a, b] = [0, 4].map(|i| {
+                    RenderRequest::production(&src, &t.sample(&p, i), Output::Source)
+                        .render()
+                        .unwrap()
+                        .px
+                });
+                assert!(
+                    a.iter().zip(b).all(|(&x, y)| x ^ y == 0xffffff),
+                    "{kind:?} {algorithm:?} second={second}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_palette_track_supersedes_a_captured_reference() {
+    let mut t = palette_loop();
+    let p = split_diffusion(SplitKind::Tone, Algorithm::GridDiffusion, true);
+    let captured = t.sample(&p, 4);
+    assert_eq!(captured.recolour_reference, Some(vec![[0; 3], [255; 3]]));
+    t.palette.recolour = false;
+    assert!(t.sample(&captured, 4).recolour_reference.is_none());
+    t.palette.keys.clear();
+    assert_eq!(
+        t.sample(&captured, 4).recolour_reference,
+        captured.recolour_reference
+    );
+}
+
 #[test]
 fn recolour_keeps_first_slots_and_falls_back_for_short_palettes() {
     let mut t = palette_loop();
@@ -242,7 +306,170 @@ fn seamless_samples_wrap_tracks_and_fit_motion_without_changing_settings() {
 
 #[test]
 fn seamless_png_sequence_matches_preview_including_last_frame() {
-    check_png_range(palette_loop());
+    let t = palette_loop();
+    check_png_range(&t, &grid_diffusion());
+    for kind in [SplitKind::Tone, SplitKind::Detail] {
+        check_png_range(&t, &split_diffusion(kind, Algorithm::GridDiffusion, true));
+    }
+}
+
+#[test]
+fn crawl_and_shimmer_move_on_every_frame_across_the_loop_seam() {
+    let src = grey();
+    let t = Timeline {
+        frames: 24,
+        fps: 24,
+        seamless: true,
+        format: halfgrain::motion::Format::Frames,
+        ..Default::default()
+    };
+    for kind in [MotionKind::Crawl, MotionKind::Shimmer] {
+        let p = Params {
+            algorithm: Algorithm::Stochastic,
+            output: Output::Source,
+            temporal: Temporal {
+                kind,
+                speed: 1.,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let render = |i| {
+            RenderRequest::production(&src, &t.sample(&p, i), p.output)
+                .render()
+                .unwrap()
+                .px
+        };
+        let first = render(0);
+        let mut previous = first.clone();
+        for i in 1..=t.frames {
+            let current = render(i);
+            assert!(current != previous, "{kind:?} held still at frame {i}");
+            previous = current;
+        }
+        assert!(previous == first, "{kind:?} failed to wrap");
+        check_png_range(&t, &p);
+    }
+}
+
+fn check_varied_seed(base: &Params, advanced: &Params) {
+    let src = grey();
+    let render = |p: &Params| {
+        RenderRequest::production(&src, p, Output::Source)
+            .render()
+            .unwrap()
+            .px
+    };
+    let first = render(base);
+    let next = render(advanced);
+    assert!(
+        first != next,
+        "Changing the seed must change the test picture"
+    );
+    let mut t = Timeline::default();
+    assert!(render(&t.sample(base, 1)) == first);
+    t.animate_seed = true;
+    assert!(render(&t.sample(base, 1)) == next);
+    assert!(render(&t.sample(base, 0)) == first);
+    assert!(render(&t.sample(base, 1)) == next);
+    t.seamless = true;
+    assert!(render(&t.sample(base, 1)) == first);
+    t.start_frame = 2;
+    assert!(render(&t.sample(base, 1)) == first);
+}
+
+#[test]
+fn vary_seed_advances_the_glyph_seed_from_its_selected_value() {
+    for algorithm in [
+        Algorithm::MatrixRain,
+        Algorithm::Typewriter,
+        Algorithm::Truchet,
+        Algorithm::Maze,
+    ] {
+        let mut p = Params {
+            algorithm,
+            ..Default::default()
+        };
+        p.shape.glyph_seed = 9999.;
+        let mut next = p.clone();
+        next.shape.glyph_seed = 1.;
+        check_varied_seed(&p, &next);
+    }
+}
+
+#[test]
+fn vary_seed_reaches_default_and_saved_secondary_patterns() {
+    for kind in [SplitKind::Tone, SplitKind::Detail] {
+        let mut p = Params::default();
+        p.split.enabled = true;
+        p.split.kind = kind;
+        p.split.softness = 0.;
+        p.split.sensitivity = 100.;
+        let mut second = p.pattern_for(0, true);
+        for (seed, advanced) in [(None, 1.), (Some(999.), 0.)] {
+            if let Some(seed) = seed {
+                second.shape.seed = seed;
+                p.set_pattern_for(0, true, &second);
+            }
+            let mut next = p.clone();
+            second.shape.seed = advanced;
+            next.set_pattern_for(0, true, &second);
+            check_varied_seed(&p, &next);
+        }
+    }
+}
+
+#[test]
+fn vary_seed_advances_all_overprint_plates_independently() {
+    let mut p = Params {
+        mode: Mode::Overprint,
+        algorithm: Algorithm::Stipple,
+        ..Default::default()
+    };
+    let mut second = Params {
+        algorithm: Algorithm::MatrixRain,
+        ..Default::default()
+    };
+    second.shape.glyph_seed = 28.;
+    p.set_pattern_for(1, false, &second);
+    let mut next = p.clone();
+    next.shape.seed = 1.;
+    second.shape.glyph_seed = 29.;
+    next.set_pattern_for(1, false, &second);
+    check_varied_seed(&p, &next);
+    p.add_ink();
+    p.add_ink();
+    let mut fourth = p.pattern_for(3, false);
+    fourth.shape.seed = 998.;
+    p.set_pattern_for(3, false, &fourth);
+    let t = Timeline {
+        frames: 4,
+        start_frame: 1,
+        animate_seed: true,
+        format: halfgrain::motion::Format::Frames,
+        ..Default::default()
+    };
+    let last = t.sample(&p, 3);
+    assert_eq!(last.shape.seed, 3.);
+    assert_eq!(last.pattern_for(1, false).shape.glyph_seed, 31.);
+    assert_eq!(last.pattern_for(2, false).shape.seed, 3.);
+    assert_eq!(last.pattern_for(3, false).shape.seed, 1.);
+    assert_eq!(last.grain_seed, p.grain_seed);
+    check_png_range(&t, &p);
+}
+
+#[test]
+fn vary_seed_includes_gaussian_noise_in_image_adjustments() {
+    let p = Params {
+        gaussian: 25.,
+        grain_seed: 9999,
+        ..Default::default()
+    };
+    let next = Params {
+        grain_seed: 0,
+        ..p.clone()
+    };
+    check_varied_seed(&p, &next);
 }
 
 #[test]
@@ -254,31 +481,34 @@ fn selected_range_matches_preview_and_wraps_to_start() {
         ..Default::default()
     };
     assert_eq!(t.sample(&p, t.frames), t.sample(&p, 2));
-    check_png_range(t);
+    check_png_range(&t, &grid_diffusion());
 }
 
-fn check_png_range(t: halfgrain::motion::Timeline) {
-    use halfgrain::engine::{Quality, RenderContext};
-    let src = std::sync::Arc::new(grey());
-    let p = Params {
+fn grid_diffusion() -> Params {
+    Params {
         mode: Mode::Indexed,
         algorithm: Algorithm::GridDiffusion,
         output: Output::Source,
         ..Default::default()
-    };
+    }
+}
+
+fn check_png_range(t: &Timeline, p: &Params) {
+    use halfgrain::engine::{Quality, RenderContext};
+    let src = std::sync::Arc::new(grey());
     let dir = std::env::temp_dir().join(format!(
-        "hg-recolour-{}-{}",
+        "hg-motion-{}-{:?}",
         std::process::id(),
-        t.start_frame
+        std::thread::current().id()
     ));
-    t.export_until(&src, &p, &dir, |_| {}, || false).unwrap();
+    t.export_until(&src, p, &dir, |_| {}, || false).unwrap();
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), t.output_frames());
     let mut ctx = RenderContext::default();
     for i in 0..t.output_frames() {
         let preview = ctx
             .render(RenderRequest::preview(
                 &src,
-                &t.sample(&p, t.start_frame + i),
+                &t.sample(p, t.start_frame + i),
                 Quality::Full,
                 1024,
             ))
@@ -351,5 +581,33 @@ fn repeats_keep_the_last_key_and_hold_single_keys() {
             Repeat::PingPong => [40., 10., 50.],
         };
         assert_eq!([9, 12, 16].map(|f| t.value(f).unwrap()), expected);
+    }
+}
+
+#[test]
+fn text_bleed_has_no_effect_even_at_indexed_palette_thresholds() {
+    let pixels: Vec<_> = (0..=255)
+        .flat_map(|v| [v, v, v, 255])
+        .collect::<Vec<_>>()
+        .repeat(32);
+    let source = Source::new(256, 32, 256, 32, &pixels);
+    for (mode, _) in Mode::ALL {
+        let render = |bleed| {
+            let p = Params {
+                algorithm: Algorithm::Text,
+                mode,
+                size: 3.,
+                bleed,
+                palette: Some(vec![Swatch::new([0; 3]), Swatch::new([255; 3])]),
+                ..Default::default()
+            };
+            RenderRequest::production(&source, &p, Output::Source)
+                .render()
+                .unwrap()
+                .px
+        };
+        let printed = render(0.);
+        assert!(printed.iter().any(|pixel| *pixel != printed[0]), "{mode:?}");
+        assert!(printed == render(100.), "{mode:?}");
     }
 }

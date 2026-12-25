@@ -2,7 +2,9 @@ mod drag;
 mod export;
 mod import;
 mod tracks;
+pub(crate) mod transitions;
 mod transport;
+pub(super) use transport::capture;
 
 use super::*;
 use halfgrain::motion::Timeline;
@@ -24,6 +26,21 @@ pub(super) struct Player {
     inks_failed: Option<halfgrain::motion::PaletteKey<'static>>,
 }
 impl Player {
+    pub(super) fn extracting_inks(&self) -> bool {
+        self.inks_pending.is_some()
+    }
+
+    fn variation_frame(
+        &self,
+        timeline: &Timeline,
+        live: &Params,
+    ) -> Option<halfgrain::motion::VariationFrame> {
+        if !self.preview {
+            return None;
+        }
+        timeline.variation_frame(live, self.frame)
+    }
+
     fn accept_inks(
         &mut self,
         token: std::sync::Weak<()>,
@@ -59,6 +76,12 @@ pub(super) fn preferences(t: &Timeline) -> Timeline {
         smoothing: t.smoothing,
         format: t.format,
         mp4_quality: t.mp4_quality,
+        transitions: halfgrain::motion::TransitionTrack {
+            settings: t.transitions.settings,
+            ease: t.transitions.ease,
+            repeat: t.transitions.repeat,
+            ..Default::default()
+        },
         palette: halfgrain::motion::PaletteTrack {
             ease: t.palette.ease,
             repeat: t.palette.repeat,
@@ -92,13 +115,35 @@ impl App {
         let player = &self.studio.player;
         let doc = self.doc()?;
         let timeline = &doc.book.timeline;
-        player.preview.then_some(worker::PlaybackFrame {
+        (player.preview && !timeline.has_variations()).then_some(worker::PlaybackFrame {
             document: doc.id,
             start: timeline.start_frame,
             frame: player.frame,
             smoothing: timeline.smoothing_amount(self.store.active.params.mode),
         })
     }
+    pub(super) fn previewing_variations(&self) -> bool {
+        self.studio.player.preview && self.doc().is_some_and(|d| d.book.timeline.has_variations())
+    }
+
+    pub(super) fn set_motion(&mut self, motion: halfgrain::engine::temporal::Temporal) {
+        // A variation preview draws its own saved motion. Return to the live
+        // controls so the next capture includes the motion the user picked.
+        if self.previewing_variations() {
+            self.studio.player.edit_live();
+            if self.store.active.params.temporal == motion {
+                self.request_preview();
+            }
+        }
+        self.store.active.params.temporal = motion;
+    }
+
+    pub(super) fn variation_frame(&self) -> Option<halfgrain::motion::VariationFrame> {
+        self.studio
+            .player
+            .variation_frame(&self.doc()?.book.timeline, &self.store.active.params)
+    }
+
     pub(super) fn frame_params(&self) -> Params {
         let player = &self.studio.player;
         if player.preview
@@ -182,6 +227,7 @@ impl App {
         };
         let mut timeline = Cow::Borrowed(&doc.book.timeline);
         let old_player = (player.frame, player.preview);
+        let mut capture = false;
 
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), design::CONTROL_HEIGHT),
@@ -190,14 +236,16 @@ impl App {
                 ui.spacing_mut().interact_size.y = design::CONTROL_HEIGHT;
                 ui.spacing_mut().item_spacing.x = design::GAP;
                 transport::controls(ui, player);
+                capture = transport::capture(ui, player, &timeline, &editor.params);
                 ui.separator();
                 tracks::animate(
                     ui,
-                    player.frame,
+                    player,
                     &mut timeline,
                     &mut editor.params,
                     self.extracted.as_ref(),
                     &mut self.status,
+                    &doc.book.variations,
                 );
                 tracks::keys(ui, player, &mut timeline, &editor.params);
                 let tools = |ui: &mut Ui| {
@@ -242,12 +290,22 @@ impl App {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = design::SEGMENT_GAP;
             let range = transport::scrubber(ui, player, &mut timeline, &shortcut);
-            if !timeline.tracks.is_empty() || !timeline.palette.keys.is_empty() {
+            if timeline.has_variations()
+                || !timeline.tracks.is_empty()
+                || !timeline.palette.keys.is_empty()
+            {
                 widgets::panel_scroll()
                     .id_salt("timeline tracks")
                     .max_height(106.)
                     .show(ui, |ui| {
-                        tracks::rows(ui, player, range, &mut timeline, &editor.params);
+                        tracks::rows(
+                            ui,
+                            player,
+                            range,
+                            &mut timeline,
+                            &editor.params,
+                            &doc.book.variations,
+                        );
                     });
             }
         });
@@ -264,7 +322,9 @@ impl App {
         } else {
             None
         };
-        if let Some(delay) = player.advance(&timeline, self.rendering, Instant::now()) {
+        if !capture
+            && let Some(delay) = player.advance(&timeline, self.preview.pending(), Instant::now())
+        {
             ctx.request_repaint_after(delay);
         }
         let mut refresh = old_player != (player.frame, player.preview);
@@ -285,6 +345,10 @@ impl App {
             self.dragging = ctx.input(|i| i.pointer.primary_down());
         }
 
+        if capture {
+            self.dispatch(&ctx, Command::Edit(EditAction::Capture));
+            ctx.request_repaint();
+        }
         if let Some(path) = export {
             self.start_render(path);
         }
@@ -296,7 +360,11 @@ impl App {
 
 const TRACK_LABEL: f32 = 168.;
 
-fn popup<R>(button: &egui::Response, width: f32, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+pub(crate) fn popup<R>(
+    button: &egui::Response,
+    width: f32,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     egui::Popup::from_toggle_button_response(button)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .layout(egui::Layout::top_down(egui::Align::Min))
@@ -316,20 +384,32 @@ mod lifecycle_tests {
     fn rejected_export_releases_cancellation_state() {
         let ctx = egui::Context::default();
         let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), vec![]);
-        let start = Instant::now();
-        let wait = |app: &mut App, ready: fn(&App) -> bool| {
-            while !ready(app) {
-                app.receive(&ctx);
-                assert!(start.elapsed().as_secs() < 20, "{}", app.status);
-                std::thread::sleep(std::time::Duration::from_millis(3));
-            }
-        };
-        wait(&mut app, |a| !a.store.docs().is_empty());
+        app.wait_for(&ctx, "opening the sample image", |a| a.doc().is_some());
         app.start_render(std::env::temp_dir());
         assert!(app.exporting && app.studio.cancel.is_some());
-        wait(&mut app, |a| !a.exporting);
+        app.wait_for(&ctx, "rejecting the export", |a| !a.exporting);
         assert!(app.studio.cancel.is_none());
         assert!(app.status.contains("Choose a new file"));
+    }
+
+    #[test]
+    fn adjust_palette_waits_for_the_sequence_inks_before_offering_current_image() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx), vec![]);
+        app.choose_palette(None);
+        app.studio.player.seek(3);
+        app.preview.invalidate();
+        let frame = vec![Swatch::new([12, 31, 164]), Swatch::new([221, 100, 34])];
+        app.extracted = Some(frame.clone());
+        let key = Timeline::default()
+            .palette_key(&app.store.active.params)
+            .unwrap()
+            .into_owned();
+        let token = Arc::new(());
+        app.studio.player.inks_pending = Some((key, token.clone()));
+        assert!(app.current_palette().is_none());
+        app.sequence_inks(Arc::downgrade(&token), Err("failed".into()));
+        assert_eq!(app.current_palette(), Some(frame.as_slice()));
     }
 
     #[test]

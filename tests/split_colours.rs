@@ -46,7 +46,7 @@ fn side(i: usize) -> usize {
 }
 
 #[test]
-fn previous_shared_assignment_migrates_once_and_auto_is_local() {
+fn split_inherits_the_current_pair_once_and_keeps_auto_local() {
     let mut p = split(Mode::Indexed, Algorithm::Ascii, Algorithm::Braille);
     p.ink_pair = Some([1, 2]);
     p.palette = Some([0, 80, 140, 255].map(|v| Swatch::new([v; 3])).to_vec());

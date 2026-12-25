@@ -26,6 +26,7 @@ fn button(frame: &egui::FullOutput, name: &str) -> Rect {
     frame
         .shapes
         .iter()
+        .filter(|shape| shape.clip_rect.contains(text.center()))
         .filter_map(|shape| match &shape.shape {
             egui::Shape::Rect(r) if r.rect.contains(text.center()) => Some(r.rect),
             _ => None,
@@ -97,23 +98,40 @@ fn preview_buttons_are_centred_under_the_window_title() {
     for scale in [1., 2.] {
         desk.ctx.set_pixels_per_point(scale);
         for width in [
-            760., 761., 900., 923., 924., 960., 1049., 1050., 1380., 1381., 1382., 1920.,
+            760., 761., 871., 872., 900., 923., 924., 960., 1107., 1108., 1219., 1220., 1380.,
+            1381., 1382., 1920.,
         ] {
             desk.app
                 .workspace
                 .feedback
                 .applied(Step::Back, "Long history detail ".repeat(8));
             let mut frame = layout(&mut desk, vec2(width, 640.));
-            let snapshots = button(&frame, "Snapshots");
+            let file = if desk
+                .app
+                .doc()
+                .unwrap()
+                .book
+                .dirty(&desk.app.store.active.params)
+            {
+                "File •"
+            } else {
+                "File"
+            };
+            let library = button(&frame, "Library");
+            let timeline = button(&frame, "Timeline");
+            aligned(
+                timeline.left() - library.right(),
+                library.left() - button(&frame, file).right(),
+            );
             let original = button(&frame, "Original");
             let history = frame
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
                     egui::Shape::Rect(r)
-                        if r.rect.left() > snapshots.right()
+                        if r.rect.left() > timeline.right()
                             && r.rect.left() < original.left()
-                            && r.rect.center().y == snapshots.center().y =>
+                            && r.rect.center().y == timeline.center().y =>
                     {
                         Some(r.rect)
                     }
@@ -142,8 +160,8 @@ fn toolbar_and_inspector_rows_are_centred() {
         let export = button(&frame, "Export…");
         for name in [
             "File",
-            "Styles",
-            "Snapshots",
+            "Library",
+            "Timeline",
             "Split",
             "Dithered",
             "100%",
@@ -209,10 +227,10 @@ fn dialog_actions_share_a_row_and_stay_inside_the_window() {
 #[test]
 fn style_presets_fit_above_the_save_row_without_scrolling() {
     let mut desk = Desk::new();
-    desk.click_left("Styles");
+    desk.click_left("Library");
     for size in [vec2(760., 480.), vec2(1380., 880.)] {
         let frame = layout(&mut desk, size);
-        let tabs = label(&frame, "Presets");
+        let tabs = label(&frame, "Style presets");
         let save = button(&frame, "Save current");
         let first = ["Cyanotype", "Newsprint", "Poolside"].map(|name| label(&frame, name));
         let second = ["Etching", "Night bus", "Terminal"].map(|name| label(&frame, name));
@@ -223,6 +241,42 @@ fn style_presets_fit_above_the_save_row_without_scrolling() {
             assert!(tabs.bottom() < top.top() && top.bottom() < bottom.top());
             assert!(bottom.bottom() < save.top());
         }
+    }
+}
+
+#[test]
+fn variations_use_the_style_grid_and_keep_their_actions_visible() {
+    let mut desk = Desk::new();
+    panels::open_variations(&mut desk);
+    for _ in 0..2 {
+        panels::click_style(&mut desk, "Capture");
+    }
+    let variations = &desk.app.doc().unwrap().book.variations;
+    let names = [
+        variations[0].data.name.clone(),
+        variations[1].data.name.clone(),
+    ];
+    for size in [vec2(760., 480.), vec2(1380., 880.)] {
+        let frame = layout(&mut desk, size);
+        let mut tiles = names.each_ref().map(|name| label(&frame, name));
+        tiles.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        aligned(tiles[0].top(), tiles[1].top());
+        let actions = ["Capture", "Transition…", "Close", "Apply"].map(|name| label(&frame, name));
+        for (i, action) in actions.iter().enumerate() {
+            assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(*action));
+            assert!(tiles[0].bottom() < action.top());
+            assert!(actions[..i].iter().all(|other| !other.intersects(*action)));
+        }
+        let apply = button(&frame, "Apply");
+        aligned(apply.center().y, button(&frame, "Close").center().y);
+        assert!(apply.bottom() + design::DIALOG_PADDING as f32 <= size.y);
+
+        panels::click_style(&mut desk, "Style presets");
+        let presets = layout(&mut desk, size);
+        for (tile, name) in tiles.into_iter().zip(["Cyanotype", "Newsprint"]) {
+            aligned(tile.left(), label(&presets, name).left());
+        }
+        panels::click_style(&mut desk, "Project variations");
     }
 }
 
@@ -242,8 +296,8 @@ fn saved_style_chips_follow_automatic_ink_edits_and_leave_room_for_the_name() {
             ..Params::default()
         },
     );
-    desk.click_left("Styles");
-    let start = std::time::Instant::now();
+    desk.click_left("Library");
+    let wait = TestWait::new("rendering the saved style colours");
     loop {
         let frame = layout(&mut desk, vec2(760., 480.));
         let title = label(&frame, name);
@@ -267,11 +321,7 @@ fn saved_style_chips_follow_automatic_ink_edits_and_leave_room_for_the_name() {
             assert!(title.right() + design::GAP <= chips[0].rect.left());
             break;
         }
-        assert!(
-            start.elapsed().as_secs() < 5,
-            "Waiting for saved style colours"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        wait.poll(&desk.app);
     }
 }
 
@@ -308,5 +358,40 @@ fn browser_content_starts_at_the_same_height_across_tabs() {
             let motion = top(Tab::Motion);
             assert!((patterns - motion).abs() <= 1., "{patterns} vs {motion}");
         }
+    }
+}
+
+#[test]
+fn adjust_palette_keeps_the_canvas_clear_and_actions_visible() {
+    let mut d = Desk::new();
+    d.app.choose_palette(None);
+    d.app.refresh();
+    d.settle();
+    d.open_controls("Current image");
+    d.open_controls("Adjust palette…");
+    for size in [vec2(760., 480.), vec2(1380., 880.)] {
+        let frame = layout(&mut d, size);
+        let safe = Rect::from_min_max(
+            pos2(size.x - d.app.workspace.fit_insets.y, 0.),
+            size.to_pos2(),
+        );
+        for title in [
+            "Adjust palette",
+            "Harmony",
+            "Hue rotation",
+            "Contrast",
+            "Apply",
+            "Cancel",
+            "Reset",
+        ] {
+            let item = label(&frame, title);
+            assert!(
+                safe.contains_rect(item),
+                "{title} at {item:?} outside {safe:?}"
+            );
+        }
+        let row = ["Reset", "Cancel", "Apply"].map(|s| label(&frame, s));
+        assert!(row[0].right() < row[1].left() && row[1].right() < row[2].left());
+        assert!(row[2].bottom() + f32::from(design::DIALOG_PADDING) <= size.y);
     }
 }

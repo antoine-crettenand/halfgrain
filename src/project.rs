@@ -11,7 +11,7 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Snapshot {
+pub struct Variation {
     pub name: String,
     pub created: u64,
     pub params: Params,
@@ -89,8 +89,10 @@ impl PatternParameter {
             Self::Angle => a.has_angle(),
             Self::Depth => matches!(a.group(), Group::Modulation | Group::Beam),
             Self::Bleed => {
-                !matches!(a, Algorithm::LineWarp | Algorithm::BeamModulation)
-                    && !matches!(a.group(), Group::Glyph | Group::Screens)
+                !matches!(
+                    a,
+                    Algorithm::LineWarp | Algorithm::BeamModulation | Algorithm::Text
+                ) && !matches!(a.group(), Group::Glyph | Group::Screens)
             }
         }
     }
@@ -116,7 +118,7 @@ pub struct Session {
     pub patterns: std::collections::HashMap<Algorithm, PatternSettings>,
     pub timeline: crate::motion::Timeline,
     pub params: Params,
-    pub snapshots: Vec<Snapshot>,
+    pub variations: Vec<Variation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -146,7 +148,7 @@ pub struct OpenedProject {
     pub relinked: bool,
 }
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 impl Manifest {
     fn decode(data: &[u8]) -> Result<Self> {
@@ -344,7 +346,7 @@ impl Project {
     }
 
     fn encode_manifest(&self, link: Option<PathBuf>, crc: u32) -> Result<Vec<u8>> {
-        let manifest = serde_json::to_vec_pretty(&Manifest {
+        let manifest = serde_json::to_vec(&Manifest {
             version: VERSION,
             name: self.source.name.clone(),
             link,
@@ -378,11 +380,7 @@ impl Project {
     }
 
     pub fn open(path: &Path, relink: Option<&Path>) -> Result<Self> {
-        Self::open_with_revision(path, relink).map(|(project, _)| project)
-    }
-
-    pub fn open_with_revision(path: &Path, relink: Option<&Path>) -> Result<(Self, Revision)> {
-        Self::open_document(path, relink).map(|opened| (opened.project, opened.revision))
+        Self::open_document(path, relink).map(|opened| opened.project)
     }
 
     pub fn open_document(path: &Path, relink: Option<&Path>) -> Result<OpenedProject> {
@@ -410,7 +408,11 @@ impl Project {
 impl Session {
     fn restored(mut self) -> Self {
         self.params = self.params.sanitised();
-        for snap in &mut self.snapshots {
+        for snap in self
+            .variations
+            .iter_mut()
+            .chain(self.timeline.transitions.keys.values_mut())
+        {
             snap.params = std::mem::take(&mut snap.params).sanitised();
         }
         self
@@ -528,15 +530,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn future_versions_are_identified_before_parsing_their_settings() {
-        let error =
-            Manifest::decode(br#"{"version":2,"new_field":true,"session":"different format"}"#)
-                .err()
-                .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("Unsupported Halfgrain project version 2")
-        );
+    fn unsupported_versions_are_identified_before_parsing_their_settings() {
+        for version in [VERSION - 1, VERSION + 1] {
+            let input = format!(r#"{{"version":{version},"session":"different format"}}"#);
+            let error = Manifest::decode(input.as_bytes()).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("Unsupported Halfgrain project version {version}"))
+            );
+        }
     }
 }

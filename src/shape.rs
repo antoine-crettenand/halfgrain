@@ -9,12 +9,13 @@ pub struct Control {
     pub max: f64,
     pub step: f64,
     pub default: f64,
+    read: fn(&Shape) -> f64,
     field: fn(&mut Shape) -> &mut f64,
 }
 
 impl Control {
     pub fn get(&self, s: &Shape) -> f64 {
-        *(self.field)(&mut s.clone())
+        (self.read)(s)
     }
     pub fn value<'a>(&self, s: &'a mut Shape) -> &'a mut f64 {
         (self.field)(s)
@@ -31,7 +32,7 @@ macro_rules! shape {
         }
         pub static CONTROLS: &[Control] = &[$(Control {
             id: stringify!($id), label: $label, help: $help,
-            min: $min, max: $max, step: $step, default: $default, field: |s| &mut s.$id,
+            min: $min, max: $max, step: $step, default: $default, read: |s| s.$id, field: |s| &mut s.$id,
         },)*];
     };
 }
@@ -57,7 +58,7 @@ shape! {
     glyph_jitter "Jitter %" 0.0..100.0 step 1.0 = 50.0 "Shift the baseline and individual strikes."
     glyph_wear "Wear %" 0.0..100.0 step 1.0 = 45.0 "Remove ink from typewriter strikes."
     glyph_seed "Glyph seed" 1.0..9999.0 step 1.0 = 1.0 "Repeatable random arrangement."
-    mod_weight "Weight" 0.0..6.0 step 0.1 = 0.0 "Extends bright marks backwards along each scan. Medium is 1 and Heavy is 2."
+    mod_weight "Weight" 0.0..6.0 step 0.1 = 0.0 "Extends bright marks backwards along each scan."
     skip_distance "Distance" 1.0..16.0 step 1.0 = 2.0 "Spacing between cells receiving diffusion error."
     rotate_tile "Rotate 90°" 0.0..1.0 step 1.0 = 0.0 "Turn the ordered screen by a quarter turn."
     threshold "Threshold %" 0.0..100.0 step 1.0 = 50.0 "Raises or lowers the cutoff for bright marks."
@@ -96,7 +97,7 @@ shape! {
     angle_m "Magenta angle" 0.0..180.0 step 1.0 = 75.0 "Screen angle of the magenta plate. Keep strong inks 30 degrees apart to avoid moiré."
     angle_y "Yellow angle" 0.0..180.0 step 1.0 = 0.0 "Screen angle of the yellow plate. Its moiré is the least visible."
     angle_k "Black angle" 0.0..180.0 step 1.0 = 45.0 "Screen angle of the black plate."
-    cluster "Clustering" 0.0..100.0 step 1.0 = 45.0 "Gathers toner grains into uneven clumps."
+    cluster "Clustering" 0.0..100.0 step 1.0 = 45.0 "Gathers fine grains into larger, uneven patches."
     toner "Toner" -100.0..100.0 step 1.0 = 0.0 "Amount of toner. Low values look starved, high values fill in."
     contrast "Copy contrast" 0.0..100.0 step 1.0 = 50.0 "Pushes tones towards solid black and clean paper, like a copy of a copy."
     erosion "Edge erosion" 0.0..100.0 step 1.0 = 35.0 "Wears away the outlines in the picture."
@@ -107,7 +108,8 @@ impl Algorithm {
     fn glyph_controls(self) -> &'static [&'static str] {
         use Algorithm::*;
         match self {
-            Ascii | DenseAscii | Digits | Binary | Cards | Geometric | Shades | Katakana => &[
+            Ascii | DenseAscii | Digits | Binary | Cards | Geometric | Shades | Katakana
+            | TypeHalftone => &[
                 "glyph_aspect",
                 "glyph_negative",
                 "glyph_font",
@@ -122,7 +124,7 @@ impl Algorithm {
                 "glyph_typed",
                 "glyph_dither",
             ],
-            AsciiBlocks | AsciiStrokes => &[
+            AsciiBlocks | AsciiStrokes | Braille | GlyphCircuit => &[
                 "glyph_aspect",
                 "glyph_negative",
                 "glyph_weight",
@@ -151,23 +153,11 @@ impl Algorithm {
                 "glyph_fill",
                 "glyph_dither",
             ],
-            Braille => &[
-                "glyph_aspect",
-                "glyph_negative",
-                "glyph_weight",
-                "glyph_dither",
-            ],
             Teletext => &[
                 "glyph_aspect",
                 "glyph_negative",
                 "glyph_grid",
                 "glyph_gap",
-                "glyph_dither",
-            ],
-            GlyphCircuit => &[
-                "glyph_aspect",
-                "glyph_negative",
-                "glyph_weight",
                 "glyph_dither",
             ],
             Topographic => &[
@@ -201,13 +191,6 @@ impl Algorithm {
                 "glyph_jitter",
                 "glyph_wear",
                 "glyph_seed",
-                "glyph_dither",
-            ],
-            TypeHalftone => &[
-                "glyph_aspect",
-                "glyph_negative",
-                "glyph_font",
-                "glyph_weight",
                 "glyph_dither",
             ],
 
@@ -268,6 +251,7 @@ impl Algorithm {
             Lines45 | LinesFlat => &["shift_y", "sway", "sway_length", "grain", "grain_size"],
             Mezzotint | Stipple | Voronoi | Flow | Woodcut | Reaction | Cellular => &["seed"],
             Burin | Hatch | EtchedCross => &["phase", "skew", "sway", "sway_length"],
+            GrainTouch => &["cluster", "seed"],
             Xerox => &["cluster", "toner", "contrast", "erosion", "seed"],
             _ => self.glyph_controls(),
         };
@@ -320,10 +304,9 @@ impl Algorithm {
 
 impl Shape {
     pub(crate) fn effective(&self, a: Algorithm) -> Self {
-        let mut all = self.clone();
         let mut out = Self::default();
         for c in a.controls(true) {
-            *c.value(&mut out) = *c.value(&mut all);
+            *c.value(&mut out) = c.get(self);
         }
         out
     }

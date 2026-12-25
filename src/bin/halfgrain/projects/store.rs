@@ -82,12 +82,23 @@ impl DocumentStore {
         Some((self.docs.get_mut(self.current)?, &mut self.active))
     }
 
-    pub(crate) fn timeline_and_params(
-        &mut self,
-    ) -> (Option<&halfgrain::motion::Timeline>, &mut Params) {
-        (
-            self.docs.get(self.current).map(|doc| &doc.book.timeline),
-            &mut self.active.params,
+    pub(crate) fn next_effect_id(&self) -> u32 {
+        // Ordinary images share the active stack, but each owns its own keys.
+        let books = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(index, doc)| {
+                *index == self.current || (self.batch.is_none() && doc.book.parked.is_none())
+            })
+            .map(|(_, doc)| &doc.book);
+        let saved = books
+            .clone()
+            .flat_map(|book| &book.variations)
+            .flat_map(|entry| &entry.data.params.effects);
+        halfgrain::motion::Timeline::allocate_effect_id(
+            self.active.params.effects.iter().chain(saved),
+            books.map(|book| &book.timeline),
         )
     }
 
@@ -234,6 +245,14 @@ impl DocumentStore {
             .map(|d| &mut d.book)
     }
 
+    pub(crate) fn settings_book_mut(&mut self, id: u64) -> Option<&mut Book> {
+        // The shared history can outlive a member that saved its own project.
+        let current = self.current()?.id == id;
+        let shared = self.batch.is_none();
+        self.book_mut(id)
+            .filter(|book| current || (shared && book.parked.is_none()))
+    }
+
     pub(super) fn finish_save(
         &mut self,
         id: u64,
@@ -331,7 +350,6 @@ impl DocumentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     struct WorkspaceTest {
         ctx: egui::Context,
@@ -343,21 +361,13 @@ mod tests {
             let ctx = egui::Context::default();
             let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), vec![]);
             let mut test = Self { ctx, app };
-            test.wait(|store| store.docs.len() == 1);
+            test.wait("opening the sample image", |store| store.docs.len() == 1);
             test
         }
 
-        fn wait(&mut self, ready: impl Fn(&DocumentStore) -> bool) {
-            let start = Instant::now();
-            while !ready(&self.app.store) {
-                self.app.receive(&self.ctx);
-                assert!(
-                    start.elapsed() < Duration::from_secs(10),
-                    "{}",
-                    self.app.status
-                );
-                std::thread::sleep(Duration::from_millis(3));
-            }
+        fn wait(&mut self, operation: &'static str, ready: impl Fn(&DocumentStore) -> bool) {
+            self.app
+                .wait_for(&self.ctx, operation, |app| ready(&app.store));
         }
     }
 
@@ -368,15 +378,17 @@ mod tests {
         test.app.worker.open(vec![
             image.clone(),
             image,
-            "tests/fixtures/v1-embedded.halfgrain".into(),
+            "tests/fixtures/v2-embedded.halfgrain".into(),
         ]);
-        test.wait(|store| store.docs.len() == 3);
+        test.wait("opening the image pair and project", |store| {
+            store.docs.len() == 3
+        });
         let app = &mut test.app;
         let project = app.store.active.params.clone();
         app.select(1);
         let before = app.store.active.params.clone();
         app.store.active.params.invert = !before.invert;
-        app.record_edit(&test.ctx, before.clone(), true);
+        app.record_edit(&test.ctx, history::SettingsEdit::new(before.clone()), true);
         let edited = app.store.active.params.clone();
         app.close(1);
         assert_eq!(app.store.active.params, project);
@@ -431,7 +443,9 @@ mod tests {
         test.app
             .worker
             .load(vec![path.clone()], Some(moved.clone()));
-        test.wait(|store| store.docs[store.current].book.path.is_some());
+        test.wait("opening the relinked project", |store| {
+            store.docs[store.current].book.path.is_some()
+        });
         let store = &mut test.app.store;
         assert_eq!(store.close_decision(&store.docs[0]), CloseDecision::Confirm);
         let (id, _, _) = store.prepare_save(&path).unwrap();
@@ -444,7 +458,9 @@ mod tests {
         );
         assert_eq!(store.close_decision(&store.docs[0]), CloseDecision::Confirm);
         test.app.save_project(SaveMode::Current);
-        test.wait(|store| store.docs[0].book.saving.is_none());
+        test.wait("saving the relinked project", |store| {
+            store.docs[0].book.saving.is_none()
+        });
         let store = &test.app.store;
         assert_eq!(store.close_decision(&store.docs[0]), CloseDecision::Ready);
         assert_eq!(
@@ -459,7 +475,9 @@ mod tests {
         let mut test = WorkspaceTest::new();
         test.app.store.active.params.invert = !test.app.store.active.params.invert;
         test.app.worker.open(vec!["assets/sample.jpg".into()]);
-        test.wait(|store| store.docs.len() == 2);
+        test.wait("adding an image to the edited sample", |store| {
+            store.docs.len() == 2
+        });
         let store = &test.app.store;
         assert_eq!(store.close_decision(&store.docs[0]), CloseDecision::Confirm);
         assert_eq!(store.close_decision(&store.docs[1]), CloseDecision::Ready);
@@ -469,8 +487,48 @@ mod tests {
         let mut test = WorkspaceTest::new();
         let image = std::env::current_dir().unwrap().join("assets/sample.jpg");
         test.app.worker.open(vec![image.clone(), image]);
-        test.wait(|s| s.docs.len() == 2);
+        test.wait("opening the batch pair", |s| s.docs.len() == 2);
         test
+    }
+
+    #[test]
+    fn undoing_a_shared_pattern_link_only_changes_its_owning_batch_document() {
+        use patterns::Parameter::Pixel;
+        let mut test = batch_pair();
+        let app = &mut test.app;
+        app.store.active.params.split.enabled = true;
+        app.store.active.params.size = 6.;
+        let previous = history::HeldLocks::capture(app.doc().unwrap());
+        let edit = history::SettingsEdit::new(app.store.active.params.clone());
+        app.store
+            .editing()
+            .unwrap()
+            .0
+            .book
+            .pattern_locks
+            .insert(Pixel, 6.);
+        app.sync_pattern_locks();
+        app.record_edit(
+            &test.ctx,
+            edit.with_new_link(app.doc().unwrap(), previous),
+            true,
+        );
+
+        app.select(1);
+        app.step_history(Step::Back);
+        assert!(app.store.docs[0].book.pattern_locks.is_empty());
+        app.step_history(Step::Forward);
+        assert_eq!(app.store.docs[0].book.pattern_locks[&Pixel], 6.);
+        assert!(app.store.docs[1].book.pattern_locks.is_empty());
+
+        app.select(0);
+        app.store
+            .prepare_save(std::path::Path::new("new.halfgrain"))
+            .unwrap();
+        app.select(1);
+        app.step_history(Step::Back);
+        assert_eq!(app.store.docs[0].book.pattern_locks[&Pixel], 6.);
+        assert!(app.store.docs[1].book.pattern_locks.is_empty());
     }
 
     #[test]
@@ -482,7 +540,7 @@ mod tests {
         let (id, project, expected) = app.store.prepare_save(&dest).unwrap();
         let before = app.store.active.params.clone();
         app.store.active.params.invert = !before.invert;
-        app.record_edit(&test.ctx, before.clone(), true);
+        app.record_edit(&test.ctx, history::SettingsEdit::new(before.clone()), true);
         app.select(1);
         assert_eq!(app.store.active.params, before);
         let err = project.save_checked(&dest, false, expected).unwrap_err();
@@ -531,7 +589,7 @@ mod tests {
         app.select(1);
         let before = app.store.active.params.clone();
         app.store.active.params.invert = !before.invert;
-        app.record_edit(&test.ctx, before.clone(), true);
+        app.record_edit(&test.ctx, history::SettingsEdit::new(before.clone()), true);
         app.step_history(Step::Back);
         app.select(0);
         app.finish_save(id, Err("write failed".into()));

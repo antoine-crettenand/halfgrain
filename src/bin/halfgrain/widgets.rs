@@ -3,21 +3,31 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Mesh, Rect, Response, Sense, Stroke, StrokeKind, TextureId, Ui,
     pos2, vec2,
 };
-use halfgrain::params::Rgb;
+use halfgrain::params::{Params, Rgb, image_controls::ImageControl};
 use std::ops::RangeInclusive;
 
 pub(super) const LABEL: f32 = 110.0;
 
+pub(super) fn primary_button(ui: &Ui, label: &'static str) -> egui::Button<'static> {
+    action_button(ui, label, None)
+}
+
 pub(super) fn export_button(ui: &Ui, label: &'static str) -> egui::Button<'static> {
+    action_button(ui, label, Some(super::Icon::Export))
+}
+
+fn action_button(ui: &Ui, label: &'static str, icon: Option<super::Icon>) -> egui::Button<'static> {
     let selection = ui.visuals().selection;
-    egui::Button::new((
-        super::Icon::Export.atom(),
-        egui::RichText::new(label)
-            .color(selection.stroke.color)
-            .strong(),
-    ))
-    .fill(selection.bg_fill)
-    .min_size(vec2(92., design::CONTROL_HEIGHT))
+    let text = egui::RichText::new(label)
+        .color(selection.stroke.color)
+        .strong();
+    let button = match icon {
+        Some(icon) => egui::Button::new((icon.atom(), text)),
+        None => egui::Button::new(text),
+    };
+    button
+        .fill(selection.bg_fill)
+        .min_size(vec2(92., design::CONTROL_HEIGHT))
 }
 
 pub(super) fn panel_scroll() -> egui::ScrollArea {
@@ -55,29 +65,42 @@ fn help(label: &str) -> Option<&'static str> {
         "Colours" => {
             "How many inks to extract. Adding one splits a single colour and leaves the rest in place."
         }
-        "Hue" => "Rotate source colours before dithering. Fixed palette inks stay unchanged.",
-        "Saturation" => {
-            "Adjust source colour intensity before dithering. At −100 the source is grey."
-        }
         "Sharpen" => "Strengthens edges before dithering, so detail survives large cells.",
         "Sharpen radius" => "Width of the edges that Sharpen works on.",
         "Denoise / noise" => {
             "Below zero smooths the picture. Above zero adds random grain, which breaks up regular texture."
         }
-        "Blur" => "Softens the picture before dithering.",
         _ => return None,
     })
 }
 
 pub(super) fn unit(label: &str) -> &'static str {
     match label {
-        "Angle" | "Hue" | "Rotation" | "Hue rotation" => "°",
-        "Ink bleed" | "Spread" | "Sharpen" | "Blur" | "Denoise / noise" | "Saturation"
-        | "Ink density" | "Dot gain" | "Softness" | "Paper grain" | "Drift" | "Pressure"
-        | "Dropout" | "Streaks" | "Ink amount" | "Midtone amount" | "Shadow amount"
-        | "Alpha cutoff" => "%",
+        "Angle" | "Rotation" => "°",
+        "Ink bleed" | "Spread" | "Sharpen" | "Denoise / noise" | "Ink density" | "Dot gain"
+        | "Softness" | "Paper grain" | "Drift" | "Pressure" | "Dropout" | "Streaks"
+        | "Ink amount" | "Midtone amount" | "Shadow amount" | "Alpha cutoff" => "%",
         _ => "",
     }
+}
+
+pub(super) fn image_sliders(ui: &mut Ui, p: &mut Params, controls: &[ImageControl]) -> bool {
+    let mut shown = false;
+    for control in controls {
+        if control.applies(p.mode) {
+            slider_with_help(
+                ui,
+                (control.label, control.unit),
+                Some(control.help),
+                control.value(p),
+                control.min..=control.max,
+                control.step,
+                control.default,
+            );
+            shown = true;
+        }
+    }
+    shown
 }
 
 pub(super) fn slider(
@@ -183,7 +206,7 @@ pub(super) fn pattern_slider(
                     "Unlock {label} to adjust each pattern independently.\nOption-click to unlock all."
                 )
             } else {
-                format!("Keep {label} across patterns, inks and tone splits.\nOption-click to unlock all.")
+                format!("Keep {label} across patterns, inks and splits.\nOption-click to unlock all.")
             });
         slider_body(ui, value, range, step, reset, unit(label));
         r
@@ -452,17 +475,6 @@ pub(super) fn tonal_ink(ui: &mut Ui, label: &str, colour: &mut Rgb, amount: &mut
             .on_hover_text("Ink amount · Double-click to restore 50")
             .double_clicked()
         {
-            *amount = 50.;
-        }
-        slider_body(ui, amount, 0.0..=100.0, 1.0, 50., "%");
-    });
-}
-
-pub(super) fn ink(ui: &mut Ui, label: &str, colour: &mut Rgb, amount: &mut f64) {
-    ui.horizontal(|ui| {
-        super::picker::button(ui, colour);
-        let used = ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
-        if slider_label(ui, label, None, LABEL - used).double_clicked() {
             *amount = 50.;
         }
         slider_body(ui, amount, 0.0..=100.0, 1.0, 50., "%");

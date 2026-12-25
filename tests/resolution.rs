@@ -257,6 +257,30 @@ fn pixel_size_keeps_spacing_tone_and_centre() {
 }
 
 #[test]
+fn line_screen_warning_is_angle_independent_at_two_cells_per_period() {
+    let source = Source::new(64, 64, 64, 64, &[128; 4 * 64 * 64]);
+    for algorithm in [Algorithm::LinesFlat, Algorithm::Lines45] {
+        for mode in [Mode::Tonal, Mode::Rgb, Mode::Cmyk] {
+            for (size, hidden) in [(3.5, true), (4., false), (4.5, false)] {
+                let p = Params {
+                    algorithm,
+                    mode,
+                    size,
+                    pixel: 5.,
+                    angle: 27.,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    pixels_hide_pattern(&source, &p),
+                    hidden,
+                    "{algorithm:?} {mode:?} {size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn pixel_size_warns_when_the_pattern_cannot_show() {
     let s = Source::new(200, 200, 200, 200, &[64; 4 * 200 * 200]);
     for (algorithm, size, pixel, hidden) in [

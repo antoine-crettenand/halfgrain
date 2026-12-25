@@ -105,7 +105,7 @@ fn native_thumbnail_samples_colour_alpha_and_plates_together() {
 #[test]
 fn cached_finishing_and_clean_inks_match_fresh_renders() {
     let mut context = RenderContext::default();
-    let mut before = Effect::new(EffectKind::Blur);
+    let mut before = Effect::new(EffectKind::Slices);
     before.before = true;
     let mut p = Params {
         mode: Mode::Cmyk,
@@ -194,17 +194,17 @@ fn standard_inks_are_shared_by_reduced_previews() {
     let mut context = RenderContext::default();
     let proxy = Arc::new(src.proxy());
     context.set_proxy(&src, &proxy);
-    let snapshot = RenderRequest::preview(&proxy, &p, Quality::Standard, 512)
+    let variation = RenderRequest::preview(&proxy, &p, Quality::Standard, 512)
         .render()
         .unwrap();
     for q in [Quality::Standard, Quality::Draft, Quality::High] {
         let frame = context
             .render(RenderRequest::preview(&src, &p, q, 512))
             .unwrap();
-        assert_eq!(frame.palette, snapshot.palette);
+        assert_eq!(frame.palette, variation.palette);
         assert_eq!(frame.cover, (1837, 63));
         if q == Quality::Standard {
-            assert_eq!(frame.px, snapshot.px);
+            assert_eq!(frame.px, variation.px);
         }
     }
 }

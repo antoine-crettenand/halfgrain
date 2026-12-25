@@ -106,6 +106,54 @@ fn indexed_slider_cache_tracks_ink_edits_and_image_adjustments() {
 }
 
 #[test]
+fn warm_image_adjustments_match_fresh_pixels_and_automatic_inks() {
+    let source = source(97, 63);
+    for mode in [Mode::Tonal, Mode::Indexed, Mode::Rgb] {
+        let mut context = RenderContext::default();
+        let base = Params {
+            algorithm: Algorithm::Bayer4,
+            mode,
+            colours: 6,
+            ..Default::default()
+        };
+        let render = |ctx: &mut RenderContext, p: &Params| {
+            ctx.render(RenderRequest::preview(&source, p, Quality::Draft, 2048))
+                .unwrap()
+        };
+        let original = render(&mut context, &base);
+        for (hue, saturation, blur) in [
+            (0., -80., 0.),
+            (0., 0., 0.),
+            (120., 0., 0.),
+            (0., 0., 0.),
+            (0., 0., 80.),
+            (0., 0., 0.),
+        ] {
+            let p = Params {
+                hue,
+                saturation,
+                blur,
+                ..base.clone()
+            };
+            let warm = render(&mut context, &p);
+            let fresh = render(&mut RenderContext::default(), &p);
+            let changed = blur != 0. || (mode != Mode::Tonal && (hue != 0. || saturation != 0.));
+            assert!(warm.px == fresh.px, "{mode:?} {hue} {saturation} {blur}");
+            assert_eq!(warm.palette, fresh.palette);
+            assert_eq!(
+                warm.px != original.px,
+                changed,
+                "{mode:?} {hue} {saturation} {blur}"
+            );
+            if mode == Mode::Indexed {
+                assert!(warm.palette.is_some());
+                assert_eq!(warm.palette != original.palette, changed);
+            }
+        }
+    }
+}
+
+#[test]
 fn proxy_quality_changes_keep_the_expected_raster_and_alpha() {
     let src = source(3401, 73);
     let mut ctx = RenderContext::default();

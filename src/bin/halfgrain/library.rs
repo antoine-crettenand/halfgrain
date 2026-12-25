@@ -29,6 +29,12 @@ impl<T> DerefMut for Library<T> {
     }
 }
 
+impl<T> Library<T> {
+    pub(super) fn name_taken(&self, name: &str) -> bool {
+        self.entries.contains_key(name) || self.unread.contains_key(name)
+    }
+}
+
 impl<T: Serialize + DeserializeOwned> Library<T> {
     pub(super) fn read(text: &str) -> Self {
         let all: BTreeMap<String, Value> = serde_json::from_str(text).unwrap_or_default();
@@ -48,5 +54,19 @@ impl<T: Serialize + DeserializeOwned> Library<T> {
             all.insert(name.clone(), serde_json::to_value(entry)?);
         }
         serde_json::to_string(&all)
+    }
+}
+
+pub(super) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_owned();
+    }
+    let mut i = 2;
+    loop {
+        let name = format!("{base} {i}");
+        if !taken(&name) {
+            return name;
+        }
+        i += 1;
     }
 }

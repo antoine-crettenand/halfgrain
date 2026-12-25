@@ -208,7 +208,7 @@ pub(super) fn compose(
         height,
         masks,
         cmyk,
-        spot_inks: false,
+        spot_inks: 0,
         palette,
         cover: export.size,
         coverage: Vec::new(),

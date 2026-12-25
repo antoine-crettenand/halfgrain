@@ -4,7 +4,6 @@ use super::*;
 #[ignore = "requires FFmpeg and ffprobe"]
 fn trim_and_play_video() {
     use std::process::Command;
-    use std::time::{Duration, Instant};
     let dir = std::env::temp_dir().join(format!("hg-ui-movie-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("alternating.mp4");
@@ -32,19 +31,6 @@ fn trim_and_play_video() {
             .success()
     );
     let mut d = Desk::new();
-    let wait = |d: &mut Desk, done: &dyn Fn(&App) -> bool| {
-        let start = Instant::now();
-        while !done(&d.app) {
-            d.draw(vec![]);
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "{} {:?}",
-                d.app.status,
-                d.app.preview_error
-            );
-            std::thread::sleep(Duration::from_millis(4));
-        }
-    };
     let at = |d: &mut Desk, label: &str| {
         d.draw(vec![]);
         let labels = d.draw(vec![]);
@@ -61,7 +47,7 @@ fn trim_and_play_video() {
         d.press(pos, false);
     };
     d.app.worker.open(vec![path]);
-    wait(&mut d, &|a| !a.studio.imports.is_empty());
+    d.wait_for("probing the video", |a| !a.studio.imports.is_empty());
     let start = at(&mut d, "00:00:00.000");
     d.type_into(start, "2.2");
     d.key(Key::Enter);
@@ -69,8 +55,8 @@ fn trim_and_play_video() {
     d.type_into(end, "00:03.200");
     d.key(Key::Enter);
     click(&mut d, "Import");
-    wait(&mut d, &|a| {
-        a.studio.player.original.is_some() && !a.rendering
+    d.wait_for("rendering the imported video frame", |a| {
+        a.studio.player.original.is_some() && !a.preview.pending()
     });
     let timeline = d.app.doc().unwrap().book.timeline.clone();
     assert_eq!((timeline.fps, timeline.frames), (10, 10));
@@ -78,10 +64,10 @@ fn trim_and_play_video() {
     assert_eq!((clip.first, clip.end), (22, 32));
     let value = |a: &App| a.studio.player.original.as_ref().unwrap().0.rgb_at(0, 0)[0];
     assert!(value(&d.app) < 10.);
-    let texture = d.app.preview.as_ref().unwrap().0.id();
+    let texture = d.app.preview.frame().unwrap().texture.id();
     d.key(Key::Space);
-    wait(&mut d, &|a| value(a) > 240.);
-    assert_ne!(texture, d.app.preview.as_ref().unwrap().0.id());
+    d.wait_for("playing the next light frame", |a| value(a) > 240.);
+    assert_ne!(texture, d.app.preview.frame().unwrap().texture.id());
     d.key(Key::Space);
     d.settle();
     assert!(!d.app.studio.player.playing);
@@ -91,8 +77,36 @@ fn trim_and_play_video() {
     d.key(Key::ArrowRight);
     d.settle();
     assert!(value(&d.app) > 240.);
+    d.app.choose_palette(Some(
+        [[29, 73, 118], [220, 130, 68]].map(Swatch::new).to_vec(),
+    ));
+    d.app.refresh();
+    d.settle();
+    let key = d.app.capture_current().unwrap();
+    d.app.compare_variation(key);
+    d.wait_for("rendering the variation comparison", |a| {
+        a.doc().unwrap().book.reference.is_some()
+    });
+    assert_eq!(d.app.doc().unwrap().book.compare, Some(key));
+    let original = d.app.studio.player.original.as_ref().unwrap().1.id();
+    super::colour::open_palette_adjustments(&mut d, "Custom");
+    super::colour::rotate_palette_hue(&mut d);
+    d.open_controls("Cancel");
+    d.settle();
+    assert_eq!(d.app.doc().unwrap().book.compare, Some(key));
+    assert!(d.app.doc().unwrap().book.reference.is_some());
+    assert_eq!(
+        d.app.studio.player.original.as_ref().unwrap().1.id(),
+        original
+    );
+    d.key(Key::ArrowLeft);
+    d.settle();
+    assert!(d.app.doc().unwrap().book.compare.is_none());
+    assert!(d.app.doc().unwrap().book.reference.is_none());
+    d.key(Key::ArrowRight);
+    d.settle();
     click(&mut d, "Trim…");
-    wait(&mut d, &|a| !a.studio.imports.is_empty());
+    d.wait_for("probing the video", |a| !a.studio.imports.is_empty());
     at(&mut d, "00:00:02.200");
     at(&mut d, "00:00:03.200");
     click(&mut d, "Cancel");
@@ -138,13 +152,13 @@ fn trim_and_play_video() {
     assert!(d.app.studio.player.original.is_none());
     let id = d.app.doc().unwrap().id;
     d.app.worker.probe(clip.path.clone(), id);
-    wait(&mut d, &|a| !a.studio.imports.is_empty());
+    d.wait_for("probing the video", |a| !a.studio.imports.is_empty());
     let start = at(&mut d, "00:00:00.000");
     d.type_into(start, "3.7");
     d.key(Key::Enter);
     click(&mut d, "Import");
-    wait(&mut d, &|a| {
-        a.studio.player.original.is_some() && !a.rendering
+    d.wait_for("rendering the imported video frame", |a| {
+        a.studio.player.original.is_some() && !a.preview.pending()
     });
     assert_eq!(d.app.doc().unwrap().book.timeline.frames, 3);
     assert!(value(&d.app) > 240.);
@@ -199,6 +213,7 @@ fn timeline_toolbar_fits_and_settings_are_one_click_away() {
         }
         for name in [
             "Edit live",
+            "Capture",
             "Animate",
             "Set key",
             "Remove key",
@@ -361,23 +376,40 @@ fn timeline_navigation_pauses_and_clamps_without_changing_keys() {
 }
 
 #[test]
-fn snapshot_timeline_and_recovery() {
+fn adjusted_view_uses_the_live_image_during_variation_playback() {
     let mut desk = Desk::new();
-    desk.app.studio.show = true;
-    let click = |desk: &mut Desk, text: &str| {
-        let pos = desk
-            .draw(vec![])
-            .into_iter()
-            .find(|t| t.0 == text)
-            .unwrap()
-            .1
-            .center();
-        desk.press(pos, true);
-        desk.press(pos, false);
+    desk.app.studio.player.seek(0);
+    desk.app.store.active.params.invert = true;
+    let preview = |desk: &mut Desk, mode| {
+        desk.app.workspace.mode = mode;
+        desk.app.request_preview();
+        desk.requested_image()
     };
-    desk.draw(vec![]);
-    click(&mut desk, "+ Capture");
-    assert_eq!(desk.app.store.docs()[0].book.shots.len(), 1);
+    let adjusted = preview(&mut desk, Preview::Adjusted);
+    let live = preview(&mut desk, Preview::Dithered);
+    let (doc, _) = desk.app.store.editing().unwrap();
+    doc.book.timeline.transitions.keys.insert(
+        0,
+        halfgrain::project::Variation {
+            name: "Original".into(),
+            created: 0,
+            params: Params::default(),
+        },
+    );
+    let variation = preview(&mut desk, Preview::Dithered);
+    assert!(variation.pixels() != live.pixels());
+    assert!(preview(&mut desk, Preview::Adjusted).pixels() == adjusted.pixels());
+    assert!(preview(&mut desk, Preview::Dithered).pixels() == variation.pixels());
+}
+
+#[test]
+fn variation_timeline_and_recovery() {
+    let mut desk = Desk::new();
+    desk.app.select_pattern(Algorithm::Dots45);
+    panels::open_variations(&mut desk);
+    panels::click_style(&mut desk, "Capture");
+    panels::click_style(&mut desk, "Close");
+    assert_eq!(desk.app.store.docs()[0].book.variations.len(), 1);
     desk.app.studio.player.open = true;
     desk.app
         .store
@@ -391,7 +423,7 @@ fn snapshot_timeline_and_recovery() {
             halfgrain::motion::Property::Angle,
         ));
     desk.draw(vec![]);
-    click(&mut desk, "Set key");
+    click_control(&mut desk, "Set key");
     assert_eq!(
         desk.app.store.docs()[0].book.timeline.tracks[0].keys.len(),
         1
@@ -403,20 +435,20 @@ fn snapshot_timeline_and_recovery() {
             .is_empty()
     );
     desk.app.step_history(Step::Back);
-    assert!(desk.app.store.docs()[0].book.shots.is_empty());
+    assert!(desk.app.store.docs()[0].book.variations.is_empty());
     desk.app.step_history(Step::Forward);
     desk.app.step_history(Step::Forward);
     assert_eq!(
         desk.app.store.docs()[0].book.timeline.tracks[0].keys.len(),
         1
     );
-    assert_eq!(desk.app.store.docs()[0].book.shots.len(), 1);
+    assert_eq!(desk.app.store.docs()[0].book.variations.len(), 1);
     let book = &mut desk.app.store.editing().unwrap().0.book;
     book.path = Some("test.halfgrain".into());
     book.saved = Some(Default::default());
     let data: serde_json::Value = serde_json::from_str(&desk.app.recovery_data().unwrap()).unwrap();
     assert_eq!(
-        data["test.halfgrain"][0]["draft"]["snapshots"]
+        data["test.halfgrain"][0]["draft"]["variations"]
             .as_array()
             .unwrap()
             .len(),
@@ -425,7 +457,7 @@ fn snapshot_timeline_and_recovery() {
     assert!(data["test.halfgrain"][0]["draft"]["timeline"]["tracks"][0]["keys"]["0"].is_number());
 }
 #[test]
-fn lab_applies_generated_inks_and_timeline_adds_a_track() {
+fn timeline_adds_a_track_from_animate() {
     let mut d = Desk::new();
     let click = |d: &mut Desk, label: &str| {
         d.draw(vec![]);
@@ -439,10 +471,6 @@ fn lab_applies_generated_inks_and_timeline_adds_a_track() {
         d.press(at, true);
         d.press(at, false);
     };
-    d.app.lab.open = true;
-    click(&mut d, "Apply as indexed palette");
-    assert_eq!(d.app.store.active.params.palette.as_ref().unwrap().len(), 5);
-    d.app.lab.open = false;
     d.app.studio.player.open = true;
     d.app.workspace.hide_right = true;
     click(&mut d, "Animate");
@@ -527,24 +555,18 @@ fn timeline_drags_move_one_row_or_a_whole_column_atomically() {
 }
 
 #[test]
-fn footer_timeline_toggle_stays_accessible_when_open() {
+fn toolbar_timeline_toggle_stays_accessible_when_open() {
     let mut d = Desk::new();
     for size in [vec2(760., 480.), vec2(1380., 880.)] {
         d.draw_at(vec![], size);
         for open in [true, false] {
             let labels = d.draw_at(vec![], size);
-            let footer = |name: &str| {
-                labels
-                    .iter()
-                    .find(|(s, r)| s.starts_with(name) && r.center().y > size.y - 26.)
-                    .unwrap_or_else(|| panic!("missing {name} in footer: {labels:?}"))
-                    .1
-            };
-            let toggle = footer("Timeline");
-            let quality = footer("Preview:");
-            assert!(
-                toggle.left() >= 0. && toggle.right() < quality.left() && quality.right() < size.x
-            );
+            let mut toggles = labels.iter().filter(|(s, _)| s == "Timeline");
+            let toggle = toggles.next().unwrap().1;
+            assert!(toggle.top() < 40. && toggles.next().is_none());
+            assert!(labels.iter().any(|(s, r)| {
+                s.starts_with("Preview:") && r.center().y > size.y - 26. && r.right() < size.x
+            }));
             let pos = toggle.center();
             for pressed in [true, false] {
                 d.draw_at(
@@ -678,13 +700,8 @@ fn motion_browser_selects_and_inspector_only_adjusts() {
     for section in ["Pattern", "Colour", "Image"] {
         d.open_controls(section);
     }
-    let shown = |d: &mut Desk, label: &str| {
-        d.draw(vec![])
-            .iter()
-            .any(|(s, r)| s == label && r.left() > 1000.)
-    };
     assert_eq!(original.temporal.kind, MotionKind::ALL[0]);
-    assert!(!shown(&mut d, "Motion"));
+    assert!(!d.inspector_shows("Motion"));
     let choose = |d: &mut Desk, name: &str| {
         let at = d
             .draw(vec![])
@@ -701,37 +718,31 @@ fn motion_browser_selects_and_inspector_only_adjusts() {
     assert_eq!(d.app.store.active.params, original);
     choose(&mut d, "Drift");
     assert_eq!(d.app.store.active.params.temporal.kind, MotionKind::Drift);
-    let labels = d.draw(vec![]);
-    let right = |name: &str| {
-        labels
-            .iter()
-            .find(|(s, r)| s == name && r.left() > 1000.)
-            .unwrap()
-            .1
-    };
+    let labels = d.inspector_labels();
+    let right = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1;
     assert!(right("Image").bottom() < right("Motion").top());
     assert!(right("Drift").left() > right("Motion").right());
     assert!(right("Motion").bottom() < right("Effects").top());
-    assert!(shown(&mut d, "Drift"));
-    assert!(!shown(&mut d, "Type"));
-    assert!(shown(&mut d, "Speed"));
-    assert!(!shown(&mut d, "Scale"));
+    assert!(d.inspector_shows("Drift"));
+    assert!(!d.inspector_shows("Type"));
+    assert!(d.inspector_shows("Speed"));
+    assert!(!d.inspector_shows("Scale"));
     let advanced = d
-        .draw(vec![])
+        .inspector_labels()
         .into_iter()
-        .find(|(s, r)| s == "Advanced" && r.left() > 1000. && r.center().y < 500.)
+        .find(|(s, r)| s == "Advanced" && r.center().y < right("Effects").top())
         .unwrap()
         .1
         .center();
     d.press(advanced, true);
     d.press(advanced, false);
-    assert!(shown(&mut d, "Scale"));
-    assert!(shown(&mut d, "Angle"));
+    assert!(d.inspector_shows("Scale"));
+    assert!(d.inspector_shows("Angle"));
     choose(&mut d, "Drift");
     d.key(Key::ArrowRight);
     assert_eq!(d.app.studio.player.frame, 0);
     assert_eq!(d.app.store.active.params.temporal.kind, MotionKind::Ripple);
-    assert!(!shown(&mut d, "Angle"));
+    assert!(!d.inspector_shows("Angle"));
     assert_eq!(d.app.store.active.params.algorithm, original.algorithm);
     d.app.step_history(Step::Back);
     assert_eq!(d.app.store.active.params.temporal.kind, MotionKind::Drift);
@@ -740,14 +751,184 @@ fn motion_browser_selects_and_inspector_only_adjusts() {
     assert!(!d.draw(vec![]).iter().any(|(s, _)| s == "Motion"));
     assert_eq!(d.app.workspace.tab, Tab::Patterns);
     d.app.studio.player.open = true;
-    assert!(shown(&mut d, "Motion"));
-    assert!(shown(&mut d, "Speed"));
+    assert!(d.inspector_shows("Motion"));
+    assert!(d.inspector_shows("Speed"));
     assert_eq!(d.app.store.active.params.temporal, motion);
     choose(&mut d, "Motion");
     choose(&mut d, "Off");
-    assert!(!shown(&mut d, "Motion"));
-    assert!(!shown(&mut d, "Speed"));
+    assert!(!d.inspector_shows("Motion"));
+    assert!(!d.inspector_shows("Speed"));
     assert_eq!(d.app.store.active.params, original);
+}
+
+fn click_control(desk: &mut Desk, label: &str) {
+    let pos = desk
+        .draw(vec![])
+        .into_iter()
+        .find(|(s, _)| s == label)
+        .unwrap_or_else(|| panic!("Missing {label}"))
+        .1
+        .center();
+    desk.press(pos, true);
+    desk.press(pos, false);
+    desk.draw(vec![]);
+}
+
+#[test]
+fn capture_buttons_and_shortcut_agree_on_single_looks_and_blends() {
+    let mut d = Desk::new();
+    click_control(&mut d, "Timeline");
+    for frame in [0, 24] {
+        d.app.studio.player.seek(frame);
+        click_control(&mut d, "Capture");
+    }
+    let book = &mut d.app.store.editing().unwrap().0.book;
+    for (frame, entry) in [0, 24].into_iter().zip(&book.variations) {
+        book.timeline
+            .transitions
+            .keys
+            .insert(frame, entry.data.clone());
+    }
+    let shortcut = |d: &mut Desk| {
+        for pressed in [true, false] {
+            d.draw(vec![Event::Key {
+                key: Key::K,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }]);
+        }
+    };
+    d.app.studio.player.seek(12);
+    d.app.request_preview();
+    d.settle();
+    // The stored timestamps differ but neither endpoint has motion.
+    click_control(&mut d, "Capture");
+    shortcut(&mut d);
+    panels::open_variations(&mut d);
+    panels::click_style(&mut d, "Capture");
+    panels::click_style(&mut d, "Close");
+    let book = &mut d.app.store.editing().unwrap().0.book;
+    assert_eq!(book.variations.len(), 5);
+    for entry in &book.variations[2..] {
+        assert_eq!(entry.data.params, book.variations[2].data.params);
+    }
+    let last = &mut book.timeline.transitions.keys.get_mut(&24).unwrap().params;
+    last.invert = !last.invert;
+    d.app.request_preview();
+    d.settle();
+    click_control(&mut d, "Capture");
+    shortcut(&mut d);
+    panels::open_variations(&mut d);
+    panels::click_style(&mut d, "Capture");
+    assert_eq!(d.app.doc().unwrap().book.variations.len(), 5);
+}
+
+#[test]
+fn timeline_capture_keeps_motion_visible_and_preserves_the_playhead() {
+    use halfgrain::engine::temporal::MotionKind;
+    let mut d = Desk::new();
+    click_control(&mut d, "Timeline");
+    d.click_left("Motion");
+    d.click_left("Drift");
+    d.app.studio.player.seek(17);
+    d.app.request_preview();
+    d.settle();
+    let motion = d.app.store.active.params.temporal;
+    assert_eq!(motion.kind, MotionKind::Drift);
+    click_control(&mut d, "Capture");
+    assert!(d.app.timeline_visible());
+    assert_eq!(d.app.studio.player.frame, 17);
+    assert_eq!(d.app.workspace.tab, Tab::Motion);
+    let book = &d.app.doc().unwrap().book;
+    assert_eq!(book.variations[0].data.params.temporal, motion);
+    assert!(book.variations[0].data.params.time > 0.);
+    assert!(d.draw(vec![]).iter().any(|(s, _)| s == "Captured · Drift"));
+
+    d.click_left("Ripple");
+    click_control(&mut d, "Capture");
+    let book = &d.app.doc().unwrap().book;
+    assert_eq!(book.variations.len(), 2);
+    assert_eq!(book.variations[0].data.params.temporal, motion);
+    assert_eq!(
+        book.variations[1].data.params.temporal.kind,
+        MotionKind::Ripple
+    );
+    assert!(!book.timeline.has_variations());
+    panels::open_variations(&mut d);
+    let labels = d.draw(vec![]);
+    for kind in ["Drift", "Ripple"] {
+        assert!(
+            labels
+                .iter()
+                .any(|(s, rect)| { s == kind && (375.0..1005.0).contains(&rect.center().x) })
+        );
+    }
+    panels::click_style(&mut d, "Capture");
+    panels::click_style(&mut d, "Close");
+    assert!(d.app.timeline_visible());
+    assert_eq!(d.app.studio.player.frame, 17);
+    assert_eq!(d.app.workspace.tab, Tab::Motion);
+    assert_eq!(
+        d.app.doc().unwrap().book.variations[2]
+            .data
+            .params
+            .temporal
+            .kind,
+        MotionKind::Ripple
+    );
+}
+
+#[test]
+fn editing_motion_during_a_transition_captures_the_live_look_and_keeps_keys_intact() {
+    use halfgrain::engine::temporal::MotionKind;
+    let mut d = Desk::new();
+    click_control(&mut d, "Timeline");
+    d.click_left("Motion");
+    d.click_left("Drift");
+    click_control(&mut d, "Capture");
+    d.click_left("Ripple");
+    click_control(&mut d, "Capture");
+    let book = &mut d.app.store.editing().unwrap().0.book;
+    book.timeline
+        .transitions
+        .keys
+        .insert(0, book.variations[0].data.clone());
+    book.timeline
+        .transitions
+        .keys
+        .insert(20, book.variations[1].data.clone());
+    let keys = book.timeline.transitions.keys.clone();
+    d.app.studio.player.seek(10);
+    d.app.request_preview();
+    d.settle();
+    click_control(&mut d, "Capture");
+    assert_eq!(d.app.doc().unwrap().book.variations.len(), 2);
+    d.click_left("Roll");
+    assert!(!d.app.previewing_variations());
+    assert_eq!(d.app.studio.player.frame, 10);
+    click_control(&mut d, "Capture");
+    assert_eq!(
+        d.app.doc().unwrap().book.variations[2]
+            .data
+            .params
+            .temporal
+            .kind,
+        MotionKind::Roll
+    );
+
+    d.app.studio.player.seek(0);
+    d.app.request_preview();
+    d.settle();
+    click_control(&mut d, "Capture");
+    let book = &d.app.doc().unwrap().book;
+    assert_eq!(
+        book.variations[3].data.params.temporal.kind,
+        MotionKind::Drift
+    );
+    assert_eq!(book.timeline.transitions.keys, keys);
+    assert!(d.app.previewing_variations());
 }
 
 #[test]
@@ -779,6 +960,47 @@ fn frame_buttons_surround_play_pause() {
 }
 
 #[test]
+fn captured_recolour_survives_save_recovery_and_palette_replacement() {
+    use halfgrain::project::{Project, Session};
+    let mut d = Desk::new();
+    let path = std::env::temp_dir().join(format!("hg-recolour-{}.halfgrain", std::process::id()));
+    let inks = [0, 255].map(|v| Swatch::new([v; 3]));
+    d.app.choose_palette(Some(inks.to_vec()));
+    d.app.select_pattern(Algorithm::GridDiffusion);
+    let book = &mut d.app.store.editing().unwrap().0.book;
+    book.path = Some(path.clone());
+    book.timeline.palette.recolour = true;
+    book.timeline.palette.keys.insert(0, inks.to_vec());
+    book.timeline
+        .palette
+        .keys
+        .insert(4, inks.into_iter().rev().collect());
+    d.app.studio.player.open = true;
+    d.app.studio.player.seek(4);
+    d.app.capture_current().unwrap();
+    let captured = d.app.doc().unwrap().book.variations[0].data.params.clone();
+    assert_eq!(captured.recolour_reference, Some(vec![[0; 3], [255; 3]]));
+    assert_eq!(captured.palette.as_ref().unwrap()[0].print, [255; 3]);
+    let recovery: serde_json::Value =
+        serde_json::from_str(&d.app.recovery_data().unwrap()).unwrap();
+    let draft: Session =
+        serde_json::from_value(recovery[path.to_str().unwrap()][0]["draft"].clone()).unwrap();
+
+    d.app.save_project(SaveMode::Current);
+    d.wait_for("saving the timeline", |a| {
+        a.doc().unwrap().book.saving.is_none()
+    });
+    let saved = Project::open(&path, None).unwrap_or_else(|e| panic!("{e}: {}", d.app.status));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(saved.session.variations[0].params, captured);
+    assert_eq!(draft.variations[0].params, captured);
+    d.app.apply_look(captured);
+    d.app
+        .choose_palette(Some([200, 30].map(|v| Swatch::new([v; 3])).to_vec()));
+    assert!(d.app.store.active.params.recolour_reference.is_none());
+}
+
+#[test]
 fn save_includes_loop_toggled_in_the_same_frame() {
     let mut d = Desk::new();
     let path = std::env::temp_dir().join(format!("hg-loop-ui-{}.halfgrain", std::process::id()));
@@ -802,11 +1024,9 @@ fn save_includes_loop_toggled_in_the_same_frame() {
         },
     ]);
     assert!(d.app.doc().unwrap().book.timeline.looping());
-    let start = std::time::Instant::now();
-    while d.app.doc().unwrap().book.saving.is_some() {
-        d.draw(vec![]);
-        assert!(start.elapsed().as_secs() < 10);
-    }
+    d.wait_for("saving the timeline", |a| {
+        a.doc().unwrap().book.saving.is_none()
+    });
     let cc = eframe::CreationContext::_new_kittest(d.ctx.clone());
     d.app = App::new(&cc, vec![path.clone()]);
     d.settle();

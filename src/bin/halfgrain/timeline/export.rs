@@ -115,9 +115,19 @@ pub(super) fn window(
         shared::header(ui, "Render", name);
         ui.separator();
         let usable = format_controls(ui, timeline);
-        let mut first = timeline.sample(params, timeline.start_frame);
-        let mut summary = shared::resolution_controls(ui, source, &mut first, stretch);
-        params.output = first.output;
+        let mut first = timeline
+            .variation_frame(params, timeline.start_frame)
+            .and_then(|frame| frame.single_look())
+            .unwrap_or_else(|| timeline.sample(params, timeline.start_frame));
+        if timeline.has_variations() && !matches!(first.output, Output::Custom { .. }) {
+            first.output = Output::Source;
+        }
+        let previous = first.output;
+        let mut summary =
+            shared::resolution_controls(ui, source, &mut first, stretch, timeline.has_variations());
+        if first.output != previous {
+            params.output = first.output;
+        }
         if timeline.format.needs_movie_encoder()
             && let Ok(raster) = timeline.raster(source, params)
         {
@@ -152,7 +162,7 @@ pub(super) fn window(
             }
             save = shared::actions(
                 ui,
-                "Render…",
+                widgets::export_button(ui, "Render…"),
                 usable && summary.is_some(),
                 &mut player.render_open,
             );

@@ -73,7 +73,6 @@ fn animation_preview_benchmark() {
                             id: frame as u64,
                             source: src.clone(),
                             proxy: proxy.clone(),
-                            params,
                             quality,
                             video: video.then(|| VideoRequest {
                                 path: path.clone(),
@@ -81,14 +80,18 @@ fn animation_preview_benchmark() {
                                 frame,
                                 end: timeline.frames,
                             }),
-                            adjusted: false,
-                            image_drag: None,
-                            steady: Some(PlaybackFrame {
-                                document: 0,
-                                start: timeline.start_frame,
-                                frame,
-                                smoothing: smoothing / 100.,
-                            }),
+                            content: PreviewContent::Live {
+                                params: Box::new(params),
+                                adjusted: false,
+                                solo: None,
+                                image_drag: None,
+                                steady: Some(PlaybackFrame {
+                                    document: 0,
+                                    start: timeline.start_frame,
+                                    frame,
+                                    smoothing: smoothing / 100.,
+                                }),
+                            },
                         },
                         false,
                     );

@@ -1,6 +1,19 @@
 use super::*;
+use halfgrain::{inks, params::Rgb};
+
 const SAVED: &str = "My palettes";
 const TILE_HEIGHT: f32 = 65.;
+
+fn palette_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new().add_filter(
+        "Palette",
+        &["ase", "gpl", "pal", "hex", "txt", "json", "png"],
+    )
+}
+
+fn active_inks(inks: &[Swatch]) -> impl Iterator<Item = &Swatch> {
+    inks.iter().filter(|s| s.active())
+}
 
 fn paint_inks(
     pen: &egui::Painter,
@@ -8,10 +21,9 @@ fn paint_inks(
     inks: &[Swatch],
     r: &egui::Response,
 ) -> (usize, Option<[u8; 3]>) {
-    let visible = || inks.iter().filter(|s| !s.off && s.merged.is_none());
-    let count = visible().count();
+    let count = active_inks(inks).count();
     let mut hovered = None;
-    for (i, ink) in visible().enumerate() {
+    for (i, ink) in active_inks(inks).enumerate() {
         let x = |j: usize| strip.left() + strip.width() * j as f32 / count as f32;
         let spot = Rect::from_min_max(pos2(x(i), strip.top()), pos2(x(i + 1), strip.bottom()));
         let [red, green, blue] = ink.print;
@@ -85,19 +97,6 @@ fn palette_tile(
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn save_requested(ui: &mut Ui, input: &egui::Response, ready: bool, unique: bool) -> bool {
-    let save = ui
-        .add_enabled(ready && unique, egui::Button::new("Save"))
-        .on_disabled_hover_text(if ready {
-            "Enter a new palette name"
-        } else {
-            "Waiting for colours"
-        });
-    ready
-        && unique
-        && (save.clicked() || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
-}
-
 #[derive(Default)]
 pub(super) struct ImagePalette {
     doc: Option<u64>,
@@ -127,7 +126,7 @@ impl App {
         }
         if let Some(rx) = &tile.pending {
             if let Ok(inks) = rx.try_recv() {
-                if tile.request == Some(self.request) {
+                if tile.request == Some(self.preview.latest().id) {
                     tile.inks = inks;
                 }
                 tile.pending = None;
@@ -135,8 +134,8 @@ impl App {
                 return;
             }
         }
-        if tile.request == Some(self.request)
-            || self.rendering
+        if tile.request == Some(self.preview.latest().id)
+            || self.preview.pending()
             || self.dragging
             || self.studio.player.playing
         {
@@ -158,7 +157,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ui.ctx().clone();
         self.browser.image_palette.pending = Some(rx);
-        self.browser.image_palette.request = Some(self.request);
+        self.browser.image_palette.request = Some(self.preview.latest().id);
         rayon::spawn(move || {
             let inks =
                 halfgrain::engine::RenderContext::default().drag_palette(&source, &params, &params);
@@ -168,13 +167,76 @@ impl App {
         });
     }
 
-    fn saved_header(&mut self, ui: &mut Ui, auto: bool) -> (bool, Option<String>) {
+    fn palette_export_colours(&self) -> Result<Vec<Rgb>, &'static str> {
+        if self.store.active.params.mode != Mode::Indexed {
+            return Err("Select Indexed mode in Colour to export a palette.");
+        }
+        let inks = self
+            .current_palette()
+            .ok_or(if self.previewing_variations() {
+                "Choose Edit live to export the current palette."
+            } else {
+                "Waiting for the current palette."
+            })?;
+        let colours: Vec<_> = active_inks(inks).map(|s| s.print).collect();
+        if colours.is_empty() {
+            return Err("Enable an ink to export the palette.");
+        }
+        Ok(colours)
+    }
+
+    fn import_palette_file(&mut self, path: &std::path::Path) {
+        match inks::load(path) {
+            Ok(colours) => {
+                self.choose_palette(Some(colours.into_iter().map(Swatch::new).collect()))
+            }
+            Err(e) => self.status = format!("Could not import palette: {e}"),
+        }
+    }
+
+    fn palette_files(&mut self, ui: &mut Ui) {
+        let files = egui::Button::new(Icon::File.atom())
+            .min_size(vec2(24., 24.))
+            .frame_when_inactive(false);
+        egui::containers::menu::MenuButton::from_button(files)
+            .ui(ui, |ui| {
+                if ui
+                    .button("Import palette…")
+                    .on_hover_text("Apply a palette file in Indexed mode")
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(path) = palette_dialog().pick_file() {
+                        self.import_palette_file(&path);
+                    }
+                }
+                let colours = self.palette_export_colours();
+                let export = ui
+                    .add_enabled(colours.is_ok(), egui::Button::new("Export palette…"))
+                    .on_hover_text("Save the active print colours to a file");
+                let colours = match colours {
+                    Ok(colours) => colours,
+                    Err(reason) => {
+                        export.on_disabled_hover_text(reason);
+                        return;
+                    }
+                };
+                if export.clicked() {
+                    ui.close();
+                    if let Some(path) = palette_dialog().set_file_name("inks.ase").save_file() {
+                        self.status = inks::save(&path, &colours).map_or_else(
+                            |e| format!("Could not export palette: {e}"),
+                            |()| format!("Saved {}", path.display()),
+                        );
+                    }
+                }
+            })
+            .0
+            .on_hover_text("Import or export a palette");
+    }
+
+    fn saved_header(&mut self, ui: &mut Ui) -> (bool, Option<String>) {
         let indexed = self.store.active.params.mode == Mode::Indexed;
-        let library = &self.palettes.saved;
-        let active = indexed
-            && library
-                .iter()
-                .any(|(_, p)| Some(p) == self.store.active.params.palette.as_ref());
         let mut start = false;
         let open = ui
             .horizontal(|ui| {
@@ -194,7 +256,13 @@ impl App {
                         self.palettes.name = start.then(String::new);
                         reveal_group(ui, SAVED);
                     }
-                    heading_row(ui, SAVED, SAVED, library.len(), true, active)
+                    self.palette_files(ui);
+                    let library = &self.palettes.saved;
+                    let active = indexed
+                        && library
+                            .values()
+                            .any(|p| Some(p) == self.store.active.params.palette.as_ref());
+                    heading_row(ui, SAVED, library.len(), active)
                 })
                 .inner
             })
@@ -202,13 +270,13 @@ impl App {
         if !open || !indexed || ui.input(|i| i.key_pressed(Key::Escape)) {
             self.palettes.name = None;
         }
-        let Some(draft) = &mut self.palettes.name else {
+        let Some(mut draft) = self.palettes.name.take() else {
             return (open, None);
         };
         let mut saved = None;
         ui.horizontal(|ui| {
             let input = ui.add(
-                egui::TextEdit::singleline(draft)
+                egui::TextEdit::singleline(&mut draft)
                     .hint_text("Palette name")
                     .desired_width(ui.available_width() - 64.),
             );
@@ -216,24 +284,30 @@ impl App {
                 input.request_focus();
             }
             let name = draft.trim();
-            let inks = self
-                .store
-                .active
-                .params
-                .palette
-                .as_ref()
-                .or(self.extracted.as_ref())
-                .filter(|p| !p.is_empty() && !(auto && self.rendering));
-            let unique = !name.is_empty() && !self.palettes.saved.contains_key(name);
-            if save_requested(ui, &input, inks.is_some(), unique)
-                && let Some(inks) = inks
+            let inks = self.current_palette();
+            let disabled = if inks.is_none() {
+                Some("Waiting for colours")
+            } else if name.is_empty() {
+                Some("Enter a palette name")
+            } else if self.palettes.saved.name_taken(name) {
+                Some("This palette name is already in use")
+            } else {
+                None
+            };
+            let save = ui.add_enabled(disabled.is_none(), egui::Button::new("Save"));
+            if let Some(reason) = disabled {
+                save.on_disabled_hover_text(reason);
+            } else if let Some(inks) = inks
+                && (save.clicked()
+                    || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
             {
-                self.palettes.saved.insert(name.to_owned(), inks.clone());
+                let inks = inks.to_vec();
+                self.palettes.saved.insert(name.to_owned(), inks);
                 saved = Some(name.to_owned());
             }
         });
-        if saved.is_some() {
-            self.palettes.name = None;
+        if saved.is_none() {
+            self.palettes.name = Some(draft);
         }
         (open, saved)
     }
@@ -253,18 +327,18 @@ impl App {
             );
             ui.separator();
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                self.palette_collections(ui, auto, &image);
+                self.palette_collections(ui, &image);
             });
         });
     }
 
-    fn palette_collections(&mut self, ui: &mut Ui, auto: bool, image: &egui::Response) {
+    fn palette_collections(&mut self, ui: &mut Ui, image: &egui::Response) {
         let reveal = self.browser.reveal_palette.take();
         let bounds = ui.available_rect_before_wrap().union(image.rect);
         let list = widgets::panel_scroll()
             .id_salt("palette grid")
             .show(ui, |ui| {
-                let (open, saved) = self.saved_header(ui, auto);
+                let (open, saved) = self.saved_header(ui);
                 let current = self
                     .store
                     .active
@@ -364,14 +438,8 @@ impl<'a> PaletteGrid<'a> {
 
     fn collection(&mut self, ui: &mut Ui, group: &'a palettes::Collection) {
         let active = group.palettes.iter().any(|(_, p)| self.current == Some(p));
-        if !heading(
-            ui,
-            group.name,
-            group.name,
-            group.palettes.len(),
-            true,
-            active,
-        ) {
+        ui.separator();
+        if !heading_row(ui, group.name, group.palettes.len(), active) {
             return;
         }
         let entries = group
@@ -414,5 +482,56 @@ impl<'a> PaletteGrid<'a> {
             });
             self.rows.push(tiles);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_export_requires_ready_indexed_inks_and_keeps_print_order() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = App::new(&cc, vec![]);
+        let mut palette = [14, 72, 124, 230, 251].map(|v| Swatch::new([v; 3]));
+        palette[0].print = [20, 32, 90];
+        palette[1].off = true;
+        palette[2].merged = Some(3);
+        palette[4].print = palette[0].print;
+        let expected = [[20, 32, 90], [230; 3], [20, 32, 90]];
+        app.store.active.params.mode = Mode::Tonal;
+        app.store.active.params.palette = Some(palette.to_vec());
+        assert!(app.palette_export_colours().is_err());
+        app.store.active.params.mode = Mode::Indexed;
+        app.preview.begin(false, None, false);
+        assert_eq!(app.palette_export_colours().unwrap(), expected);
+
+        app.extracted = app.store.active.params.palette.take();
+        assert!(app.palette_export_colours().is_err());
+        app.preview.invalidate();
+        assert_eq!(app.palette_export_colours().unwrap(), expected);
+        for ink in app.extracted.as_mut().unwrap() {
+            ink.off = true;
+        }
+        assert!(app.palette_export_colours().is_err());
+    }
+
+    #[test]
+    fn import_applies_a_custom_palette_and_leaves_it_intact_on_failure() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = App::new(&cc, vec![]);
+        app.store.active.params.mode = Mode::Tonal;
+        let path = std::env::temp_dir().join(format!("hg-browser-{}.ase", std::process::id()));
+        let colours = [[4, 8, 24], [245, 128, 80], [250; 3]];
+        inks::save(&path, &colours).unwrap();
+        app.import_palette_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(app.store.active.params.mode, Mode::Indexed);
+        assert_eq!(app.palette_export_colours().unwrap(), colours);
+
+        let before = app.store.active.params.clone();
+        app.import_palette_file(&path);
+        assert!(app.status.contains("Could not import palette"));
+        assert_eq!(app.store.active.params, before);
     }
 }

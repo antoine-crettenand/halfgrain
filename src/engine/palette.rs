@@ -262,17 +262,14 @@ impl Params {
 }
 
 pub fn extract_palette(src: &Source, params: &Params, n: usize) -> Vec<Rgb> {
-    Clusters::new(&adjust(src, params)).palette(n, &[])
+    let params = params.clone().sanitised();
+    Clusters::new(&adjust(src, &params.adjustments())).palette(n, &[])
 }
 
 /// Full palette indices for the dark and light marks. An unavailable assignment
 /// falls back to matching black and white against the original swatch colours.
 pub fn indexed_pair(swatches: &[Swatch], assigned: Option<[usize; 2]>) -> Option<[usize; 2]> {
-    let available = |i: usize| {
-        swatches
-            .get(i)
-            .is_some_and(|s| !s.off && s.merged.is_none())
-    };
+    let available = |i: usize| swatches.get(i).is_some_and(Swatch::active);
     if let Some([dark, light]) = assigned
         && dark != light
         && available(dark)
@@ -296,13 +293,13 @@ pub fn indexed_pair(swatches: &[Swatch], assigned: Option<[usize; 2]>) -> Option
     ])
 }
 
-pub(super) struct PaletteMatcher(Vec<[f64; 3]>);
+pub(super) struct PaletteMatcher {
+    pub(super) colours: Vec<[f64; 3]>,
+}
+
 impl PaletteMatcher {
-    pub(super) fn new(pal: &[[f64; 3]]) -> Self {
-        Self(pal.to_vec())
-    }
     pub(super) fn get(&self, c: [f64; 3]) -> usize {
-        Self::nearest(c, self.0.iter().copied().enumerate()).unwrap_or(0)
+        Self::nearest(c, self.colours.iter().copied().enumerate()).unwrap_or(0)
     }
     fn nearest(c: [f64; 3], candidates: impl Iterator<Item = (usize, [f64; 3])>) -> Option<usize> {
         let c = c.map(|v| v.clamp(0., 255.));
@@ -340,7 +337,7 @@ impl PaletteMatcher {
     pub(super) fn pair(&self, c: [f64; 3], strength: f64) -> InkPair {
         let c = c.map(|v| v.clamp(0., 255.));
         let nearest = self.get(c);
-        let a = self.0[nearest];
+        let a = self.colours[nearest];
         if strength == 0. || a == c {
             return InkPair {
                 light: nearest,
@@ -355,7 +352,7 @@ impl PaletteMatcher {
         };
         let mut best = dot(delta, delta);
         let (mut other, mut fraction) = (nearest, 0.);
-        for (i, b) in self.0.iter().enumerate() {
+        for (i, b) in self.colours.iter().enumerate() {
             if i == nearest {
                 continue;
             }
@@ -374,7 +371,7 @@ impl PaletteMatcher {
             }
         }
         let weight = fraction * strength;
-        let b = self.0[other];
+        let b = self.colours[other];
         let luminance = |[r, g, b]: [f64; 3]| super::lum(r, g, b);
         let reverse = luminance(a) > luminance(b) || (luminance(a) == luminance(b) && a > b);
         if reverse {
@@ -471,7 +468,7 @@ mod tests {
             mode: Mode::Rgb,
             ..Params::default()
         };
-        let clusters = Clusters::new(&adjust(&pic.source, &p));
+        let clusters = Clusters::new(&adjust(&pic.source, &p.adjustments()));
         let mut last = clusters.palette(2, &[]);
         for n in 3..=64 {
             let next = clusters.palette(n, &[]);
@@ -490,8 +487,8 @@ mod tests {
             colours: 8,
             ..Params::default()
         };
-        let small = Clusters::new(&adjust(&pic.source.proxy_to(128), &p));
-        let full = Clusters::new(&adjust(&pic.source, &p));
+        let small = Clusters::new(&adjust(&pic.source.proxy_to(128), &p.adjustments()));
+        let full = Clusters::new(&adjust(&pic.source, &p.adjustments()));
         let ink = small.swatches(&p)[2].source;
         p.disabled_inks.push(ink);
         for count in [8, 12, 2] {
@@ -514,7 +511,7 @@ mod tests {
             mode: Mode::Rgb,
             ..Params::default()
         };
-        let clusters = Clusters::new(&adjust(&pic.source, &p));
+        let clusters = Clusters::new(&adjust(&pic.source, &p.adjustments()));
         let plain = clusters.palette(8, &[]);
         assert_eq!(clusters.palette(8, &[plain[2], plain[5]]), plain);
         let brand = [1, 2, 250];

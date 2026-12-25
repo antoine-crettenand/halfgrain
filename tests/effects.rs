@@ -1,5 +1,5 @@
 use halfgrain::engine::effects::{Effect, EffectKind};
-use halfgrain::engine::{RenderRequest, Source};
+use halfgrain::engine::{RenderContext, RenderRequest, Source, extract_palette};
 use halfgrain::params::*;
 use std::collections::HashSet;
 
@@ -56,13 +56,16 @@ fn moving_glitches_keep_the_inks() {
 }
 
 #[test]
-fn every_effect_repeats_and_off_is_off() {
+fn each_supported_effect_stage_is_visible_repeatable_and_bypassable() {
     let src = picture();
     let plain = RenderRequest::production(&src, &base(), Output::Source)
         .render()
         .unwrap();
     for kind in EffectKind::ALL {
         for before in [true, false] {
+            if before && kind.after_only() {
+                continue;
+            }
             let mut e = Effect::new(kind);
             e.before = before;
             let p = Params {
@@ -75,6 +78,7 @@ fn every_effect_repeats_and_off_is_off() {
             let b = RenderRequest::production(&src, &p, Output::Source)
                 .render()
                 .unwrap();
+            assert!(a.px != plain.px, "{kind:?} before={before} had no effect");
             assert_eq!(a.px, b.px, "{kind:?} before={before} is not repeatable");
             e.on = false;
             let off = Params {
@@ -87,6 +91,48 @@ fn every_effect_repeats_and_off_is_off() {
             assert_eq!(c.px, plain.px, "{kind:?} changed the picture while off");
         }
     }
+}
+
+#[test]
+fn post_only_effects_are_corrected_before_rendering() {
+    let src = picture();
+    for kind in [
+        EffectKind::Phosphor,
+        EffectKind::Separation,
+        EffectKind::Erosion,
+    ] {
+        let mut p = base();
+        p.effects.push(Effect::new(kind));
+        let render = |params: &Params| {
+            RenderRequest::production(&src, params, Output::Source)
+                .render()
+                .unwrap()
+                .px
+        };
+        let expected = render(&p);
+        p.effects[0].before = true;
+        assert!(render(&p) == expected, "{kind:?}");
+        assert!(!p.sanitised().effects[0].before);
+    }
+}
+
+#[test]
+fn palette_sampling_clamps_zero_scanline_spacing_before_dithering() {
+    let src = std::sync::Arc::new(picture());
+    let sample = |size| {
+        let p = Params {
+            mode: Mode::Indexed,
+            effects: vec![Effect {
+                before: true,
+                size,
+                ..Effect::new(EffectKind::Crt)
+            }],
+            ..Default::default()
+        };
+        let inks = RenderContext::default().drag_palette(&src, &p, &p);
+        (inks, extract_palette(&src, &p, 4))
+    };
+    assert_eq!(sample(0.), sample(2.));
 }
 
 #[test]

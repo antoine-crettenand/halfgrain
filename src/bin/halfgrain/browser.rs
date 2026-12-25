@@ -79,28 +79,9 @@ fn grid_arrow(ui: &Ui, rect: Rect, focused: bool) -> Option<Key> {
     .find(|&key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)))
 }
 
-pub(super) fn heading(
-    ui: &mut Ui,
-    key: &str,
-    title: &str,
-    count: usize,
-    default: bool,
-    active: bool,
-) -> bool {
-    ui.separator();
-    heading_row(ui, key, title, count, default, active)
-}
-
-fn heading_row(
-    ui: &mut Ui,
-    key: &str,
-    title: &str,
-    count: usize,
-    default: bool,
-    active: bool,
-) -> bool {
-    let id = egui::Id::unique(("fold", key));
-    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, default));
+fn heading_row(ui: &mut Ui, title: &str, count: usize, active: bool) -> bool {
+    let id = egui::Id::unique(("fold", title));
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, true));
     let (_, r) = ui.allocate_exact_size(
         vec2(ui.available_width(), design::CONTROL_HEIGHT),
         Sense::click(),

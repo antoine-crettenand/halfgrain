@@ -51,7 +51,8 @@ func decode(_ args: [String]) throws {
     let context = CIContext(options: [.cacheIntermediates: false, .outputPremultiplied: false])
     let space = CGColorSpace(name: CGColorSpace.sRGB)!
     let canvas = CGRect(x: 0, y: 0, width: width, height: height)
-    var bytes = Data(count: width * height * 4)
+    let poster = args[1] == "poster"
+    var bytes = poster ? Data() : Data(count: width * height * 4)
     var current: CMSampleBuffer?
     var next = output.copyNextSampleBuffer()
     for index in 0..<count {
@@ -74,7 +75,7 @@ func decode(_ args: [String]) throws {
                 .concatenating(CGAffineTransform(scaleX: scale, y: scale))
                 .concatenating(CGAffineTransform(translationX: canvas.midX, y: canvas.midY))
             let image = oriented.transformed(by: fit).cropped(to: canvas)
-            if args[1] == "poster" {
+            if poster {
                 guard let data = context.pngRepresentation(of: image, format: .RGBA8, colorSpace: space)
                 else { throw Failure("Cannot create poster") }
                 try FileHandle.standardOutput.write(contentsOf: data)

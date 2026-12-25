@@ -370,6 +370,56 @@ fn coverage_counts_visible_ink() {
     assert!((c.iter().map(|c| c.share).sum::<f64>() - 1.).abs() < 1e-9);
 }
 
+#[test]
+fn rgb_line_warp_coverage_preserves_every_colour_and_weights_alpha() {
+    use halfgrain::engine::{Quality, coverage};
+    use std::sync::Arc;
+
+    // One black band, then the same 1,023 inks at two different opacities.
+    // With no displacement, Line warp draws one sampled row in every four.
+    let (w, h) = (1024, 192);
+    let pixels: Vec<_> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let alpha = if x == 0 {
+                0
+            } else if (64..128).contains(&y) {
+                128
+            } else {
+                255
+            };
+            if y < 64 {
+                [0, 0, 0, alpha]
+            } else {
+                [x as u8, (x >> 8) as u8, 17, alpha]
+            }
+        })
+        .collect();
+    let src = Arc::new(Source::new(w, h, w, h, &pixels));
+    let p = Params {
+        mode: Mode::Rgb,
+        algorithm: Algorithm::LineWarp,
+        depth: 0.,
+        ..Default::default()
+    };
+    let preview = RenderRequest::preview(&src, &p, Quality::Standard, 2048)
+        .render()
+        .unwrap();
+    let counts = &preview.coverage;
+    assert_eq!(counts.len(), w);
+    assert_eq!(counts[0].ink, [0; 3]);
+    let total = 64. * (255. + 128. + 255.);
+    assert_eq!(counts[0].share, (64. * 255. + 48. * (128. + 255.)) / total);
+    let share = 16. * (128. + 255.) / (total * (w - 1) as f64);
+    let mut inks: Vec<_> = (1..w).map(|x| [x as u8, (x >> 8) as u8, 17]).collect();
+    let luma = |[r, g, b]: Rgb| 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+    inks.sort_by(|a, b| luma(*a).total_cmp(&luma(*b)).then(a.cmp(b)));
+    for (count, ink) in counts[1..].iter().zip(inks) {
+        assert_eq!((count.ink, count.share, count.plate), (ink, share, None));
+    }
+    assert_eq!(coverage(&preview), *counts);
+}
+
 fn shaped(algorithm: Algorithm, edit: impl Fn(&mut Shape)) -> Params {
     let mut p = Params {
         algorithm,
@@ -442,6 +492,63 @@ fn ripple_rings_follow_their_centre() {
             let at = |x: usize, y: usize| f.px[y * 200 + x] & 0xffffff;
             assert_eq!(at(60 + d, 120 + e), at(59 - d, 119 - e));
         }
+    }
+}
+
+#[test]
+fn grain_touch_clusters_without_changing_density_or_flickering() {
+    let flat = |tone: u8, cluster: f64, time: f64| {
+        let rgba = [tone, tone, tone, 255].repeat(256 * 256);
+        let src = Source::new(256, 256, 256, 256, &rgba);
+        let mut p = Params {
+            algorithm: Algorithm::GrainTouch,
+            size: 2.,
+            time,
+            ..Default::default()
+        };
+        p.shape.cluster = cluster;
+        let frame = RenderRequest::production(&src, &p, Output::Auto)
+            .render()
+            .unwrap();
+        let ink: Vec<_> = frame.px.iter().map(|&v| v == 0xff000000).collect();
+        let density = ink.iter().filter(|&&v| v).count() as f64 / ink.len() as f64;
+        assert!((density - (1. - f64::from(tone) / 255.)).abs() < 0.001);
+        ink
+    };
+    let fine = flat(128, 0., 0.);
+    let coarse = flat(128, 100., 0.);
+    let changes = |px: &[bool]| px.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    assert!(changes(&coarse) < changes(&fine));
+    assert!(coarse == flat(128, 100., 1.5));
+    let pale = flat(218, 100., 0.);
+    assert!(pale.iter().zip(coarse).all(|(&a, b)| !a || b));
+}
+
+#[test]
+fn grain_touch_uses_independent_grain_for_each_overprint_plate() {
+    let src = Source::new(160, 160, 160, 160, &[128, 128, 128, 255].repeat(160 * 160));
+    let grain = Params {
+        algorithm: Algorithm::GrainTouch,
+        ..Default::default()
+    };
+    let mut p = Params {
+        mode: Mode::Overprint,
+        ..grain.clone()
+    };
+    assert!(p.add_ink() && p.add_ink());
+    for i in 1..4 {
+        p.set_pattern_for(i, false, &grain);
+    }
+    let masks = RenderRequest::production(&src, &p, Output::Source)
+        .render()
+        .unwrap()
+        .masks
+        .unwrap();
+    // At half tone the sixteen possible overlaps should be equally likely.
+    for mask in 0..16 {
+        let count = masks.iter().filter(|m| **m == mask).count();
+        let fraction = count as f64 / masks.len() as f64;
+        assert!((fraction - 1. / 16.).abs() < 0.02, "{mask}: {fraction}");
     }
 }
 

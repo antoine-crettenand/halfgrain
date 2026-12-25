@@ -76,7 +76,10 @@ impl App {
             self.browser.reveal_motion = true;
         }
         if let Some(kind) = choice {
-            self.store.active.params.temporal.kind = kind;
+            self.set_motion(halfgrain::engine::temporal::Temporal {
+                kind,
+                ..self.store.active.params.temporal
+            });
             reveal_group(ui, "motion");
         }
     }

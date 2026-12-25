@@ -7,6 +7,9 @@ use std::io::{BufRead, BufWriter, Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod print;
+pub use print::PrintOptions;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct Picture {
@@ -303,8 +306,19 @@ fn index_colours(values: impl Iterator<Item = u32>) -> Option<(Vec<u32>, HashMap
 
 pub enum ExportKind {
     Image(PathBuf),
-    Vector { path: PathBuf, black: bool },
-    Layers { dir: PathBuf, stem: String },
+    Vector {
+        path: PathBuf,
+        black: bool,
+    },
+    Layers {
+        dir: PathBuf,
+        stem: String,
+    },
+    Print {
+        dir: PathBuf,
+        stem: String,
+        options: PrintOptions,
+    },
 }
 
 pub fn export_batch(
@@ -329,6 +343,9 @@ pub fn export_batch(
             ExportKind::Image(path) => pending.push(stage_image(src, p, path)?),
             ExportKind::Vector { path, black } => pending.push(stage_svg(src, p, path, *black)?),
             ExportKind::Layers { dir, stem } => pending.extend(stage_layers(src, p, dir, stem)?),
+            ExportKind::Print { dir, stem, options } => {
+                pending.extend(print::stage_plates(src, p, dir, stem, options)?)
+            }
         }
     }
     publish(pending)
@@ -382,7 +399,7 @@ impl Layer<'_> {
     }
 }
 
-fn ink_layers(f: &RenderedFrame) -> Result<Vec<(String, Layer<'_>)>> {
+fn ink_layers<'a>(f: &'a RenderedFrame, p: &Params) -> Result<Vec<(String, Layer<'a>)>> {
     if let (Some(masks), Some(mixes)) = (&f.masks, &f.cmyk) {
         return Ok(f
             .plate_labels()
@@ -406,7 +423,14 @@ fn ink_layers(f: &RenderedFrame) -> Result<Vec<(String, Layer<'_>)>> {
         }
         *counts.entry(v & 0xffffff).or_insert(0usize) += 1;
         if counts.len() > 64 {
-            return Err("Over 64 colours. Reduce steps per channel.".into());
+            let help = if p.has_continuous_rgb() {
+                "Switch to Indexed to limit the colours."
+            } else if p.uses_rgb_steps() {
+                "Set Steps per channel to 4 or fewer."
+            } else {
+                "Reduce the number of enabled inks."
+            };
+            return Err(format!("Ink layers support up to 64 colours. {help}").into());
         }
     }
     let mut all: Vec<_> = counts.into_iter().collect();
@@ -417,14 +441,19 @@ fn ink_layers(f: &RenderedFrame) -> Result<Vec<(String, Layer<'_>)>> {
         .collect())
 }
 
-fn stage_layers(src: &Source, p: &Params, dir: &Path, stem: &str) -> Result<Vec<Pending>> {
+fn validate_stem(stem: &str) -> Result<()> {
     if Path::new(stem).file_name().and_then(|s| s.to_str()) != Some(stem) {
         return Err("Expected a filename stem".into());
     }
+    Ok(())
+}
+
+fn stage_layers(src: &Source, p: &Params, dir: &Path, stem: &str) -> Result<Vec<Pending>> {
+    validate_stem(stem)?;
     let f = RenderRequest::production(src, p, p.output)
         .clean()
         .render()?;
-    let layers = ink_layers(&f)?;
+    let layers = ink_layers(&f, p)?;
     fs::create_dir_all(dir)?;
     let paths: Vec<_> = layers
         .iter()
@@ -466,6 +495,70 @@ pub fn stem(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_pass_ink_limit_suggests_only_controls_that_can_limit_the_result() {
+        use crate::params::{Algorithm, Mode};
+        let (w, h) = (256, 64);
+        let bytes: Vec<_> = (0..w * h)
+            .flat_map(|i| [i as u8, (i / w * 4) as u8, (i * 13) as u8, 255])
+            .collect();
+        let source = Arc::new(Source::new(w, h, w, h, &bytes));
+        let dir = std::env::temp_dir().join(format!("hg-ink-limit-{}", std::process::id()));
+        let export_error = |p: Params| {
+            let layers = ExportKind::Layers {
+                dir: dir.clone(),
+                stem: "print".into(),
+            };
+            let error = export_batch(&[(source.clone(), layers, p)], |_| {}).unwrap_err();
+            assert!(!dir.exists());
+            error.to_string()
+        };
+        let mut p = Params {
+            mode: Mode::Rgb,
+            levels: 6,
+            depth: 0.,
+            ..Default::default()
+        };
+        assert!(
+            export_error(p.clone())
+                .to_lowercase()
+                .contains("steps per channel")
+        );
+        for algorithm in [Algorithm::LineWarp, Algorithm::BeamModulation] {
+            p.algorithm = algorithm;
+            let draw = |p: &Params| {
+                RenderRequest::production(&source, p, p.output)
+                    .render()
+                    .unwrap()
+                    .px
+            };
+            let first = draw(&p);
+            p.levels = 2;
+            p.spread = 0.;
+            assert!(
+                draw(&p) == first,
+                "{algorithm:?} must preserve continuous RGB"
+            );
+            let message = export_error(p.clone());
+            assert!(
+                message.contains("64") && message.contains("Indexed"),
+                "{message}"
+            );
+            assert!(!message.to_lowercase().contains("steps"));
+            p.mode = Mode::Indexed;
+            let indexed = RenderRequest::production(&source, &p, p.output)
+                .clean()
+                .render()
+                .unwrap();
+            assert!(ink_layers(&indexed, &p).unwrap().len() <= p.colours);
+            p.mode = Mode::Rgb;
+            p.levels = 6;
+            p.spread = 80.;
+        }
+        p.split.enabled = true;
+        assert!(export_error(p).contains("Indexed"));
+    }
 
     #[test]
     fn movie_staging_cleans_up_on_failure_and_preserves_newer_files() {

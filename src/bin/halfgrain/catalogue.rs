@@ -89,6 +89,7 @@ pub(super) const TILES: &[Tile] = catalogue! {
     "Grain" {
         "Blue noise", "Method" => [BlueNoise, Stochastic];
         "Static", "" => [Static];
+        "Grain Touch", "" => [GrainTouch];
         "Xerox", "Process" => [Xerox, XeroxGrain];
     }
     "Engraving" {
@@ -131,7 +132,7 @@ mod tests {
     fn every_algorithm_has_one_reachable_tile() {
         let mut seen = HashSet::new();
         let mut sections = HashSet::new();
-        assert_eq!(TILES.len(), 40);
+        assert_eq!(TILES.len(), 41);
         for section in TILES.chunk_by(|a, b| a.section == b.section) {
             assert!(sections.insert(section[0].section));
             for tile in section {

@@ -80,13 +80,8 @@ fn nearest(
     forward: bool,
 ) -> (u32, [f64; 4]) {
     let mut err = [0f64; 4];
-    if let System::Palette {
-        match_to,
-        print,
-        lut,
-        ..
-    } = sys
-    {
+    if let System::Palette { print, lut, .. } = sys {
+        let match_to = &lut.colours;
         let c = [v[0], v[1], v[2]].map(|v| v.clamp(-60.0, 315.0));
         let q = c.map(|v| v + push * 0.5);
         let mut k = lut.get(q);
@@ -144,7 +139,8 @@ impl<'a> Recall<'a> {
                 255.0 / (nodes.len() - 1).max(1) as f64
             }
             System::Cmyk { .. } => 255.0,
-            System::Palette { match_to, .. } => {
+            System::Palette { lut, .. } => {
+                let match_to = &lut.colours;
                 let near: Vec<f64> = match_to
                     .iter()
                     .enumerate()

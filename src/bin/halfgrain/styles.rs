@@ -3,7 +3,11 @@ use halfgrain::engine::{RenderedFrame, effects::ink_choices};
 use halfgrain::params::Rgb;
 use std::sync::{OnceLock, Weak};
 
+mod actions;
+mod grid;
 mod presets;
+use actions::{Action, Prompt};
+use halfgrain::engine::temporal::MotionKind;
 use presets::PRESETS;
 
 const COLUMNS: usize = 3;
@@ -12,6 +16,18 @@ const GRID_WIDTH: f32 =
     TILE_WIDTH * COLUMNS as f32 + design::GRID_GAP * (COLUMNS - 1) as f32 + design::EMPHASIS * 2.;
 
 impl App {
+    pub(crate) fn apply_look(&mut self, params: Params) {
+        self.patterns.solo = None;
+        let preview = self.studio.player.edit_live();
+        if let Some((doc, _)) = self.store.editing() {
+            doc.book.end_comparison(&mut self.workspace.mode);
+        }
+        let changed = self.apply(params);
+        if preview && !changed {
+            self.request_preview();
+        }
+    }
+
     fn style_files(&mut self, ui: &mut Ui, open: &mut bool) {
         ui.menu_button("JSON…", |ui| {
             if ui.button("Load JSON…").clicked()
@@ -21,7 +37,7 @@ impl App {
             {
                 match files::load_params(&f) {
                     Ok(p) => {
-                        self.apply(p);
+                        self.apply_look(p);
                         *open = false;
                     }
                     Err(e) => self.status = format!("Could not read those settings: {e}"),
@@ -107,7 +123,7 @@ fn style_colours(p: &Params, frame: Option<&RenderedFrame>) -> Vec<Rgb> {
             .or(p.palette.as_deref())
             .unwrap_or_default()
             .iter()
-            .filter(|s| !s.off && s.merged.is_none())
+            .filter(|s| s.active())
             .map(|s| s.print)
             .collect(),
         Mode::Cmyk | Mode::Rgb => {
@@ -175,7 +191,14 @@ struct StylePreview {
 }
 
 impl StylePreview {
-    fn tile(&self, ui: &mut Ui, name: &str, selected: bool, height: f32) -> egui::Response {
+    fn tile(
+        &self,
+        ui: &mut Ui,
+        name: &str,
+        selected: bool,
+        height: f32,
+        motion: MotionKind,
+    ) -> egui::Response {
         let chip_width = self.colours.len().min(MAX_CHIPS) as f32 * CHIP_STEP;
         let response = widgets::image_tile(
             ui,
@@ -186,6 +209,19 @@ impl StylePreview {
             chip_width + design::GAP,
         );
         ink_strip(ui, response.rect, &self.colours);
+        if motion != MotionKind::Off {
+            let pen = ui.painter();
+            let text = pen.layout_no_wrap(
+                motion.label().into(),
+                egui::FontId::proportional(design::CAPTION),
+                Color32::WHITE,
+            );
+            let pos = response.rect.left_bottom()
+                - vec2(-7., widgets::TILE_LABEL_HEIGHT + text.size().y + 5.);
+            let chip = Rect::from_min_size(pos, text.size()).expand2(vec2(4., 2.));
+            pen.rect_filled(chip, design::CHIP, Color32::from_black_alpha(192));
+            pen.galley(pos, text, Color32::WHITE);
+        }
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
@@ -204,39 +240,83 @@ impl StylePreview {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Hash, Default)]
+pub(super) enum Collection {
+    #[default]
+    Presets,
+    Saved,
+    Variations,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(super) enum Item {
+    Preset(usize),
+    Saved(String),
+    Variation(u64),
+}
+
+impl Item {
+    fn collection(&self) -> Collection {
+        match self {
+            Self::Preset(_) => Collection::Presets,
+            Self::Saved(_) => Collection::Saved,
+            Self::Variation(_) => Collection::Variations,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Styles {
-    saved: bool,
-    selected: Option<String>,
+    collection: Collection,
+    selected: Option<Item>,
     name: String,
-    removing: bool,
+    prompt: Option<Prompt>,
+    focus_name: bool,
     reveal: bool,
     token: Arc<()>,
     source: Arc<OnceLock<Arc<Source>>>,
-    previews: HashMap<String, StylePreview>,
+    previews: HashMap<Item, StylePreview>,
     document: Option<u64>,
 }
 
 impl Styles {
     pub(super) fn new(app: &App) -> Self {
         Self {
-            saved: !app.saved_settings.is_empty(),
+            collection: app
+                .workspace
+                .library_tab
+                .unwrap_or(if app.saved_settings.is_empty() {
+                    Collection::Presets
+                } else {
+                    Collection::Saved
+                }),
             document: app.doc().map(|d| d.id),
             ..Default::default()
         }
+    }
+
+    pub(super) fn is_variations(&self) -> bool {
+        self.collection == Collection::Variations
+    }
+
+    fn select(&mut self, item: Item, reveal: bool) {
+        self.collection = item.collection();
+        self.selected = Some(item);
+        self.prompt = None;
+        self.reveal = reveal;
     }
 
     pub(super) fn receive(
         &mut self,
         ctx: &egui::Context,
         token: Weak<()>,
-        name: String,
+        item: Item,
         image: egui::ColorImage,
         colours: Vec<Rgb>,
     ) {
         if token.ptr_eq(&Arc::downgrade(&self.token)) {
             self.previews.insert(
-                name,
+                item,
                 StylePreview {
                     colours,
                     texture: Some(ctx.load_texture(
@@ -252,197 +332,99 @@ impl Styles {
         }
     }
 
-    fn params(&self, app: &App, name: &str) -> Option<Params> {
-        if self.saved {
-            return app.saved_settings.get(name).cloned().map(Params::sanitised);
-        }
-        let mut params = PRESETS.iter().find(|p| p.name == name)?.params.clone();
-        params.output = app.store.active.params.output;
-        Some(params)
-    }
-
-    fn reset_grid(&mut self) {
-        self.selected = None;
-        self.reveal = false;
-        self.removing = false;
-        self.token = Arc::new(());
-        self.previews.clear();
-    }
-
-    fn grid(&mut self, app: &App, ui: &mut Ui) {
-        let entries: Vec<_> = if self.saved {
-            app.saved_settings
-                .iter()
-                .map(|(name, params)| (name.as_str(), params, None))
-                .collect()
-        } else {
-            PRESETS
-                .iter()
-                .map(|p| (p.name, &p.params, Some(p.hint)))
-                .collect()
-        };
-        let placeholder = StylePreview::default();
-        let mut jobs = Vec::new();
-        let chrome =
-            2. * (widgets::TILE_LABEL_HEIGHT + design::EMPHASIS) + design::BOX_PADDING as f32;
-        let tile_height = ((ui.ctx().content_rect().height() - 216. - chrome) * 0.5)
-            .floor()
-            .clamp(64., TILE_WIDTH);
-        let height = tile_height * 2. + chrome;
-        widgets::panel_scroll()
-            .id_salt(("styles", self.saved))
-            .max_height(height)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(design::GRID_GAP, design::BOX_PADDING as f32);
-                if entries.is_empty() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(height * 0.4);
-                        ui.strong("No saved styles");
-                        ui.weak("Name the current settings below to reuse them.");
-                    });
-                }
-                ui.add_space(design::EMPHASIS);
-                for row in entries.chunks(COLUMNS) {
-                    ui.horizontal(|ui| {
-                        ui.add_space(design::EMPHASIS);
-                        for &(name, params, hint) in row {
-                            let selected = self.selected.as_deref() == Some(name);
-                            let preview = self.previews.get(name).unwrap_or(&placeholder);
-                            let response = preview.tile(ui, name, selected, tile_height);
-                            let response = if let Some(hint) = hint {
-                                response.on_hover_text(hint)
-                            } else {
-                                response.on_hover_ui(|ui| preview.saved_hint(ui, name, params))
-                            };
-                            if self.reveal && selected {
-                                response.scroll_to_me(Some(egui::Align::Center));
-                                self.reveal = false;
-                            }
-                            if response.clicked() {
-                                self.selected = Some(name.to_owned());
-                                self.removing = false;
-                            }
-                            if ui.is_rect_visible(response.rect)
-                                && !self.previews.contains_key(name)
-                            {
-                                let mut p = params.clone().sanitised();
-                                p.sync_pattern_colours();
-                                p.output = Output::Source;
-                                self.previews.insert(
-                                    name.to_owned(),
-                                    StylePreview {
-                                        texture: None,
-                                        colours: style_colours(&p, None),
-                                    },
-                                );
-                                jobs.push((name.to_owned(), p));
-                            }
-                        }
-                    });
-                }
-            });
-        if !jobs.is_empty()
-            && let Some(doc) = app.doc()
-        {
-            let source = doc.proxy.clone();
-            let cache = self.source.clone();
-            app.worker.render_tiles(
-                move || cache.get_or_init(|| preview_source(&source)).clone(),
-                Arc::downgrade(&self.token),
-                jobs,
-                |token, name, image, p, frame| {
-                    Event::StyleTile(token, name, image, style_colours(p, Some(frame)))
-                },
-            );
-        }
-    }
-
-    fn save_row(&mut self, app: &mut App, ui: &mut Ui) {
+    fn variation_row(&mut self, app: &mut App, ui: &mut Ui, open: &mut bool) {
         ui.horizontal(|ui| {
-            const SAVE_WIDTH: f32 = 106.;
             ui.set_height(design::CONTROL_HEIGHT);
-            let field_width = ui.available_width() - ui.spacing().item_spacing.x - SAVE_WIDTH;
-            let field = ui.add_sized(
-                [field_width, design::CONTROL_HEIGHT],
-                egui::TextEdit::singleline(&mut self.name)
-                    .hint_text("Style name")
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(field_width),
-            );
-            let name = self.name.trim();
-            let duplicate = app.saved_settings.contains_key(name);
-            let valid = !name.is_empty() && !duplicate;
-            let save = ui.add_enabled(
-                valid,
-                egui::Button::new("Save current")
-                    .min_size(vec2(SAVE_WIDTH, design::CONTROL_HEIGHT)),
-            );
-            if duplicate {
-                save.on_disabled_hover_text("A style with this name already exists.");
-            } else if valid
-                && (save.clicked()
-                    || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+            if let Some(doc) = app.doc()
+                && timeline::capture(
+                    ui,
+                    &app.studio.player,
+                    &doc.book.timeline,
+                    &app.store.active.params,
+                )
+                && let Some(key) = app.capture_current()
             {
-                let name = name.to_owned();
-                if !self.saved {
-                    self.saved = true;
-                    self.reset_grid();
+                self.select(Item::Variation(key), true);
+            }
+            if app.transition_button(ui) {
+                *open = false;
+            }
+            if let Some((doc, _)) = app.store.editing()
+                && doc.book.compare.is_some()
+                && ui.button("End comparison").clicked()
+            {
+                doc.book.end_comparison(&mut app.workspace.mode);
+            }
+        });
+    }
+
+    fn footer(&mut self, app: &mut App, ui: &mut Ui, open: &mut bool) {
+        if self.prompt.is_some() {
+            self.prompt_row(app, ui, open);
+            return;
+        }
+        if self.is_variations() {
+            self.variation_row(app, ui, open);
+        } else {
+            self.save_row(app, ui);
+        }
+        ui.separator();
+        design::action_row(ui, |ui| {
+            if !self.is_variations() {
+                app.style_files(ui, open);
+            }
+            if let Some(item) = &self.selected {
+                let mut action = None;
+                ui.menu_button("Actions", |ui| action = item.menu(ui));
+                if let Some(action) = action {
+                    self.run(app, action, open);
                 }
-                app.saved_settings
-                    .insert(name.clone(), app.store.active.params.clone());
-                self.reveal = true;
-                self.selected = Some(name);
-                self.name.clear();
-                self.removing = false;
+            }
+            if export::actions(
+                ui,
+                widgets::primary_button(ui, "Apply"),
+                self.selected.is_some(),
+                open,
+            ) {
+                self.run(app, Action::Apply, open);
             }
         });
     }
 
     pub(super) fn show(&mut self, app: &mut App, ctx: &egui::Context) -> bool {
         if self.document != app.doc().map(|d| d.id) {
-            *self = Self::new(app);
+            return false;
         }
         let mut open = true;
-        let modal = export::dialog(ctx, "styles").show(ctx, |ui| {
-            export::header_with_width(ui, "Styles", app.doc().map_or("", |d| &d.name), GRID_WIDTH);
-            let saved = self.saved;
+        let modal = export::dialog(ctx, "style library").show(ctx, |ui| {
+            export::header_with_width(ui, "Library", app.doc().map_or("", |d| &d.name), GRID_WIDTH);
+            if self.prompt.is_some()
+                && !egui::Popup::is_any_open(ctx)
+                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.prompt = None;
+            }
+            let previous = self.collection;
             segments(
                 ui,
-                &mut self.saved,
-                &[(false, "Presets"), (true, "Saved styles")],
+                &mut self.collection,
+                &[
+                    (Collection::Presets, "Style presets"),
+                    (Collection::Saved, "My styles"),
+                    (Collection::Variations, "Project variations"),
+                ],
             );
-            if saved != self.saved {
-                self.reset_grid();
+            if previous != self.collection {
+                self.selected = None;
+                self.prompt = None;
+                self.reveal = false;
             }
-            self.grid(app, ui);
-            self.save_row(app, ui);
-            ui.separator();
-            design::action_row(ui, |ui| {
-                if self.removing {
-                    ui.strong("Remove selected style?");
-                    if ui.button("Cancel").clicked() {
-                        self.removing = false;
-                    }
-                    if ui.button("Remove").clicked() {
-                        if let Some(name) = &self.selected {
-                            app.saved_settings.remove(name);
-                        }
-                        self.reset_grid();
-                    }
-                    return;
-                }
-                app.style_files(ui, &mut open);
-                if self.saved && self.selected.is_some() && ui.button("Remove…").clicked() {
-                    self.removing = true;
-                }
-                if export::actions(ui, "Apply", self.selected.is_some(), &mut open)
-                    && let Some(p) = self.selected.as_ref().and_then(|n| self.params(app, n))
-                {
-                    app.apply(p);
-                    open = false;
-                }
-            });
+            if let Some(action) = self.grid(app, ui) {
+                self.run(app, action, &mut open);
+            }
+            self.footer(app, ui, &mut open);
         });
+        app.workspace.library_tab = Some(self.collection);
         open && !modal.should_close()
     }
 }

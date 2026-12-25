@@ -10,7 +10,7 @@ pub(super) fn negative(p: &Params) -> bool {
 
 pub(super) fn split_rows(ui: &mut Ui, p: &mut Params, extracted: Option<&[Swatch]>) {
     let palette = p.palette.as_deref().or(extracted).unwrap_or_default();
-    for (side, tone) in ["Shadows", "Highlights"].into_iter().enumerate() {
+    for (side, name) in p.split.labels().into_iter().enumerate() {
         let highlights = side == 1;
         if !p.algorithm_for(0, highlights).two_colour() {
             continue;
@@ -20,13 +20,13 @@ pub(super) fn split_rows(ui: &mut Ui, p: &mut Params, extracted: Option<&[Swatch
         } else {
             negative(p)
         };
-        ui.push_id(("split ink pair", tone), |ui| {
+        ui.push_id(("split ink pair", side), |ui| {
             ui.spacing_mut().interact_size.y = design::CONTROL_HEIGHT;
             ui.horizontal(|ui| {
                 // Leave room for both chips and labels at the narrowest inspector width.
                 let controls = 2. * (66. + design::BUTTON_GAP) + design::CONTROL_HEIGHT;
                 let label = ui.available_width() - controls - ui.spacing().item_spacing.x;
-                widgets::row_label(ui, tone, label.clamp(72., widgets::LABEL));
+                widgets::row_label(ui, name, label.clamp(72., widgets::LABEL));
                 row(ui, palette, &mut p.split.colours[side].ink_pair, reverse);
             });
         });
@@ -86,7 +86,7 @@ fn choices(
         .max_height(216.)
         .show(ui, |ui| {
             for (i, swatch) in palette.iter().enumerate() {
-                if swatch.off || swatch.merged.is_some() {
+                if !swatch.active() {
                     continue;
                 }
                 let text = format!("#{}", hex(swatch.print).to_uppercase());

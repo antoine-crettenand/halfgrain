@@ -46,7 +46,7 @@ fn overprint_uses_two_separate_plates() {
 }
 
 #[test]
-fn shadow_split_is_available_for_old_settings() {
+fn split_keeps_the_primary_pattern_in_shadows() {
     let p: Params = serde_json::from_str(
         r#"{"algorithm":"floyd","split":{"enabled":true,"point":50,"softness":0}}"#,
     )
@@ -164,7 +164,7 @@ fn switching_modes_after_reopening_restores_both_pattern_pairs() {
     use halfgrain::project::Project;
     use std::path::Path;
     let mut project =
-        Project::open(Path::new("tests/fixtures/v1-embedded.halfgrain"), None).unwrap();
+        Project::open(Path::new("tests/fixtures/v2-embedded.halfgrain"), None).unwrap();
     let src = sample();
     let mut p = Params {
         algorithm: Algorithm::Bayer4,
@@ -199,10 +199,16 @@ fn switching_modes_after_reopening_restores_both_pattern_pairs() {
             ..Default::default()
         },
     );
+    p.add_ink();
+    p.add_ink();
+    p.overprint.set_locked(true);
+    p.overprint.inks[3].colour = [4, 97, 81];
+    p.overprint.inks[3].mid = 202.;
+    p.overprint.inks[2].invert = true;
     p.overprint.inks[1].angle = 3.;
     p.overprint.coverage = 38.;
     project.session.params = p.clone();
-    project.session.snapshots[0].params = p.clone();
+    project.session.variations[0].params = p.clone();
     let path = std::env::temp_dir().join(format!("hg-spot-{}.halfgrain", std::process::id()));
     project.save(&path, false, false).unwrap();
     let saved = Project::open(&path, None).unwrap();
@@ -263,7 +269,7 @@ fn mixed_grids_share_a_preview_size_and_keep_soft_transitions_repeatable() {
 }
 
 #[test]
-fn smoothing_keeps_two_independent_passes_in_preview_and_export() {
+fn smoothing_keeps_independent_passes_in_preview_and_export() {
     let src = sample();
     for mode in [Mode::Overprint, Mode::Tonal] {
         let mut p = Params {
@@ -277,7 +283,10 @@ fn smoothing_keeps_two_independent_passes_in_preview_and_export() {
             ..Default::default()
         };
         if mode == Mode::Overprint {
+            p.add_ink();
+            p.add_ink();
             p.set_pattern_for(1, false, &alt);
+            p.set_pattern_for(3, false, &alt);
         } else {
             p.set_pattern_for(0, true, &alt);
         }
@@ -384,9 +393,11 @@ fn coverage_uses_the_closest_enabled_ink_after_registration() {
     let mut p = overprint();
     p.knockout = true;
     p.overprint.coverage = 100.;
-    let [a, b] = p.overprint.inks.map(|ink| ink.colour);
-    let bytes = [a, b]
-        .into_iter()
+    let bytes = p
+        .overprint
+        .inks
+        .iter()
+        .map(|ink| ink.colour)
         .flat_map(|[r, g, b]| [r, g, b, 128])
         .collect::<Vec<_>>();
     let src = Source::new(2, 1, 2, 1, &bytes);
@@ -467,7 +478,7 @@ fn coverage_ignores_hidden_colours_inside_a_cell() {
 }
 
 #[test]
-fn older_combined_settings_keep_shadows_when_ink_one_is_edited() {
+fn inactive_split_keeps_shadows_when_ink_one_is_edited() {
     let settings: Params = serde_json::from_str(
         r#"{"mode":"overprint","algorithm":"floyd","size":4,"split":{"enabled":true,"point":62}}"#,
     )
@@ -485,12 +496,132 @@ fn older_combined_settings_keep_shadows_when_ink_one_is_edited() {
 }
 
 #[test]
-fn older_ink_two_splits_are_readable_but_do_not_affect_overprint() {
+fn split_belongs_to_the_image_and_cannot_be_nested_under_overprint() {
+    assert!(serde_json::from_str::<Params>(r#"{"overprint":{"split":{"enabled":true}}}"#).is_err());
+}
+
+#[test]
+fn locked_recolour_keeps_every_plate_including_filled_paper() {
     let mut p = overprint();
-    p.overprint =
-        serde_json::from_str(r#"{"split":{"enabled":true,"point":0,"softness":0}}"#).unwrap();
+    assert!(p.add_ink() && p.add_ink());
+    assert!(!p.add_ink());
+    p.overprint.coverage = 58.;
+    let pixels: Vec<_> = (0..4096)
+        .flat_map(|i| [(i * 13) as u8, (i / 16) as u8, (i / 4) as u8, 201])
+        .collect();
+    let src = Source::new(64, 64, 64, 64, &pixels);
+    let original = render(&src, &p);
+    p.overprint.set_locked(true);
+    for ink in &mut p.overprint.inks {
+        ink.colour = ink.colour.map(|v| 255 - v);
+    }
+    let mut restored: Params = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+    let recoloured = render(&src, &restored);
+    assert_eq!(original.masks, recoloured.masks);
+    assert_ne!(original.px, recoloured.px);
+    restored.overprint.set_locked(false);
+    assert_ne!(original.masks, render(&src, &restored).masks);
+}
+
+#[test]
+fn solo_shows_the_registered_ink_in_colour_without_changing_the_composite() {
     let src = sample();
-    assert!(render(&src, &p).masks == render(&src, &overprint()).masks);
-    p.set_colour_mode(Mode::Indexed);
-    assert!(!p.split_enabled());
+    let mut p = overprint();
+    p.add_ink();
+    p.add_ink();
+    let ink = &mut p.overprint.inks[3];
+    ink.colour = [255, 1, 101];
+    ink.opacity = 50.;
+    ink.x = 3.;
+    p.print.enabled = true;
+    p.print.paper = [245, 237, 177];
+    let mut ctx = RenderContext::default();
+    let request = || RenderRequest::preview(&src, &p, Quality::Full, 1024);
+    let composite = ctx.render(request()).unwrap();
+    let solo = ctx.preview_plate(request(), 3).unwrap();
+    let pink = u32::from_le_bytes([255, 128, 178, 255]);
+    assert!(solo.px.contains(&pink));
+    for (i, mask) in composite.masks.unwrap().into_iter().enumerate() {
+        let expected = if i % 17 == 0 {
+            0
+        } else if mask & 8 == 0 {
+            0xffffffff
+        } else {
+            pink
+        };
+        assert_eq!(solo.px[i], expected);
+    }
+    assert!(ctx.preview_plate(request(), 4).is_err());
+    assert_eq!(composite.px, ctx.render(request()).unwrap().px);
+}
+
+#[test]
+fn solo_respects_transparent_paper_source_alpha_and_locked_recolouring() {
+    let rgba = [0, 0, 0, 137].repeat(64 * 64);
+    let src = Arc::new(Source::new(64, 64, 64, 64, &rgba));
+    let mut p = overprint();
+    p.knockout = true;
+    p.overprint.inks[0].x = 8.;
+    p.overprint.set_locked(true);
+    let mut ctx = RenderContext::default();
+    for colour in [[21, 107, 230], [230, 15, 98]] {
+        p.overprint.inks[0].colour = colour;
+        let request = RenderRequest::preview(&src, &p, Quality::Full, 32);
+        let solo = ctx.preview_plate(request, 0).unwrap();
+        let [r, g, b] = colour;
+        let expected = u32::from_le_bytes([r, g, b, 137]);
+        assert!(solo.px.contains(&expected));
+        assert!(solo.px.contains(&0));
+        assert!(solo.px.iter().all(|&px| px == 0 || px == expected));
+    }
+}
+
+#[test]
+fn per_ink_levels_are_independent_on_neutral_images() {
+    let mut p = overprint();
+    p.add_ink();
+    p.add_ink();
+    let pixels: Vec<_> = [0, 30, 70, 190, 255]
+        .into_iter()
+        .flat_map(|v| [v, v, v, 255])
+        .collect();
+    let src = Source::new(5, 1, 5, 1, &pixels);
+    let ink = &mut p.overprint.inks[2];
+    [ink.black, ink.mid, ink.white] = [30., 70., 190.];
+    ink.invert = true;
+    unscreened_plates(&src, &p, src.size(), |i, grey| {
+        if i == 2 {
+            assert_eq!(grey, [255, 255, 128, 0, 0]);
+        } else {
+            assert_eq!(grey, [0, 30, 70, 190, 255]);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let src = sample();
+    let masks = render(&src, &p).masks.unwrap();
+    let ink = &mut p.overprint.inks[2];
+    [ink.black, ink.mid, ink.white] = [0., 128., 255.];
+    ink.invert = false;
+    let original = render(&src, &p).masks.unwrap();
+    assert_ne!(masks, original);
+    assert!(masks.iter().zip(original).all(|(m, n)| (m ^ n) & !4 == 0));
+}
+
+#[test]
+fn switching_out_of_a_two_colour_pattern_preserves_structural_ink_edits() {
+    let mut p = overprint();
+    p.add_ink();
+    p.algorithm = Algorithm::Ascii;
+    p.sync_pattern_colours();
+    assert!(p.add_ink());
+    let previous = p.overprint.inks.clone();
+    assert!(p.remove_ink(0));
+    p.sync_pattern_colours();
+    assert_eq!(p.overprint.inks, previous[1..]);
+    assert_eq!(p.algorithm, Algorithm::Circle);
+    assert_eq!(p.algorithm_for(1, false), Algorithm::GrainTouch);
+    assert_eq!(p.algorithm_for(2, false), Algorithm::GrainTouch);
+    assert!(p.remove_ink(1));
+    assert!(!p.remove_ink(0));
 }

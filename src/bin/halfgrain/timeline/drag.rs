@@ -5,6 +5,7 @@ pub(super) enum Lane {
     Ruler,
     Number(usize),
     Palette,
+    Variations,
 }
 
 impl Lane {
@@ -18,6 +19,10 @@ impl Lane {
             Self::Palette,
             t.palette.keys.contains_key(&from),
             t.palette.keys.contains_key(&to),
+        ) || collision(
+            Self::Variations,
+            t.transitions.keys.contains_key(&from),
+            t.transitions.keys.contains_key(&to),
         ) || t.tracks.iter().enumerate().any(|(i, track)| {
             collision(
                 Self::Number(i),
@@ -32,6 +37,11 @@ impl Lane {
             && let Some(inks) = t.palette.keys.remove(&from)
         {
             t.palette.keys.insert(to, inks);
+        }
+        if self.includes(Self::Variations)
+            && let Some(variation) = t.transitions.keys.remove(&from)
+        {
+            t.transitions.keys.insert(to, variation);
         }
         for (i, track) in t.tracks.iter_mut().enumerate() {
             if self.includes(Self::Number(i))
@@ -196,5 +206,39 @@ impl Strip {
             player.seek(to);
         }
         (!blocked).then_some((from, to))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use halfgrain::project::Variation;
+
+    #[test]
+    fn variation_keys_move_independently_or_with_the_ruler_and_never_overwrite() {
+        let mut t = Timeline::default();
+        for (frame, name) in [(0, "Coarse"), (5, "Fine")] {
+            t.transitions.keys.insert(
+                frame,
+                Variation {
+                    name: name.into(),
+                    created: 0,
+                    params: Params::default(),
+                },
+            );
+        }
+        t.palette.keys.insert(0, vec![Swatch::new([0; 3])]);
+        assert!(Lane::Variations.occupied(&t, 0, 5));
+        assert!(Lane::Ruler.occupied(&t, 0, 5));
+        assert!(!Lane::Palette.occupied(&t, 0, 5));
+
+        Lane::Ruler.relocate(&mut t, 0, 2);
+        assert_eq!(t.transitions.keys[&2].name, "Coarse");
+        assert!(t.palette.keys.contains_key(&2));
+        Lane::Variations.relocate(&mut t, 2, 4);
+        assert!(!t.transitions.keys.contains_key(&2));
+        assert_eq!(t.transitions.keys[&4].name, "Coarse");
+        assert_eq!(t.transitions.keys[&5].name, "Fine");
+        assert!(t.palette.keys.contains_key(&2));
     }
 }

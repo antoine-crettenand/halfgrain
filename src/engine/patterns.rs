@@ -111,6 +111,13 @@ pub(super) struct Matrix {
     n: usize,
     d: Vec<f64>,
 }
+
+impl Matrix {
+    pub(super) fn at(&self, x: usize, y: usize) -> f64 {
+        self.d[y % self.n * self.n + x % self.n]
+    }
+}
+
 fn ranks(n: usize, levels: f64, r: &[u16]) -> Matrix {
     Matrix {
         n,
@@ -355,13 +362,17 @@ pub(super) struct Ranks {
     inverse: f64,
 }
 
-fn noise(x: f64, y: f64, seed: i64) -> f64 {
+pub(super) fn interpolate_noise(x: f64, y: f64, sample: impl Fn(i64, i64) -> f64) -> f64 {
     let (i, j) = (x.floor(), y.floor());
     let ease = |t: f64| t * t * (3. - 2. * t);
     let (fx, fy) = (ease(x - i), ease(y - j));
-    let (i, j) = (i as i64 + seed * 7919, j as i64 + seed * 104_729);
-    let row = |j: i64| hash(i, j) * (1. - fx) + hash(i + 1, j) * fx;
+    let (i, j) = (i as i64, j as i64);
+    let row = |j: i64| sample(i, j) * (1. - fx) + sample(i + 1, j) * fx;
     row(j) * (1. - fy) + row(j + 1) * fy
+}
+
+pub(super) fn noise(x: f64, y: f64, seed: i64) -> f64 {
+    interpolate_noise(x, y, |i, j| hash(i + seed * 7919, j + seed * 104_729))
 }
 
 pub(super) fn erosion(x: f64, y: f64, size: f64, s: &Shape) -> (f64, f64) {
@@ -465,6 +476,8 @@ impl Field<'_> {
             self.spot(x, y, k, screen).0
         } else if matches!(self.algo.group(), Group::Engraving | Group::Experimental) {
             self.engrave(x, y, k).clamp(0., 1.)
+        } else if self.algo == Algorithm::GrainTouch {
+            self.grain_touch(x, y, k)
         } else {
             grain = 0.;
             self.toner(x, y, k)
@@ -475,6 +488,29 @@ impl Field<'_> {
             value = (value + grain * 1.6 * rank) / (1. + grain * 1.6);
         }
         (value * (SPOT_LEVELS - 1) as f64).round() as usize
+    }
+
+    fn grain_touch(&self, x: f64, y: f64, plate: usize) -> f64 {
+        let seed = self.shape.seed.round() as i64 * 4 + plate as i64;
+        let (u, v) = (
+            (0.8 * x + 0.6 * y) / (2.4 * self.size),
+            (0.8 * y - 0.6 * x) / (2.4 * self.size),
+        );
+        let (col, row) = (u.floor() as i64, v.floor() as i64);
+        // The highest ranks start as isolated ink droplets. As the tone darkens,
+        // their rough edges grow together, leaving pinholes in the shadows.
+        let mut nearest = 2.0_f64;
+        for j in row - 1..=row + 1 {
+            for i in col - 1..=col + 1 {
+                let dx = u - i as f64 - hash(i + seed * 7919, j);
+                let dy = v - j as f64 - hash(i, j + seed * 104_729 + 43);
+                nearest = nearest.min(dx * dx + dy * dy);
+            }
+        }
+        let edge = noise(3.4 * u, 3.4 * v, seed + 11) - 0.5;
+        let pressure = noise(x / (8. * self.size), y / (8. * self.size), seed + 71) - 0.5;
+        (0.65 - 0.38 * nearest.sqrt() + 0.16 * edge + 0.4 * pressure * self.shape.cluster / 100.)
+            .clamp(0., 1.)
     }
 
     fn toner(&self, x: f64, y: f64, plate: usize) -> f64 {
@@ -492,7 +528,7 @@ impl Field<'_> {
             || (self.algo.group() == Group::Screens
                 && self.algo != Algorithm::Stochastic
                 && self.shape.calibrate >= 0.5)
-            || self.algo == Algorithm::Xerox
+            || matches!(self.algo, Algorithm::Xerox | Algorithm::GrainTouch)
             || matches!(self.algo.group(), Group::Engraving | Group::Experimental)
     }
 
@@ -560,7 +596,7 @@ impl Field<'_> {
         for k in 0..channels {
             // Reuse the exact quantised spot levels during rasterisation. Bound the
             // scratch space to 8 MiB and keep large exports on the streaming path.
-            let cache = self.screen.is_some()
+            let cache = (self.screen.is_some() || self.algo == Algorithm::GrainTouch)
                 && channels == 1
                 && self.shape.rotate_tile < 0.5
                 && (65_536..=4_194_304).contains(&(w * h));
@@ -614,7 +650,7 @@ impl Field<'_> {
             } else {
                 usize::from(self.cmyk)
             };
-            return m.d[(yi + plate * s) % m.n * m.n + (xi + plate * s * 2) % m.n];
+            return m.at(xi + plate * s * 2, yi + plate * s);
         }
         let shape = self.shape;
         let tri = |v: f64| shape.profile(v);

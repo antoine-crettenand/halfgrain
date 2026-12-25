@@ -13,11 +13,12 @@ mod history;
 mod icons;
 use icons::Icon;
 mod inspector;
-mod lab;
 mod library;
 mod palettes;
 mod patterns;
 mod picker;
+mod preview;
+use crate::preview::PreviewState;
 mod projects;
 use projects::{Command, EditAction, SaveMode, ViewAction};
 mod styles;
@@ -41,8 +42,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use widgets::{ink, int_slider, ramp, segments, slider, tile};
-use worker::{Event, PreviewJob, Worker};
+use widgets::{int_slider, ramp, segments, slider, tile};
+use worker::{Event, PreviewContent, PreviewJob, Worker};
 
 const SAMPLE: &[u8] = include_bytes!("../../../assets/sample.jpg");
 const VIDEO_TYPES: &[&str] = &["mov", "mp4", "m4v", "webm", "mkv", "avi"];
@@ -70,7 +71,6 @@ enum Step {
 }
 
 struct App {
-    lab: lab::Lab,
     studio: projects::Studio,
     worker: Worker,
     events: Receiver<Event>,
@@ -80,16 +80,8 @@ struct App {
     timeline_defaults: halfgrain::motion::Timeline,
     revision: u64,
 
-    preview: Option<(TextureHandle, (usize, usize))>,
     extracted: Option<Vec<Swatch>>,
-    coverage: Vec<Coverage>,
-    rendering: bool,
-    quality: Quality,
-    request: u64,
-    requested: Quality,
-    requested_adjusted: bool,
-    shown: u64,
-    slow: bool,
+    preview: PreviewState,
     browser: browser::Browser,
     tiles: HashMap<(u64, Algorithm), TextureHandle>,
     patterns: patterns::Editing,
@@ -107,13 +99,20 @@ struct App {
     export_options: export::Options,
     exporting: bool,
     status: String,
-    preview_error: Option<String>,
 }
 
 fn preference<T: serde::de::DeserializeOwned + Default>(saved: Option<String>) -> T {
     saved
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default()
+}
+
+fn read_palettes(json: &str) -> Library<Vec<Swatch>> {
+    let mut palettes = Library::read(json);
+    for inks in palettes.values_mut() {
+        halfgrain::params::sanitise_swatches(inks);
+    }
+    palettes
 }
 
 impl App {
@@ -133,9 +132,10 @@ impl App {
         } else {
             worker.open(paths);
         }
+        let studio = projects::Studio::new(saved("recent_projects"), saved("recovery"));
         Self {
-            lab: preference::<lab::Lab>(saved("lab")).restore(),
-            studio: projects::Studio::new(saved("recent_projects"), saved("recovery")),
+            status: studio.recovery_warning().into(),
+            studio,
             worker,
             events,
             browser: browser::Browser::default(),
@@ -145,7 +145,9 @@ impl App {
                 preference(saved("pattern_defaults")),
             ),
             palettes: palettes::Palettes {
-                saved: saved("palettes").map_or_else(Library::default, |s| Library::read(&s)),
+                saved: saved("palettes")
+                    .as_deref()
+                    .map_or_else(Library::default, read_palettes),
                 ..Default::default()
             },
             saved_settings,
@@ -155,16 +157,8 @@ impl App {
                 .map(|t| timeline::preferences(&t))
                 .unwrap_or_default(),
             revision: 0,
-            preview: None,
             extracted: None,
-            coverage: vec![],
-            rendering: false,
-            quality: preference(saved("preview_quality")),
-            request: 0,
-            requested: Quality::default(),
-            requested_adjusted: false,
-            shown: 0,
-            slow: false,
+            preview: PreviewState::new(preference(saved("preview_quality"))),
             tiles: HashMap::new(),
             patterns: Default::default(),
             history: None,
@@ -178,8 +172,6 @@ impl App {
             export_open: false,
             export_options: preference(saved("export_options")),
             exporting: false,
-            status: String::new(),
-            preview_error: None,
         }
     }
 
@@ -205,37 +197,51 @@ impl App {
             return;
         };
         let adjusted = self.workspace.mode == Preview::Adjusted;
-        if adjusted != self.requested_adjusted {
-            self.shown = self.request;
-            self.requested_adjusted = adjusted;
+        let p = &self.store.active.params;
+        if p.mode != Mode::Overprint
+            || self.previewing_variations()
+            || self
+                .patterns
+                .solo
+                .is_some_and(|i| i >= p.overprint.inks.len())
+        {
+            self.patterns.solo = None;
         }
-        self.request += 1;
-        self.requested = if self.dragging && self.slow {
-            Quality::Draft
+        let solo = self.patterns.solo;
+        let request = self.preview.begin(adjusted, solo, self.dragging);
+        let draft = self.palettes.draft();
+        let content = if !adjusted && let Some(frame) = self.variation_frame() {
+            PreviewContent::Variations(Box::new(frame))
         } else {
-            self.quality
+            let mut params = self.frame_params();
+            if let Some(adjustment) = draft {
+                // Keep the draft out of project files, undo and autosave until Apply.
+                adjustment.set_inks(&mut params);
+            }
+            PreviewContent::Live {
+                params: Box::new(params),
+                adjusted,
+                solo,
+                image_drag: self.image_drag.clone(),
+                steady: self.steady_request(),
+            }
         };
         self.worker.preview(
             PreviewJob {
                 video: self.video_request(),
-                adjusted,
-                id: self.request,
+                id: request.id,
                 source: d.source.clone(),
                 proxy: d.proxy.clone(),
-                params: self.frame_params(),
-                image_drag: self.image_drag.clone(),
-                quality: self.requested,
-                steady: self.steady_request(),
+                content,
+                quality: request.quality,
             },
-            self.dragging,
+            // Temporary palette renders must leave playback history intact.
+            self.dragging || draft.is_some(),
         );
-        self.rendering = true;
     }
 
     fn set_quality(&mut self, quality: Quality) {
-        if self.quality != quality {
-            self.quality = quality;
-            self.slow = false;
+        if self.preview.set_quality(quality) {
             self.request_preview();
         }
     }
@@ -248,7 +254,10 @@ impl App {
     }
 
     fn document_changed(&mut self, previous: Algorithm) {
+        self.discard_palette_adjustment();
         self.patterns.target = Default::default();
+        self.patterns.colour_plate = 0;
+        self.patterns.solo = None;
         if previous != self.store.active.params.algorithm {
             self.browser.reveal_pattern = true;
         }
@@ -260,25 +269,35 @@ impl App {
         self.original_tiles.clear();
         self.studio.player.open = self.workspace.timeline_open
             || self.doc().is_some_and(|d| d.book.timeline.clip.is_some());
-        self.preview = None;
+        if let Some(start) = self.doc().and_then(|d| {
+            let t = &d.book.timeline;
+            t.has_variations().then_some(t.start_frame)
+        }) {
+            self.studio.player.open = true;
+            self.studio.player.seek(start);
+        }
         self.extracted = None;
-        self.coverage.clear();
         self.fit_canvas();
         self.selected.clear();
-        self.shown = self.request;
-        self.slow = false;
+        self.preview.reset_document();
         self.refresh();
     }
 
-    fn apply(&mut self, mut p: Params) {
+    fn apply(&mut self, mut p: Params) -> bool {
         p.sync_pattern_colours();
         let target = self.patterns.target.active(&p);
         if self.active_algorithm() != target.algorithm(&p) {
             self.browser.reveal_pattern = true;
         }
+        if self.store.active.params.overprint.inks.len() != p.overprint.inks.len() {
+            self.patterns.colour_plate = target.plate;
+            self.patterns.solo = None;
+        }
         self.patterns.target = target;
         self.selected.clear();
+        let changed = self.store.active.params != p;
         self.store.active.params = p;
+        changed
     }
 
     fn accept_document(&mut self, ctx: &egui::Context, document: worker::OpenedDocument) {
@@ -315,8 +334,9 @@ impl App {
         if let Some(p) = &book.path {
             self.studio.remember(p);
         }
-        if !book.shots.is_empty() {
-            self.worker.snapshots(id, proxy.clone(), book.jobs(), false);
+        if !book.variations.is_empty() {
+            self.worker
+                .variations(id, proxy.clone(), book.jobs(), false);
         }
         let previous = self.store.active.params.algorithm;
         let changed = self.store.insert(Doc {
@@ -334,113 +354,71 @@ impl App {
             self.document_changed(previous);
         }
     }
-    fn accept_preview(&mut self, ctx: &egui::Context, result: worker::PreviewResult) {
-        let worker::PreviewResult {
-            video,
-            id,
-            image,
-            cover,
-            palette,
-            coverage,
-            quality,
-            elapsed,
-        } = result;
-        if id > self.shown
-            && (id == self.request || (video.is_none() && self.video_request().is_none()))
-        {
-            if quality == self.quality {
-                self.slow = elapsed.as_millis() > 60;
-            }
-            self.shown = id;
-            self.preview_error = None;
-            self.coverage = coverage;
-            let image = fit_texture(image, ctx.input(|i| i.max_texture_side));
-            let opts = TextureOptions {
-                magnification: egui::TextureFilter::Nearest,
-                ..TextureOptions::LINEAR
-            };
-            self.studio.player.original = video.map(|v| {
-                let original = fit_texture(v.image, ctx.input(|i| i.max_texture_side));
-                (v.source, ctx.load_texture("movie original", original, opts))
-            });
-            self.preview = Some((ctx.load_texture("preview", image, opts), cover));
-            if id == self.request {
-                self.extracted = palette.filter(|_| {
-                    self.store.active.params.mode == Mode::Indexed
-                        && self.store.active.params.palette.is_none()
-                });
-            }
-            self.rendering = id != self.request;
-        }
-    }
-    fn reject_preview(&mut self, id: u64, error: String) {
-        if self.request != id {
-            return;
-        }
-        self.shown = id;
-        self.rendering = false;
-        self.preview = None;
-        self.extracted = None;
-        self.coverage.clear();
-        self.studio.player.playing = false;
-        self.preview_error = Some(error);
-    }
 
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.events.try_recv() {
-            match e {
-                Event::SaveFailed(id, error) => self.finish_save(id, Err(error)),
-                Event::Saved(id, path, session, linked, revision) => {
-                    self.finish_save(id, Ok((path, *session, linked, revision)))
-                }
-                Event::Snapshot(id, key, large, img) => {
-                    self.accept_snapshot(ctx, id, key, large, img);
-                }
-                Event::VideoImport(mut import) => {
-                    import.restore_range(self.store.docs());
-                    self.studio.player.playing = false;
-                    self.studio.imports.push_back(import);
-                }
-                Event::Poster(id, result) => {
-                    if let Some(state) = self.studio.imports.front_mut() {
-                        state.poster(id, result, ctx);
-                    }
-                }
+            self.handle_event(ctx, e);
+        }
+    }
 
-                Event::Opened(document) => self.accept_document(ctx, document),
-                Event::Preview(result) => self.accept_preview(ctx, result),
-                Event::Failed { id, error } => self.reject_preview(id, error),
-                Event::StyleTile(token, name, image, colours) => {
-                    if let Some(styles) = &mut self.workspace.styles {
-                        styles.receive(ctx, token, name, image, colours);
-                    }
+    fn handle_event(&mut self, ctx: &egui::Context, event: Event) {
+        match event {
+            Event::SaveFailed(id, error) => self.finish_save(id, Err(error)),
+            Event::Saved(id, path, session, linked, revision) => {
+                self.finish_save(id, Ok((path, *session, linked, revision)))
+            }
+            Event::Variation(id, key, reference, img) => {
+                if let Some(source) = &reference
+                    && let Some((frame, _)) = &self.studio.player.original
+                    && !source.ptr_eq(&Arc::downgrade(frame))
+                {
+                    return;
                 }
-                Event::Tile {
-                    token,
-                    id,
-                    algorithm,
-                    image,
-                } => {
-                    if token.strong_count() > 0 && self.store.docs().iter().any(|d| d.id == id) {
-                        let t = ctx.load_texture(algorithm.id(), image, TextureOptions::LINEAR);
-                        self.tiles.insert((id, algorithm), t);
-                    }
+                self.accept_variation(ctx, id, key, reference.is_some(), img);
+            }
+            Event::VideoImport(mut import) => {
+                import.restore_range(self.store.docs());
+                self.studio.player.playing = false;
+                self.studio.imports.push_back(import);
+            }
+            Event::Poster(id, result) => {
+                if let Some(state) = self.studio.imports.front_mut() {
+                    state.poster(id, result, ctx);
                 }
-                Event::Palette(id, p) => {
-                    if id != self.revision {
-                        continue;
-                    }
-                    self.selected.clear();
-                    self.store.active.params.palette = Some(p);
-                    self.clear_ink_pairs();
+            }
+
+            Event::Opened(document) => self.accept_document(ctx, document),
+            Event::Preview(result) => self.accept_preview(ctx, result),
+            Event::Failed { id, error } => self.reject_preview(id, error),
+            Event::StyleTile(token, name, image, colours) => {
+                if let Some(styles) = &mut self.workspace.styles {
+                    styles.receive(ctx, token, name, image, colours);
                 }
-                Event::SequencePalette(key, inks) => self.sequence_inks(key, inks),
-                Event::Message(m) => self.status = m,
-                Event::ExportDone(m) => {
-                    self.studio.cancel = None;
-                    self.status = m;
-                    self.exporting = false;
+            }
+            Event::Tile {
+                token,
+                id,
+                algorithm,
+                image,
+            } => {
+                if token.strong_count() > 0 && self.store.docs().iter().any(|d| d.id == id) {
+                    let t = ctx.load_texture(algorithm.id(), image, TextureOptions::LINEAR);
+                    self.tiles.insert((id, algorithm), t);
                 }
+            }
+            Event::Palette(id, p) => {
+                if id != self.revision {
+                    return;
+                }
+                self.selected.clear();
+                self.replace_palette(Some(p));
+            }
+            Event::SequencePalette(key, inks) => self.sequence_inks(key, inks),
+            Event::Message(m) => self.status = m,
+            Event::ExportDone(m) => {
+                self.studio.cancel = None;
+                self.status = m;
+                self.exporting = false;
             }
         }
     }
@@ -495,10 +473,6 @@ impl App {
         self.studio.player.open && self.doc().is_some()
     }
 
-    fn snapshots_visible(&self) -> bool {
-        self.studio.show && !self.studio.player.open && self.doc().is_some()
-    }
-
     fn panels(&mut self, ui: &mut Ui) {
         let frame = egui::Frame::side_top_panel(ui.style());
         egui::Panel::top("bar")
@@ -537,9 +511,6 @@ impl App {
             .show_collapsible(ui, &mut inspector_open, |ui| self.inspector(ui));
         if self.store.docs().len() > 1 {
             egui::Panel::bottom("pictures").show(ui, |ui| self.strip(ui));
-        }
-        if self.snapshots_visible() {
-            egui::Panel::bottom("snapshots").show(ui, |ui| self.snapshots_ui(ui));
         }
         let insets = &mut self.workspace.fit_insets;
         if let Some(panel) = library
@@ -594,9 +565,7 @@ impl App {
         {
             self.workspace.styles = Some(styles);
         }
-        if self.lab.open {
-            self.lab_ui(ctx);
-        }
+        self.adjust_palette_ui(ctx);
         if self.export_open {
             self.export_ui(ctx);
         } else {
@@ -604,7 +573,7 @@ impl App {
         }
     }
 
-    fn record_edit(&mut self, ctx: &egui::Context, before: Params, typed: bool) {
+    fn record_edit(&mut self, ctx: &egui::Context, before: history::SettingsEdit, typed: bool) {
         self.workspace.feedback.clear();
         if !self.dragging || typed {
             self.store.active.undo.push(history::Record::new(before));
@@ -620,23 +589,38 @@ impl App {
         self.refresh();
     }
 
-    fn finish_edits(&mut self, ctx: &egui::Context, before: Params, finish_image: bool) {
-        if matches!(self.store.active.params.output, Output::Native(_))
-            && !native_available(&self.store.active.params)
-        {
-            self.store.active.params.output = Output::Auto;
-        }
+    fn finish_edits(
+        &mut self,
+        ctx: &egui::Context,
+        before: Params,
+        locks: Option<history::HeldLocks>,
+        finish_image: bool,
+    ) {
+        validate_output(&mut self.store.active.params);
         let typed = widgets::take_typed(ctx);
         if let Some(step) = self.history.take() {
             self.step_history(step);
         } else if !self.studio.switch && self.store.active.params != before {
-            self.record_edit(ctx, before, typed);
-        } else if self.requested_adjusted != (self.workspace.mode == Preview::Adjusted)
-            || finish_image
-            || (!self.dragging && self.requested != self.quality)
+            let mut edit = history::SettingsEdit::new(before);
+            if let (Some(locks), Some(doc)) = (locks, self.doc()) {
+                edit = edit.with_new_link(doc, locks);
+            }
+            self.record_edit(ctx, edit, typed);
+        } else if finish_image
+            || self.preview.needs_refresh(
+                self.workspace.mode == Preview::Adjusted,
+                self.patterns.solo,
+                self.dragging,
+            )
         {
             self.request_preview();
         }
+    }
+}
+
+fn validate_output(params: &mut Params) {
+    if matches!(params.output, Output::Native(_)) && !native_available(params) {
+        params.output = Output::Auto;
     }
 }
 
@@ -655,10 +639,14 @@ impl eframe::App for App {
             before = self.store.active.params.clone();
             self.studio.switch = false;
         }
+        let locks = self
+            .doc()
+            .filter(|_| before.multiple_patterns())
+            .map(history::HeldLocks::capture);
         self.workspace_input(&ctx);
         self.panels(ui);
         self.workspace_windows(&ctx);
-        self.finish_edits(&ctx, before, finish_image);
+        self.finish_edits(&ctx, before, locks, finish_image);
         if let Some((id, mode)) = self.studio.pending_save.take()
             && self.doc().is_some_and(|doc| doc.id == id)
         {
@@ -670,6 +658,7 @@ impl eframe::App for App {
         std::time::Duration::from_secs(30)
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.studio.preserve_recovery(storage);
         storage.set_string("show_tooltips", self.show_tooltips.to_string());
         for (key, value) in [
             (
@@ -687,12 +676,14 @@ impl eframe::App for App {
                 serde_json::to_string(&self.timeline_defaults),
             ),
             ("workspace", serde_json::to_string(&self.workspace)),
-            ("lab", serde_json::to_string(&self.lab)),
             (
                 "export_options",
                 serde_json::to_string(&self.export_options),
             ),
-            ("preview_quality", serde_json::to_string(&self.quality)),
+            (
+                "preview_quality",
+                serde_json::to_string(&self.preview.quality()),
+            ),
             ("palettes", self.palettes.saved.write()),
             ("user_settings", self.saved_settings.write()),
         ] {
@@ -703,7 +694,11 @@ impl eframe::App for App {
     }
 }
 
-fn image_dialog() -> rfd::FileDialog {
+fn image_only_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new().add_filter("Images", IMAGE_TYPES)
+}
+
+fn open_dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter(
         "Images, videos and projects",
         &[IMAGE_TYPES, VIDEO_TYPES, &["halfgrain"]].concat(),
@@ -711,10 +706,7 @@ fn image_dialog() -> rfd::FileDialog {
 }
 
 fn toggle(pal: &mut [Swatch], i: usize) -> bool {
-    let others = pal
-        .iter()
-        .enumerate()
-        .any(|(j, s)| j != i && !s.off && s.merged.is_none());
+    let others = pal.iter().enumerate().any(|(j, s)| j != i && s.active());
     let allowed = pal[i].off || others;
     if allowed {
         let off = !pal[i].off;
@@ -759,6 +751,16 @@ fn fit_texture(img: egui::ColorImage, max: usize) -> egui::ColorImage {
     egui::ColorImage::new(size, px)
 }
 
+fn app_icon() -> egui::IconData {
+    // Let the Dock keep the bundle's size-specific icon after launch.
+    #[cfg(target_os = "macos")]
+    if std::env::current_exe().is_ok_and(|exe| exe.ends_with("Contents/MacOS/Halfgrain")) {
+        return egui::IconData::default();
+    }
+    eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/Halfgrain.png"))
+        .expect("bundled Halfgrain icon")
+}
+
 fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     documents::install();
@@ -770,10 +772,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Halfgrain")
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/Halfgrain.png"))
-                    .expect("bundled Halfgrain icon"),
-            )
+            .with_icon(app_icon())
             .with_inner_size([1380.0, 880.0])
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
@@ -801,6 +800,82 @@ mod tests {
     use super::*;
     use eframe::{App as _, Storage};
     use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    pub(crate) struct TestWait {
+        operation: &'static str,
+        deadline: Instant,
+    }
+
+    impl TestWait {
+        pub(crate) fn new(operation: &'static str) -> Self {
+            Self {
+                operation,
+                deadline: Instant::now() + Duration::from_secs(30),
+            }
+        }
+
+        fn fail(&self, app: &App, reason: &str) -> ! {
+            let docs = app.store.docs();
+            let saves: Vec<_> = docs
+                .iter()
+                .filter(|d| d.book.saving.is_some())
+                .map(|d| &d.name)
+                .collect();
+            panic!(
+                "{reason} waiting for {}. Documents={}, saving={saves:?}, pending save={}, imports={}, preview={}/{}, rendering={}, frame={}, extracting inks={}, exporting={}, status={:?}, preview error={:?}",
+                self.operation,
+                docs.len(),
+                app.studio.pending_save.is_some(),
+                app.studio.imports.len(),
+                app.preview.settled_id(),
+                app.preview.latest().id,
+                app.preview.pending(),
+                app.studio.player.frame,
+                app.studio.player.extracting_inks(),
+                app.exporting,
+                app.status,
+                app.preview.error(),
+            )
+        }
+
+        fn remaining(&self, app: &App) -> Duration {
+            self.deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| self.fail(app, "Timed out"))
+        }
+
+        pub(crate) fn poll(&self, app: &App) {
+            std::thread::sleep(self.remaining(app).min(Duration::from_millis(5)));
+        }
+
+        pub(crate) fn next_event(&self, app: &App) -> Event {
+            match app.events.recv_timeout(self.remaining(app)) {
+                Ok(Event::Failed { id, error }) if id == app.preview.latest().id => {
+                    self.fail(app, &error)
+                }
+                Ok(Event::Message(error)) => self.fail(app, &error),
+                Ok(event) => event,
+                Err(error) => self.fail(app, &error.to_string()),
+            }
+        }
+    }
+
+    impl App {
+        pub(crate) fn wait_for(
+            &mut self,
+            ctx: &egui::Context,
+            operation: &'static str,
+            ready: impl Fn(&App) -> bool,
+        ) {
+            let wait = TestWait::new(operation);
+            while !ready(self) {
+                let event = wait.next_event(self);
+                self.handle_event(ctx, event);
+            }
+        }
+    }
+
     #[derive(Default)]
     pub(crate) struct Memory(BTreeMap<String, String>);
     impl Storage for Memory {
@@ -820,11 +895,12 @@ mod tests {
     fn discarded_preview_cannot_lower_drag_quality() {
         let ctx = egui::Context::default();
         let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), vec![]);
-        app.shown = 1;
-        app.request = 2;
+        app.preview.begin(false, None, false);
+        app.preview.invalidate();
+        app.preview.begin(false, None, false);
         let result = |id| worker::PreviewResult {
             id,
-            quality: app.quality,
+            quality: app.preview.quality(),
             elapsed: std::time::Duration::from_millis(100),
             video: None,
             image: egui::ColorImage::filled([1, 1], egui::Color32::BLACK),
@@ -834,9 +910,9 @@ mod tests {
         };
         let current = result(2);
         app.accept_preview(&ctx, result(1));
-        assert!(!app.slow);
+        assert!(!app.preview.slow());
         app.accept_preview(&ctx, current);
-        assert!(app.slow);
+        assert!(app.preview.slow());
     }
 
     #[test]
@@ -849,10 +925,8 @@ mod tests {
         inks[0].print = [10, 24, 72];
         app.store.active.params.size = 6.;
         let before = app.store.active.params.clone();
-        app.store
-            .active
-            .undo
-            .push(history::Record::new(before.clone()));
+        let edit = history::SettingsEdit::new(before.clone());
+        app.store.active.undo.push(history::Record::new(edit));
         app.store.active.params.mode = Mode::Indexed;
         app.store.active.params.palette = Some(inks.clone());
         app.palettes.saved.insert("Indigo".into(), inks.clone());
@@ -912,12 +986,8 @@ mod tests {
                 .textures_delta
                 .clear();
         };
-        let start = std::time::Instant::now();
-        while app.store.docs().is_empty() {
-            draw(&mut app, &mut frame);
-            assert!(start.elapsed().as_secs() < 10, "{}", app.status);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        app.wait_for(&ctx, "opening the sample image", |a| a.doc().is_some());
+        draw(&mut app, &mut frame);
         app.store.active.params.size = 4.;
         app.store.active.params.output = Output::Native(2);
         app.refresh();

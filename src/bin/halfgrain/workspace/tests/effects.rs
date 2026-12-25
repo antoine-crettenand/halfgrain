@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn effect_ids_remain_reserved_while_a_variation_exists_before_keying() {
+    let mut desk = Desk::new();
+    for title in ["Pattern", "Colour", "Image", "Effects"] {
+        desk.open_controls(title);
+    }
+    let add_glow = |desk: &mut Desk| {
+        desk.effect_toolbar(false);
+        desk.open_controls("Glow");
+        desk.app.store.active.params.effects[0].id
+    };
+    let original = add_glow(&mut desk);
+    desk.app.capture_current().unwrap();
+    desk.remove_effect("Glow");
+    let replacement = add_glow(&mut desk);
+    assert_ne!(replacement, original);
+}
+
+#[test]
 fn drag_effect_between_stages_and_preview_the_input() {
     use halfgrain::engine::effects::{Effect, EffectKind};
     let mut desk = Desk::new();
@@ -14,28 +32,22 @@ fn drag_effect_between_stages_and_preview_the_input() {
         },
         Effect {
             id: 2,
-            ..Effect::new(EffectKind::Blur)
+            ..Effect::new(EffectKind::Crt)
         },
     ];
     desk.app.refresh();
     desk.settle();
     let original = desk.app.store.active.params.clone();
     let drag = |desk: &mut Desk, name: &str, target: &str, offset: f32| {
-        let labels = desk.draw(vec![]);
-        let label = |name: &str| {
-            labels
-                .iter()
-                .find(|(s, r)| s == name && r.left() > 1000.)
-                .unwrap()
-                .1
-        };
+        let labels = desk.inspector_labels();
+        let label = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1;
         let start = pos2(label("Effects").left() - 31., label(name).center().y);
         assert!(!labels.iter().any(|(s, _)| s == "Drop an effect here"));
         desk.press(start, true);
         desk.draw(vec![Event::PointerMoved(start + vec2(0., -8.))]);
         let dragging = desk.draw(vec![]);
         assert!(!dragging.iter().any(|(s, _)| s == "Drop an effect here"));
-        for item in ["Effects", "Glow", "Blur", "Radius"] {
+        for item in ["Effects", "Glow", "Scanlines", "Radius"] {
             let rect = label(item);
             assert!(
                 dragging.iter().any(|(s, r)| s == item && *r == rect),
@@ -48,15 +60,11 @@ fn drag_effect_between_stages_and_preview_the_input() {
         let restored = desk.draw(vec![]);
         assert!(restored.iter().any(|(s, _)| s == "Radius"));
     };
-    desk.open_controls("Blur");
-    drag(&mut desk, "Blur", "Glow", -5.);
-    assert_eq!(
-        desk.draw(vec![])
-            .iter()
-            .filter(|(s, _)| s == "Radius")
-            .count(),
-        1
-    );
+    assert!(desk.inspector_shows("Spacing"));
+    desk.open_controls("Scanlines");
+    assert!(!desk.inspector_shows("Spacing"));
+    drag(&mut desk, "Scanlines", "Glow", -5.);
+    assert!(!desk.inspector_shows("Spacing"));
     assert_eq!(desk.app.store.active.params.effects[0].id, 2);
     desk.app.step_history(Step::Back);
     assert_eq!(desk.app.store.active.params, original);
@@ -75,15 +83,15 @@ fn drag_effect_between_stages_and_preview_the_input() {
     desk.effect_toolbar(true);
     desk.settle();
     assert!(desk.app.workspace.mode == Preview::Adjusted);
-    assert!(desk.app.requested_adjusted);
+    assert!(desk.app.preview.latest().adjusted);
     assert_eq!(
-        desk.app.preview.as_ref().unwrap().1,
+        desk.app.preview.frame().unwrap().cover,
         desk.app.doc().unwrap().source.size()
     );
     desk.effect_toolbar(true);
     desk.settle();
     assert!(desk.app.workspace.mode == Preview::Dithered);
-    assert!(!desk.app.requested_adjusted);
+    assert!(!desk.app.preview.latest().adjusted);
     assert_eq!(desk.app.store.active.params, edited);
     desk.app.step_history(Step::Back);
     assert_eq!(desk.app.store.active.params, original);
@@ -105,7 +113,7 @@ fn effects_display_processing_order_and_keep_controls_with_the_effect() {
         let pos = desk
             .draw(vec![])
             .into_iter()
-            .rfind(|(s, r)| s == label && r.left() > 850.)
+            .rfind(|(s, _)| s == label)
             .unwrap_or_else(|| panic!("missing {label}"))
             .1
             .center();
@@ -152,11 +160,11 @@ fn effects_display_processing_order_and_keep_controls_with_the_effect() {
         ..Effect::new(EffectKind::Sort)
     });
     let before = desk.app.store.active.params.clone();
-    let labels = desk.draw(vec![]);
+    let labels = desk.inspector_labels();
     let y = |name: &str| {
         labels
             .iter()
-            .find(|(s, r)| s == name && r.left() > 1000.)
+            .find(|(s, _)| s == name)
             .unwrap_or_else(|| panic!("missing {name}"))
             .1
             .center()
@@ -188,28 +196,23 @@ fn registration_and_wear_follow_the_active_print_settings() {
     desk.app.store.active.params.knockout = false;
     desk.effect_toolbar(false);
     desk.open_controls("Paper and ink");
-    let visible = |desk: &mut Desk, name: &str| {
-        desk.draw(vec![])
-            .iter()
-            .any(|(s, r)| s == name && r.left() > 1000.)
-    };
-    assert!(!visible(&mut desk, "X offset"));
+    assert!(!desk.inspector_shows("X offset"));
     desk.open_controls("Registration");
-    assert!(visible(&mut desk, "X offset"));
-    assert!(!visible(&mut desk, "Seed"));
+    assert!(desk.inspector_shows("X offset"));
+    assert!(!desk.inspector_shows("Seed"));
     desk.app.store.active.params.print.drift = 10.;
-    assert!(visible(&mut desk, "Seed"));
+    assert!(desk.inspector_shows("Seed"));
     desk.app.store.active.params.knockout = true;
-    assert!(!visible(&mut desk, "X offset"));
-    assert!(!visible(&mut desk, "Seed"));
+    assert!(!desk.inspector_shows("X offset"));
+    assert!(!desk.inspector_shows("Seed"));
     desk.app.store.active.params.mode = Mode::Tonal;
-    assert!(!visible(&mut desk, "Registration"));
+    assert!(!desk.inspector_shows("Registration"));
     desk.open_controls("Wear");
     for label in ["Pressure", "Dropout", "Streaks"] {
-        assert!(visible(&mut desk, label), "{label}");
+        assert!(desk.inspector_shows(label), "{label}");
     }
     desk.app.store.active.params.print.dropout = 5.;
-    assert!(visible(&mut desk, "Seed"));
+    assert!(desk.inspector_shows("Seed"));
 }
 
 #[test]
@@ -265,8 +268,7 @@ fn new_effects_keep_detail_controls_folded() {
         desk.open_controls(title);
     }
     for (kind, primary, label) in [
-        (EffectKind::Sharpen, "Strength", "Threshold"),
-        (EffectKind::Noise, "Strength", "Seed"),
+        (EffectKind::Glow, "Strength", "Threshold"),
         (EffectKind::Phosphor, "Strength", "Persistence"),
         (EffectKind::Chromatic, "Strength", "Angle"),
         (EffectKind::Separation, "Distance", "Angle"),
@@ -275,17 +277,10 @@ fn new_effects_keep_detail_controls_folded() {
         (EffectKind::Slices, "Offset", "Shift"),
     ] {
         desk.app.store.active.params.effects = vec![Effect::new(kind)];
-        let visible = |desk: &mut Desk, name: &str| {
-            desk.draw(vec![])
-                .iter()
-                .any(|(t, r)| t == name && r.left() > 1000.)
-        };
-        assert!(visible(&mut desk, primary));
-        assert!(!visible(&mut desk, label));
-        assert!(!visible(&mut desk, "Radius"));
+        assert!(desk.inspector_shows(primary));
+        assert!(!desk.inspector_shows(label));
         desk.open_controls("Advanced");
-        assert!(visible(&mut desk, label));
-        assert_eq!(visible(&mut desk, "Radius"), kind == EffectKind::Sharpen);
+        assert!(desk.inspector_shows(label));
     }
 }
 
@@ -324,14 +319,9 @@ fn effect_menu_offers_pixel_tools_and_image_owns_the_filters() {
     for title in ["Pattern", "Colour", "Effects"] {
         desk.open_controls(title);
     }
-    let visible = |desk: &mut Desk, label: &str| {
-        desk.draw(vec![])
-            .iter()
-            .any(|(s, r)| s == label && r.left() > 1000.)
-    };
-    assert!(visible(&mut desk, "Blur"));
-    assert!(!visible(&mut desk, "Median"));
+    assert!(desk.inspector_shows("Blur"));
+    assert!(!desk.inspector_shows("Median"));
     desk.open_controls("Advanced");
-    assert!(visible(&mut desk, "Median"));
-    assert!(visible(&mut desk, "Gaussian noise"));
+    assert!(desk.inspector_shows("Median"));
+    assert!(desk.inspector_shows("Gaussian noise"));
 }

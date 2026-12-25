@@ -9,7 +9,6 @@ enum View {
     #[default]
     Spectrum,
     Channels,
-    #[serde(alias = "Swatches")]
     Tones,
 }
 
@@ -17,15 +16,20 @@ fn paint([r, g, b]: Rgb) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-pub(super) fn button(ui: &mut Ui, colour: &mut Rgb) -> egui::Response {
-    let mut response = ui.add(
+pub(super) fn swatch(ui: &mut Ui, colour: Rgb) -> egui::Response {
+    ui.add(
         egui::Button::new("")
-            .fill(paint(*colour))
+            .fill(paint(colour))
             .min_size(ui.spacing().interact_size),
-    );
+    )
+}
+
+pub(super) fn button(ui: &mut Ui, colour: &mut Rgb) -> egui::Response {
+    let mut response = swatch(ui, *colour);
     let before = *colour;
     popup(
         egui::Popup::from_toggle_button_response(&response),
+        0,
         colour,
         None,
     );
@@ -35,7 +39,12 @@ pub(super) fn button(ui: &mut Ui, colour: &mut Rgb) -> egui::Response {
     response
 }
 
-pub(super) fn popup(popup: egui::Popup<'_>, colour: &mut Rgb, sampling: Option<&mut bool>) {
+pub(super) fn popup(
+    popup: egui::Popup<'_>,
+    ink: usize,
+    colour: &mut Rgb,
+    sampling: Option<&mut bool>,
+) {
     let close = if sampling.as_deref() == Some(&true) {
         egui::PopupCloseBehavior::IgnoreClicks
     } else {
@@ -47,7 +56,7 @@ pub(super) fn popup(popup: egui::Popup<'_>, colour: &mut Rgb, sampling: Option<&
         .width(268.)
         .show(|ui| {
             ui.set_width(268.);
-            editor(ui, colour, sampling);
+            ui.push_id(ink, |ui| editor(ui, colour, sampling));
         });
 }
 

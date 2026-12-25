@@ -75,7 +75,7 @@ fn projects_round_trip_and_detect_mismatches() {
             )]
             .into(),
             params: p,
-            snapshots: vec![Snapshot {
+            variations: vec![Variation {
                 name: "Before".into(),
                 created: 13,
                 params: Params {
@@ -187,7 +187,7 @@ fn exchange_inks() {
     let dir = std::env::temp_dir().join(format!("hg-inks-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let colours = [[0, 20, 150], [0, 20, 150], [255, 255, 255], [1, 2, 3]];
-    for ext in ["ase", "pal", "gpl", "json", "png", "hex"] {
+    for ext in ["ase", "pal", "gpl", "json", "png", "hex", "txt"] {
         let path = dir.join(format!("test.{ext}"));
         halfgrain::inks::save(&path, &colours).unwrap();
         assert_eq!(halfgrain::inks::load(&path).unwrap(), colours, "{ext}");
@@ -447,7 +447,7 @@ fn native_sequence_preserves_partial_cells_and_alpha() {
 
 #[test]
 fn strict_parameters_and_effect_identity() {
-    use halfgrain::engine::effects::Field;
+    use halfgrain::engine::effects::{EffectKind, Field};
     use halfgrain::motion::{Property, Timeline, Track};
     assert!(serde_json::from_str::<Params>(r#"{"constrast":1}"#).is_err());
     let stack = vec![serde_json::json!({}); MAX_EFFECTS + 1];
@@ -459,9 +459,14 @@ fn strict_parameters_and_effect_identity() {
     let ids: std::collections::HashSet<_> = p.effects.iter().map(|e| e.id).collect();
     assert_eq!(ids.len(), 3);
     assert!(!ids.contains(&0));
+    assert!(
+        serde_json::from_str::<Track>(r#"{"property":{"effect":{"id":1,"field":"amount"}}}"#)
+            .is_err()
+    );
     let t = Timeline {
         tracks: vec![Track::new(Property::Effect {
             id: 1,
+            kind: EffectKind::Glow,
             field: Field::Amount,
         })],
         ..Default::default()
@@ -471,18 +476,13 @@ fn strict_parameters_and_effect_identity() {
 
 #[test]
 fn blur_does_not_import_hidden_colour() {
-    use halfgrain::engine::effects::{Effect, EffectKind};
     let mut bytes = [255, 255, 255, 255].repeat(1600);
     bytes[..4].copy_from_slice(&[0, 0, 0, 0]);
     let src = Source::new(1600, 1, 1600, 1, &bytes);
-    for before in [true, false] {
+    for linear_filters in [true, false] {
         let p = Params {
-            effects: vec![Effect {
-                before,
-                amount: 100.,
-                size: 4.,
-                ..Effect::new(EffectKind::Blur)
-            }],
+            blur: 100.,
+            linear_filters,
             ..Default::default()
         };
         let f = RenderRequest::production(&src, &p, Output::Source)

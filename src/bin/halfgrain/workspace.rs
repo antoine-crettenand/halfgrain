@@ -1,5 +1,7 @@
 use super::*;
 
+const TOOLBAR_FEEDBACK_WIDTH: f32 = 1220.;
+
 #[derive(Default, PartialEq, Clone, Copy)]
 pub(super) enum Preview {
     Original,
@@ -28,6 +30,8 @@ pub(super) struct Workspace {
     pub(super) tab: Tab,
     #[serde(skip)]
     pub(super) styles: Option<styles::Styles>,
+    #[serde(skip)]
+    pub(super) library_tab: Option<styles::Collection>,
     pub(super) hide_left: bool,
     pub(super) hide_right: bool,
     previous_panels: Option<(bool, bool)>,
@@ -121,7 +125,7 @@ impl App {
     }
 
     pub(super) fn open_images(&self) {
-        if let Some(paths) = image_dialog().pick_files() {
+        if let Some(paths) = open_dialog().pick_files() {
             self.worker.open(paths);
         }
     }
@@ -140,8 +144,11 @@ impl App {
         if !self.workspace.hide_left || !self.workspace.hide_right {
             self.workspace.previous_panels = None;
         }
-        let compact = ui.available_width() < 900.;
-        let button_width = if compact { 64. } else { 76. };
+        let button_width = if ui.available_width() < 900. {
+            64.
+        } else {
+            76.
+        };
         let width = 3. * button_width + 2. * design::SEGMENT_GAP;
         let wing = (ui.available_width() - width) / 2. - ui.spacing().item_spacing.x;
         ui.spacing_mut().interact_size.y = design::CONTROL_HEIGHT;
@@ -149,10 +156,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.set_height(28.);
             let (_, left) = ui.allocate_space(vec2(wing, 28.));
-            self.toolbar_actions(
-                &mut ui.new_child(egui::UiBuilder::new().max_rect(left)),
-                compact,
-            );
+            self.toolbar_actions(&mut ui.new_child(egui::UiBuilder::new().max_rect(left)));
             ui.allocate_ui_with_layout(
                 vec2(width, design::CONTROL_HEIGHT),
                 egui::Layout::top_down(egui::Align::Min),
@@ -208,37 +212,44 @@ impl App {
         });
     }
 
-    fn toolbar_actions(&mut self, ui: &mut Ui, compact: bool) {
+    fn toolbar_actions(&mut self, ui: &mut Ui) {
+        let compact = ui.available_width() < 420.;
         ui.spacing_mut().item_spacing.x = design::BUTTON_GAP;
         if compact {
             ui.spacing_mut().item_spacing.x = design::SEGMENT_GAP;
             ui.spacing_mut().button_padding.x = design::BUTTON_GAP;
+            if ui.available_width() < 320. {
+                ui.spacing_mut().button_padding.x = design::SEGMENT_GAP;
+                ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
+            }
         }
         panel_button(ui, &mut self.workspace.hide_left, true);
         self.project_menu(ui, compact);
-        let styles = Icon::Styles.toolbar_label("Styles", compact);
+        let library = egui::Button::new(Icon::Library.toolbar_label("Library", compact))
+            .frame_when_inactive(false);
         if ui
-            .add(egui::Button::new(styles).frame_when_inactive(false))
+            .add_enabled(self.doc().is_some(), library)
+            .on_hover_text("Browse style presets, my styles and project variations")
             .clicked()
         {
-            self.workspace.styles = Some(styles::Styles::new(self));
+            self.dispatch(ui.ctx(), Command::View(ViewAction::Library));
         }
-        let open = self.snapshots_visible();
-        let snapshots = Icon::Snapshots.toolbar_label("Snapshots", compact);
+        let open = self.timeline_visible();
+        let timeline = Icon::Timeline.toolbar_label("Timeline", compact);
         if ui
-            .add_enabled(self.doc().is_some(), widgets::segment(open, snapshots))
+            .add_enabled(self.doc().is_some(), widgets::segment(open, timeline))
             .on_hover_text(if open {
-                "Hide snapshots\nCapture snapshot  ⌘K"
+                "Hide timeline"
             } else {
-                "Show snapshots\nCapture snapshot  ⌘K"
+                "Show timeline"
             })
             .clicked()
         {
-            self.dispatch(ui.ctx(), Command::View(ViewAction::Snapshots));
+            self.dispatch(ui.ctx(), Command::View(ViewAction::Timeline));
         }
         ui.separator();
         self.history_buttons(ui);
-        if ui.ctx().content_rect().width() >= 1050. {
+        if ui.ctx().content_rect().width() >= TOOLBAR_FEEDBACK_WIDTH {
             self.workspace.feedback.show(ui);
         }
     }
@@ -246,29 +257,7 @@ impl App {
     pub(super) fn footer(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.set_height(18.);
-            let open = self.studio.player.open;
-            let toggle = egui::Button::selectable(
-                open,
-                (
-                    Icon::Timeline.atom(),
-                    egui::RichText::new("Timeline").small(),
-                ),
-            )
-            .small()
-            .min_size(vec2(64., 18.));
-            if ui
-                .add_enabled(self.doc().is_some(), toggle)
-                .on_hover_text(if open {
-                    "Hide timeline"
-                } else {
-                    "Show timeline"
-                })
-                .clicked()
-            {
-                self.dispatch(ui.ctx(), Command::View(ViewAction::Timeline));
-            }
             if let Some(d) = self.doc() {
-                ui.separator();
                 ui.add_sized(
                     [ui.available_width().min(120.), 18.],
                     egui::Label::new(egui::RichText::new(&d.name).small()).truncate(),
@@ -285,14 +274,14 @@ impl App {
                     self.workspace.zoom * ui.ctx().pixels_per_point() * 100.
                 ));
             }
-            if ui.ctx().content_rect().width() < 1050. {
+            if ui.ctx().content_rect().width() < TOOLBAR_FEEDBACK_WIDTH {
                 let width = (ui.available_width() - 275.).clamp(0., 250.);
                 ui.allocate_ui(vec2(width, 18.), |ui| self.workspace.feedback.show(ui));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.preview_status(ui);
                 self.quality_menu(ui);
-                let status = self.preview_error.as_ref().unwrap_or(&self.status);
+                let status = self.preview.error().unwrap_or(&self.status);
                 if !status.is_empty() {
                     ui.separator();
                     ui.add(egui::Label::new(egui::RichText::new(status).small()).truncate())
@@ -303,7 +292,7 @@ impl App {
     }
 
     fn preview_status(&self, ui: &mut Ui) {
-        let updating = self.rendering || self.dragging;
+        let updating = self.preview.pending() || self.dragging;
         let busy = updating || self.exporting;
         if busy {
             ui.add(egui::Spinner::new().size(12.));
@@ -312,7 +301,7 @@ impl App {
             "Exporting"
         } else if updating {
             "Rendering"
-        } else if self.preview.is_some() {
+        } else if self.preview.frame().is_some() {
             "Preview ready"
         } else {
             "Idle"
@@ -321,8 +310,8 @@ impl App {
     }
 
     fn quality_menu(&mut self, ui: &mut Ui) {
-        let label = egui::RichText::new(format!("Preview: {}", self.quality.label()));
-        let mut quality = self.quality;
+        let label = egui::RichText::new(format!("Preview: {}", self.preview.quality().label()));
+        let mut quality = self.preview.quality();
         ui.spacing_mut().button_padding.y = 0.;
         ui.spacing_mut().interact_size.y = 16.;
         ui.menu_button((Icon::Preview.atom(), label.small()), |ui| {

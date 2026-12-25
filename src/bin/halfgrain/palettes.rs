@@ -1,10 +1,12 @@
 use super::*;
 use halfgrain::params::Rgb;
 
+mod adjust;
 mod pair;
 
 #[derive(Default)]
 pub(super) struct Palettes {
+    pub(super) adjustment: Option<adjust::Adjustment>,
     pub(super) sampling: Option<usize>,
     pub(super) saved: Library<Vec<Swatch>>,
     pub(super) name: Option<String>,
@@ -273,14 +275,16 @@ fn ink_shortcuts(
 }
 
 impl App {
-    pub(super) fn clear_ink_pairs(&mut self) {
-        remap_ink_pairs(&mut self.store.active.params, |_| None);
+    pub(super) fn replace_palette(&mut self, palette: Option<Vec<Swatch>>) {
+        let p = &mut self.store.active.params;
+        p.palette = palette;
+        p.recolour_reference = None;
+        remap_ink_pairs(p, |_| None);
     }
 
     pub(super) fn choose_palette(&mut self, pal: Option<Vec<Swatch>>) {
         self.set_colour_mode(Mode::Indexed);
-        self.store.active.params.palette = pal;
-        self.clear_ink_pairs();
+        self.replace_palette(pal);
         self.store.active.params.disabled_inks.clear();
         self.store.active.params.ink_edits.clear();
         self.selected.clear();
@@ -325,7 +329,7 @@ fn remove_ink(pal: &mut Vec<Swatch>, index: usize, p: &mut Params) -> bool {
     if !pal
         .iter()
         .enumerate()
-        .any(|(i, s)| keep(i, s) && !s.off && s.merged.is_none())
+        .any(|(i, s)| keep(i, s) && s.active())
     {
         return false;
     }
@@ -346,6 +350,16 @@ fn remove_ink(pal: &mut Vec<Swatch>, index: usize, p: &mut Params) -> bool {
     true
 }
 
+fn ink_group_locks(inks: &[Swatch], locked: &[Rgb]) -> Vec<bool> {
+    let mut groups = vec![false; inks.len()];
+    for (i, ink) in inks.iter().enumerate() {
+        if locked.contains(&ink.source) {
+            groups[ink.merged.unwrap_or(i)] = true;
+        }
+    }
+    groups
+}
+
 fn padlock(painter: &egui::Painter, swatch: Rect, rgb: Rgb) {
     let ink = design::ink_on(rgb);
     let body = Rect::from_min_size(swatch.left_bottom() + vec2(3., -9.), vec2(8., 6.));
@@ -358,6 +372,26 @@ fn padlock(painter: &egui::Painter, swatch: Rect, rgb: Rgb) {
 }
 
 impl App {
+    pub(crate) fn current_palette(&self) -> Option<&[Swatch]> {
+        let p = &self.store.active.params;
+        if p.mode != Mode::Indexed {
+            return None;
+        }
+        p.palette
+            .as_deref()
+            .or_else(|| {
+                if self.preview.pending()
+                    || self.previewing_variations()
+                    || self.studio.player.extracting_inks()
+                {
+                    None
+                } else {
+                    self.extracted.as_deref()
+                }
+            })
+            .filter(|inks| !inks.is_empty())
+    }
+
     pub(super) fn palette_ui(&mut self, ui: &mut Ui) {
         let p = &self.store.active.params;
         let automatic = p.palette.is_none();
@@ -368,7 +402,8 @@ impl App {
             .or(self.extracted.as_ref())
             .cloned()
             .unwrap_or_default();
-        let waiting = automatic && (pal.is_empty() || (self.rendering && self.selected.is_empty()));
+        let waiting =
+            automatic && (pal.is_empty() || (self.preview.pending() && self.selected.is_empty()));
         if p.mode == Mode::Indexed && !p.split_enabled() && p.two_colour() {
             let negative = pair::negative(p);
             ui.add_enabled_ui(!waiting, |ui| {
@@ -411,8 +446,8 @@ impl App {
                         .clicked()
                     {
                         ui.close();
-                        if let Some(f) = image_dialog().pick_file() {
-                            self.refresh();
+                        if let Some(f) = image_only_dialog().pick_file() {
+                            self.revision += 1;
                             self.worker.palette_from(
                                 f,
                                 self.store.active.params.colours,
@@ -421,10 +456,7 @@ impl App {
                         }
                     }
                     ui.separator();
-                    if ui.selectable_label(false, "Colour laboratory…").clicked() {
-                        self.lab.open = true;
-                        ui.close();
-                    }
+                    self.adjust_palette_entry(ui);
                 });
         });
         if automatic {
@@ -456,16 +488,30 @@ impl App {
     }
 
     pub(super) fn toggle_lock(&mut self, colour: Rgb) {
-        let locks = &mut self.store.active.params.locked;
-        if locks.contains(&colour) {
-            locks.retain(|c| *c != colour);
-        } else if locks.len() < 64 {
-            locks.push(colour);
-            self.store.active.params.colours = self.store.active.params.colours.max(locks.len());
+        let p = &mut self.store.active.params;
+        if p.locked.contains(&colour) {
+            p.locked.retain(|c| *c != colour);
+        } else if p.locked.len() < 64 {
+            p.locked.push(colour);
+            p.colours = p.colours.max(p.locked.len());
         }
     }
 
-    fn swatch(&self, ui: &mut Ui, i: usize, ink: &Swatch) -> egui::Response {
+    fn toggle_group_lock(&mut self, inks: &[Swatch], index: usize) {
+        let locks = &mut self.store.active.params.locked;
+        let source = inks[index].source;
+        let hidden = |c: &Rgb| {
+            inks.iter()
+                .any(|ink| ink.merged == Some(index) && ink.source == *c)
+        };
+        if locks.iter().any(hidden) {
+            locks.retain(|c| *c != source && !hidden(c));
+        } else {
+            self.toggle_lock(source);
+        }
+    }
+
+    fn swatch(&self, ui: &mut Ui, i: usize, ink: &Swatch, locked: bool) -> egui::Response {
         let (rect, r) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
         let [cr, cg, cb] = ink.print;
         ui.painter()
@@ -490,7 +536,6 @@ impl App {
                 Stroke::new(2.0, Color32::BLACK),
             );
         }
-        let locked = self.store.active.params.locked.contains(&ink.source);
         if locked {
             padlock(ui.painter(), rect, ink.print);
         }
@@ -518,7 +563,7 @@ impl App {
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(status) = ink_status(ink, &self.coverage) {
+                if let Some(status) = ink_status(ink, self.preview.coverage()) {
                     ui.weak(status);
                 }
             });
@@ -566,7 +611,7 @@ impl App {
 
     fn ink_shortcut(&mut self, pal: &mut [Swatch], i: usize, m: Modifiers) -> bool {
         if m.alt {
-            self.toggle_lock(pal[i].source);
+            self.toggle_group_lock(pal, i);
         } else if m.command && !self.selected.is_empty() {
             let from: Vec<_> = self.selected.iter().copied().filter(|s| *s != i).collect();
             if from.is_empty() {
@@ -596,12 +641,13 @@ impl App {
             ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
             let mut action = None;
             let m = ui.input(|input| input.modifiers);
+            let locked = ink_group_locks(pal, &self.store.active.params.locked);
             for (i, ink) in pal
                 .iter()
                 .enumerate()
                 .filter(|(_, ink)| ink.merged.is_none())
             {
-                let r = self.swatch(ui, i, ink);
+                let r = self.swatch(ui, i, ink, locked[i]);
                 if r.secondary_clicked() {
                     action = Some(if m.alt {
                         InkAction::Remove(i)
@@ -673,7 +719,11 @@ impl App {
             edited |= !automatic;
         }
         if edited {
-            self.store.active.params.palette = Some(pal);
+            let p = &mut self.store.active.params;
+            if p.palette.as_ref().is_none_or(|old| old.len() != pal.len()) {
+                p.recolour_reference = None;
+            }
+            p.palette = Some(pal);
         }
     }
 
@@ -700,7 +750,7 @@ impl App {
         {
             sampling = false;
         }
-        picker::popup(popup, &mut colour, Some(&mut sampling));
+        picker::popup(popup, index, &mut colour, Some(&mut sampling));
         if !egui::Popup::is_id_open(&anchor.ctx, id) {
             self.selected.clear();
             sampling = false;
@@ -756,6 +806,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duplicate_swatch_does_not_unlock_another_groups_hidden_sources() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = App::new(&cc, vec![]);
+        let mut inks = [[22; 3], [98; 3], [98; 3]].map(Swatch::new);
+        merge(&mut inks, &[0], 1);
+        app.choose_palette(Some(inks.to_vec()));
+        app.toggle_lock(inks[0].source);
+        app.ink_shortcut(&mut inks, 2, Modifiers::ALT);
+        assert_eq!(app.store.active.params.locked, [[22; 3], [98; 3]]);
+        app.ink_shortcut(&mut inks, 1, Modifiers::ALT);
+        assert!(app.store.active.params.locked.is_empty());
+    }
+
     #[test]
     fn editing_a_locked_ink_preserves_matching_and_updates_merged_output() {
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -825,17 +889,15 @@ mod tests {
             let height = if count < 8 { one_row } else { one_row + 33. };
             app.store.active.params.colours = count;
             app.extracted = Some((0..count).map(|v| Swatch::new([v as u8; 3])).collect());
-            app.rendering = false;
+            app.preview.invalidate();
             assert_eq!(measure(&mut app), height, "ready, {count} inks");
             app.refresh();
-            app.rendering = true;
+            app.preview.begin(false, None, false);
             assert_eq!(app.extracted.as_ref().unwrap().len(), count);
             assert_eq!(measure(&mut app), height, "pending, {count} inks");
         }
-        let event = app
-            .events
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
+        let event = crate::tests::TestWait::new("opening the sample for palette extraction")
+            .next_event(&app);
         let Event::Opened(document) = event else {
             panic!("sample failed to open")
         };
@@ -983,7 +1045,7 @@ mod hint_tests {
         let ctx = egui::Context::default();
         let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), vec![]);
         let mut ink = Swatch::new([16, 32, 48]);
-        app.coverage = vec![
+        let coverage = vec![
             Coverage {
                 ink: ink.print,
                 share: 0.75,
@@ -995,6 +1057,12 @@ mod hint_tests {
                 plate: None,
             },
         ];
+        app.preview.display(
+            &ctx,
+            egui::ColorImage::filled([1, 1], Color32::BLACK),
+            (1, 1),
+            coverage,
+        );
         let labels = |app: &App, ink: &Swatch, locked| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.ink_hint(ui, 0, ink, locked)

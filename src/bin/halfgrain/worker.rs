@@ -35,7 +35,7 @@ pub(super) enum Event {
     Poster(u64, Result<ColorImage>),
     SaveFailed(u64, String),
     Saved(u64, PathBuf, Box<Session>, bool, Revision),
-    Snapshot(u64, u64, bool, ColorImage),
+    Variation(u64, u64, Option<Weak<Source>>, ColorImage),
 
     Opened(OpenedDocument),
     Preview(PreviewResult),
@@ -43,7 +43,7 @@ pub(super) enum Event {
         id: u64,
         error: String,
     },
-    StyleTile(Weak<()>, String, ColorImage, Vec<Rgb>),
+    StyleTile(Weak<()>, super::styles::Item, ColorImage, Vec<Rgb>),
     Tile {
         token: Weak<()>,
         id: u64,
@@ -147,16 +147,65 @@ pub(super) struct PlaybackFrame {
     pub smoothing: f64,
 }
 
+pub(super) enum PreviewContent {
+    Live {
+        params: Box<Params>,
+        adjusted: bool,
+        solo: Option<usize>,
+        image_drag: Option<Arc<Params>>,
+        steady: Option<PlaybackFrame>,
+    },
+    Variations(Box<motion::VariationFrame>),
+}
+
 pub(super) struct PreviewJob {
-    pub(super) adjusted: bool,
     pub(super) video: Option<VideoRequest>,
     pub(super) id: u64,
     pub(super) source: Arc<Source>,
     pub(super) proxy: Arc<Source>,
-    pub(super) params: Params,
-    pub(super) image_drag: Option<Arc<Params>>,
+    pub(super) content: PreviewContent,
     pub(super) quality: Quality,
-    pub(super) steady: Option<PlaybackFrame>,
+}
+
+impl PreviewJob {
+    fn render(
+        &mut self,
+        cache: &mut RenderContext,
+        playback: &mut Playback,
+        side: usize,
+    ) -> Result<engine::RenderedFrame> {
+        match &mut self.content {
+            PreviewContent::Variations(frame) => {
+                *playback = Playback::default();
+                cache.preview_variations(&self.source, frame, self.quality, side)
+            }
+            PreviewContent::Live {
+                params,
+                adjusted,
+                solo,
+                image_drag,
+                steady,
+            } => {
+                if let Some(start) = image_drag
+                    && params.mode == Mode::Indexed
+                    && params.palette.is_none()
+                {
+                    params.palette = Some(cache.drag_palette(&self.source, start, params));
+                }
+                let mut request = RenderRequest::preview(&self.source, params, self.quality, side);
+                if let Some((amount, memory)) = playback.follow(*steady, self.quality, params) {
+                    request = request.temporal(amount, memory);
+                }
+                if *adjusted {
+                    cache.preview_adjusted(request)
+                } else if let Some(plate) = *solo {
+                    cache.preview_plate(request, plate)
+                } else {
+                    cache.render(request)
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -166,16 +215,19 @@ struct Playback {
 }
 
 impl Playback {
-    fn follow(&mut self, job: &PreviewJob) -> Option<(f64, &mut engine::Memory)> {
-        let Some(current) = job
-            .steady
-            .filter(|f| f.smoothing > 0. || job.params.effects.iter().any(|e| e.persistent()))
+    fn follow(
+        &mut self,
+        frame: Option<PlaybackFrame>,
+        quality: Quality,
+        params: &Params,
+    ) -> Option<(f64, &mut engine::Memory)> {
+        let Some(current) =
+            frame.filter(|f| f.smoothing > 0. || params.effects.iter().any(|e| e.persistent()))
         else {
-            self.next = None;
-            self.memory.clear();
+            *self = Self::default();
             return None;
         };
-        if current.frame == current.start || self.next != Some((current, job.quality)) {
+        if current.frame == current.start || self.next != Some((current, quality)) {
             self.memory.clear();
         }
         self.next = Some((
@@ -183,7 +235,7 @@ impl Playback {
                 frame: current.frame + 1,
                 ..current
             },
-            job.quality,
+            quality,
         ));
         Some((current.smoothing, &mut self.memory))
     }
@@ -260,29 +312,12 @@ impl Worker {
                 }
                 let side = repaint.input(|i| i.max_texture_side);
                 let (video, (r, elapsed)) = match decode(&mut stream, &mut job).and_then(|video| {
-                    let steady = playback.follow(&job);
                     let start = Instant::now();
                     if video.is_none() {
                         cache.set_proxy(&job.source, &job.proxy);
                     }
-                    if let Some(start) = &job.image_drag
-                        && job.params.mode == Mode::Indexed
-                        && job.params.palette.is_none()
-                    {
-                        job.params.palette =
-                            Some(cache.drag_palette(&job.source, start, &job.params));
-                    }
-                    let mut request =
-                        RenderRequest::preview(&job.source, &job.params, job.quality, side);
-                    if let Some((amount, memory)) = steady {
-                        request = request.temporal(amount, memory);
-                    }
-                    let result = if job.adjusted {
-                        cache.preview_adjusted(request)
-                    } else {
-                        cache.render(request)
-                    };
-                    result.map(|r| (video, (r, start.elapsed())))
+                    job.render(&mut cache, &mut playback, side)
+                        .map(|r| (video, (r, start.elapsed())))
                 }) {
                     Ok(r) => r,
                     Err(e) => {
@@ -316,8 +351,8 @@ impl Worker {
         previews
     }
 
-    pub(super) fn preview(&self, job: PreviewJob, dragging: bool) {
-        let lane = if dragging {
+    pub(super) fn preview(&self, job: PreviewJob, transient: bool) {
+        let lane = if transient {
             &self.drags
         } else {
             &self.previews
@@ -430,7 +465,7 @@ impl Worker {
             })
         });
     }
-    pub(super) fn snapshots(
+    pub(super) fn variations(
         &self,
         id: u64,
         source: Arc<Source>,
@@ -447,13 +482,15 @@ impl Worker {
                     if large { 2048 } else { 144 },
                 )) {
                     Ok(r) => {
-                        let mut image = to_image(&r.px, r.width, r.height);
-                        if !large {
-                            image = super::fit_texture(image, 144);
-                        }
-                        send(Event::Snapshot(id, key, large, image));
+                        let image = to_image(&r.px, r.width, r.height);
+                        send(Event::Variation(
+                            id,
+                            key,
+                            large.then(|| Arc::downgrade(&source)),
+                            image,
+                        ));
                     }
-                    Err(e) => send(Event::Message(format!("Snapshot unavailable: {e}"))),
+                    Err(e) => send(Event::Message(format!("Variation unavailable: {e}"))),
                 }
             }
         })
@@ -565,6 +602,9 @@ impl Worker {
                     ExportKind::Layers { dir, .. } => {
                         format!("Saved {} ink layers in {}", paths.len(), dir.display())
                     }
+                    ExportKind::Print { dir, .. } => {
+                        format!("Saved {} print files in {}", paths.len(), dir.display())
+                    }
                     ExportKind::Image(path) | ExportKind::Vector { path, .. } => {
                         format!("Saved {}", path.display())
                     }
@@ -621,30 +661,23 @@ mod tests {
                 8,
                 &[level, level, level, 255].repeat(64),
             ));
-            let job = PreviewJob {
-                source: source.clone(),
-                proxy: source.clone(),
-                quality: Quality::Full,
-                steady: Some(PlaybackFrame {
-                    document,
-                    frame,
-                    start: timeline.start_frame,
-                    smoothing: 0.,
-                }),
-                adjusted: false,
-                video: None,
-                id: frame as u64,
-                image_drag: None,
-                params: Params {
-                    effects: vec![Effect {
-                        angle: 50.,
-                        ..Effect::new(EffectKind::Phosphor)
-                    }],
-                    ..Default::default()
-                },
+            let current = PlaybackFrame {
+                document,
+                frame,
+                start: timeline.start_frame,
+                smoothing: 0.,
             };
-            let (amount, memory) = playback.follow(&job).unwrap();
-            RenderRequest::preview(&source, &job.params, job.quality, 512)
+            let params = Params {
+                effects: vec![Effect {
+                    angle: 50.,
+                    ..Effect::new(EffectKind::Phosphor)
+                }],
+                ..Default::default()
+            };
+            let (amount, memory) = playback
+                .follow(Some(current), Quality::Full, &params)
+                .unwrap();
+            RenderRequest::preview(&source, &params, Quality::Full, 512)
                 .temporal(amount, memory)
                 .render()
                 .unwrap()

@@ -33,7 +33,7 @@ jobs:
           if ! command -v ffmpeg || ! command -v ffprobe; then
             brew install ffmpeg
           fi
-          cargo test --locked --bin halfgrain --test studio --test mp4 -- --ignored --skip animation_preview_benchmark
+          cargo test --locked --bin halfgrain --test studio --test mp4 --test variation_transitions -- --ignored --skip animation_preview_benchmark
       - name: Test third-party notice collection
         run: python3 -B scripts/test-notices.py
       - name: Build and verify macOS package

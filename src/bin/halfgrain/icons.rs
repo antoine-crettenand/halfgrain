@@ -3,8 +3,9 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
     File,
+    Library,
     Styles,
-    Snapshots,
+    Variations,
     Undo,
     Redo,
     Fit,
@@ -137,6 +138,12 @@ impl Icon {
                 ]);
                 line(&[(-6., -1.), (6., -1.)]);
             }
+            Self::Library => {
+                for x in [-6., -2.5, 1.] {
+                    line(&[(x, -5.5), (x, 5.5)]);
+                }
+                line(&[(3.5, -5.), (6.5, 5.5)]);
+            }
             Self::Styles => {
                 for (y, x) in [(-4., -2.), (0., 2.), (4., -1.)] {
                     line(&[(-6., y), (x - 1.5, y)]);
@@ -144,7 +151,7 @@ impl Icon {
                     pen.circle_stroke(at(x, y), 1.5, stroke);
                 }
             }
-            Self::Snapshots => {
+            Self::Variations => {
                 pen.rect_stroke(
                     Rect::from_center_size(at(1.5, -1.5), vec2(10., 8.)),
                     1.5,

@@ -2,6 +2,8 @@ use super::*;
 use files::ExportKind;
 use halfgrain::engine::dither_grid;
 
+mod print;
+
 #[derive(Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Format {
     #[default]
@@ -18,14 +20,30 @@ pub(super) struct Options {
     #[serde(skip)]
     batch: bool,
     stretch: bool,
+    for_print: bool,
+    print: files::PrintOptions,
 }
 
 impl Format {
-    fn destination(self, dialog: rfd::FileDialog, name: String, black: bool) -> Option<ExportKind> {
+    fn destination(
+        self,
+        dialog: rfd::FileDialog,
+        name: String,
+        black: bool,
+        print: Option<&files::PrintOptions>,
+    ) -> Option<ExportKind> {
         match self {
-            Self::Layers => dialog
-                .pick_folder()
-                .map(|dir| ExportKind::Layers { dir, stem: name }),
+            Self::Layers => {
+                let dir = dialog.pick_folder()?;
+                Some(match print {
+                    Some(options) => ExportKind::Print {
+                        dir,
+                        stem: name,
+                        options: options.clone(),
+                    },
+                    None => ExportKind::Layers { dir, stem: name },
+                })
+            }
             Self::Png => image_path(dialog, &name, "png").map(ExportKind::Image),
             Self::Svg => {
                 image_path(dialog, &name, "svg").map(|path| ExportKind::Vector { path, black })
@@ -48,6 +66,7 @@ impl App {
             return;
         };
         let source = doc.source.clone();
+        let doc_id = doc.id;
         let name = doc.name.clone();
         let video = doc.book.timeline.clip.is_some();
         if video {
@@ -58,6 +77,7 @@ impl App {
         let options = &mut self.export_options;
         let count = self.store.docs().len();
         let mut save = false;
+        let mut print_output = None;
         let r = dialog(ctx, "export").show(ctx, |ui| {
             header(ui, "Export", &name);
             if video {
@@ -84,7 +104,31 @@ impl App {
                         .on_hover_text("Each picture uses its own export settings.");
                 });
             }
-            let summary = if options.batch {
+            let print_available = options.format == Format::Layers
+                && self.store.active.params.mode == Mode::Overprint;
+            if print_available {
+                row(ui, "Output", |ui| {
+                    segments(
+                        ui,
+                        &mut options.for_print,
+                        &[(false, "Transparent"), (true, "Print")],
+                    );
+                });
+            }
+            let printing = print_available && options.for_print;
+            let summary = if printing {
+                let result = print::controls(
+                    ui,
+                    doc_id,
+                    &source,
+                    &self.store.active.params,
+                    &mut options.print,
+                );
+                result.map(|(output, text)| {
+                    print_output = Some(output);
+                    text
+                })
+            } else if options.batch {
                 ui.weak("Each picture keeps its own size and settings.");
                 Some(format!("{count} PNG files"))
             } else {
@@ -93,6 +137,7 @@ impl App {
                     &source,
                     &mut self.store.active.params,
                     &mut options.stretch,
+                    false,
                 )
             };
             match options.format {
@@ -106,10 +151,10 @@ impl App {
                     });
                     ui.weak("SVG skips paper texture and post-dither effects.");
                 }
-                Format::Layers => {
+                Format::Layers if !printing => {
                     ui.weak("One transparent PNG per ink in the folder you choose.");
                 }
-                Format::Png => {}
+                _ => {}
             }
             ui.separator();
             design::action_row(ui, |ui| {
@@ -117,6 +162,11 @@ impl App {
                     let (w, h) = source.size();
                     ui.strong(text).on_hover_text(if options.batch {
                         "One PNG per picture".to_owned()
+                    } else if printing {
+                        format!(
+                            "Source  {w} × {h} px\nOne greyscale PNG per ink at {} dpi",
+                            options.print.dpi
+                        )
                     } else if let Some((x, y)) = dither_grid(&source, &self.store.active.params) {
                         format!("Source  {w} × {h} px\nGrid  {x} × {y} cells")
                     } else {
@@ -130,7 +180,7 @@ impl App {
                 };
                 save = actions(
                     ui,
-                    label,
+                    widgets::export_button(ui, label),
                     summary.is_some() && !self.exporting,
                     &mut self.export_open,
                 );
@@ -138,7 +188,7 @@ impl App {
         });
         ctx.data_mut(|d| d.insert_persisted(black_id, black));
         if save {
-            self.save_export(source, name, black);
+            self.save_export(source, name, black, print_output);
         }
         if r.should_close() {
             self.export_open = false;
@@ -148,7 +198,13 @@ impl App {
         }
     }
 
-    fn save_export(&mut self, source: Arc<Source>, name: String, black: bool) {
+    fn save_export(
+        &mut self,
+        source: Arc<Source>,
+        name: String,
+        black: bool,
+        print_output: Option<Output>,
+    ) {
         let dialog = rfd::FileDialog::new();
         let jobs = if self.export_options.batch {
             let Some(dir) = dialog.pick_folder() else {
@@ -167,10 +223,19 @@ impl App {
                 })
                 .collect()
         } else {
-            let Some(kind) = self.export_options.format.destination(dialog, name, black) else {
+            let print = print_output.map(|_| &self.export_options.print);
+            let Some(kind) = self
+                .export_options
+                .format
+                .destination(dialog, name, black, print)
+            else {
                 return;
             };
-            vec![(source, kind, self.store.active.params.clone())]
+            let mut params = self.store.active.params.clone();
+            if let Some(output) = print_output {
+                params.output = output;
+            }
+            vec![(source, kind, params)]
         };
         self.exporting = true;
         self.export_open = false;
@@ -201,9 +266,14 @@ pub(super) fn header_with_width(ui: &mut Ui, title: &str, name: &str, width: f32
     });
 }
 
-pub(super) fn actions(ui: &mut Ui, label: &'static str, enabled: bool, open: &mut bool) -> bool {
+pub(super) fn actions(
+    ui: &mut Ui,
+    button: egui::Button<'_>,
+    enabled: bool,
+    open: &mut bool,
+) -> bool {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let button = widgets::export_button(ui, label).min_size(vec2(96., design::ACTION_HEIGHT));
+        let button = button.min_size(vec2(96., design::ACTION_HEIGHT));
         let save = ui.add_enabled(enabled, button).clicked();
         if ui
             .add_sized(
@@ -231,8 +301,9 @@ pub(super) fn resolution_controls(
     src: &Source,
     p: &mut Params,
     stretch: &mut bool,
+    variations: bool,
 ) -> Option<String> {
-    let available = native_available(p);
+    let available = !variations && native_available(p);
     let (sw, sh) = src.size();
     let stretched = |w, h| h != proportional(w, sw, sh) && w != proportional(h, sh, sw);
     let (width, height) = match p.output {
@@ -252,7 +323,12 @@ pub(super) fn resolution_controls(
         (native, "Native"),
     ];
     row(ui, "Size", |ui| {
-        segments(ui, &mut mode, &sizes[..if available { 4 } else { 3 }])
+        let choices = if variations {
+            &sizes[1..3]
+        } else {
+            &sizes[..if available { 4 } else { 3 }]
+        };
+        segments(ui, &mut mode, choices)
     });
     if mode != p.output {
         p.output = mode;

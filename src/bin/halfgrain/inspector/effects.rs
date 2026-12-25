@@ -151,7 +151,7 @@ fn controls(ui: &mut Ui, e: &mut Effect, inks: &[Rgb]) {
     if kind == EffectKind::Separation && !inks.is_empty() {
         ink_picker(ui, e, inks);
     }
-    let fields = e.controls();
+    let fields = e.kind.controls();
     let draw = |ui: &mut Ui, e: &mut Effect, detail: bool| {
         for (field, control) in Field::ALL.into_iter().zip(&fields) {
             if let Some(c) = control
@@ -256,22 +256,19 @@ impl App {
             ui.data_mut(|d| d.insert_persisted(egui::Id::unique(("fold", "effects")), true));
             ui.close();
         };
-        let (timeline, params) = self.store.timeline_and_params();
-        let effects = &mut params.effects;
-        let paper = &mut params.print;
-        if !paper.present() {
+        if !self.store.active.params.print.present() {
             if ui
                 .button("Paper and ink")
                 .on_hover_text("Simulate a printed surface after dithering")
                 .clicked()
             {
-                paper.enabled = true;
+                self.store.active.params.print.enabled = true;
                 ui.data_mut(|d| d.insert_persisted(folds.with("paper"), true));
                 finish_add(ui);
             }
             ui.separator();
         }
-        ui.add_enabled_ui(effects.len() < MAX_EFFECTS, |ui| {
+        ui.add_enabled_ui(self.store.active.params.effects.len() < MAX_EFFECTS, |ui| {
             use EffectKind::*;
             let distortion = &[Sort, Slices, Blocks];
             let groups: &[(&str, &[EffectKind])] = &[
@@ -283,12 +280,10 @@ impl App {
                 for &kind in kinds {
                     if ui.button(kind.label()).on_hover_text(kind.hint()).clicked() {
                         let mut e = Effect::new(kind);
-                        e.id = timeline
-                            .unwrap_or(&halfgrain::motion::Timeline::default())
-                            .next_effect_id(effects);
+                        e.id = self.store.next_effect_id();
                         e.before = before;
                         ui.data_mut(|d| d.insert_persisted(folds.with((e.id, e.kind)), true));
-                        effects.push(e);
+                        self.store.active.params.effects.push(e);
                         finish_add(ui);
                     }
                 }
@@ -302,11 +297,12 @@ impl App {
         })
         .response
         .on_disabled_hover_text(format!("Maximum of {MAX_EFFECTS} effects"));
-        if !effects.is_empty() || paper.present() {
+        let params = &mut self.store.active.params;
+        if !params.effects.is_empty() || params.print.present() {
             ui.separator();
             if ui.button("Clear all effects").clicked() {
-                effects.clear();
-                *paper = Default::default();
+                params.effects.clear();
+                params.print = Default::default();
                 ui.close();
             }
         }

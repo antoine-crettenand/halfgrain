@@ -2,11 +2,15 @@ use crate::params::*;
 use rayon::prelude::*;
 mod beam;
 mod composition;
+mod detail;
 mod diffusion;
 pub mod effects;
 mod filters;
 mod glyph;
 mod layers;
+mod overprint;
+pub(crate) use overprint::screened_grey;
+pub use overprint::unscreened_plates;
 mod palette;
 mod patterns;
 mod pipeline;
@@ -15,6 +19,9 @@ mod plan;
 mod preview_tests;
 pub mod print;
 mod screens;
+mod transition;
+mod variations;
+pub(crate) use variations::VariationCache;
 pub mod temporal;
 mod threshold;
 use filters::{blur, encoded, filter_channel, linear, weighted_filter};
@@ -174,26 +181,86 @@ fn sample(p: &[f32], w: usize, h: usize, fx: f64, fy: f64, alpha: Option<&[f32]>
     if weight > 0. { sum / weight } else { 0. }
 }
 
-fn image_transform(p: &Params) -> impl Fn([f32; 3]) -> [f64; 3] {
-    let span = (p.white - p.black).max(1.);
-    let gamma = if (p.black, p.mid, p.white) == (0., 128., 255.) {
+/// The adjustment stage and its cache compare exactly the same inputs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Adjustments {
+    linear_filters: bool,
+    black: f64,
+    mid: f64,
+    white: f64,
+    out_low: f64,
+    out_high: f64,
+    sharpen: f64,
+    sharpen_threshold: f64,
+    median: f64,
+    gaussian: f64,
+    grain_seed: usize,
+    radius: f64,
+    denoise: f64,
+    blur: f64,
+    invert: bool,
+    hue: f64,
+    saturation: f64,
+    effects: Vec<effects::Effect>,
+}
+
+impl Params {
+    pub(crate) fn adjustments(&self) -> Adjustments {
+        use crate::params::image_controls::{BLUR, HUE, SATURATION};
+        Adjustments {
+            linear_filters: self.linear_filters,
+            black: self.black,
+            mid: self.mid,
+            white: self.white,
+            out_low: self.out_low,
+            out_high: self.out_high,
+            sharpen: self.sharpen,
+            sharpen_threshold: self.sharpen_threshold,
+            median: self.median,
+            gaussian: self.gaussian,
+            grain_seed: self.grain_seed,
+            radius: self.radius,
+            // Positive noise is added during dithering.
+            denoise: (-self.noise).max(0.),
+            blur: BLUR.effective(self),
+            invert: self.invert,
+            hue: HUE.effective(self),
+            saturation: SATURATION.effective(self),
+            // Timeline tracks can raise a zero amount at a later frame.
+            effects: self.effects.iter().filter(|e| e.before).copied().collect(),
+        }
+    }
+}
+
+fn input_levels(black: f64, mid: f64, white: f64) -> impl Fn(f32) -> f64 {
+    let span = (white - black).max(1.);
+    let gamma = if (black, mid, white) == (0., 128., 255.) {
         1.
     } else {
-        0.5f64.ln() / ((p.mid - p.black) / span).clamp(0.02, 0.98).ln()
+        0.5f64.ln() / ((mid - black) / span).clamp(0.02, 0.98).ln()
     };
+    move |v| {
+        let t = ((f64::from(v) - black) / span).clamp(0., 1.);
+        if gamma == 1. { t } else { t.powf(gamma) }
+    }
+}
+
+fn image_transform(p: &Adjustments) -> impl Fn([f32; 3]) -> [f64; 3] {
+    let input = input_levels(p.black, p.mid, p.white);
     let level = move |v: f32| {
-        let t = ((f64::from(v) - p.black) / span).clamp(0., 1.);
-        let t = if gamma == 1. { t } else { t.powf(gamma) };
-        let v = p.out_low + t * (p.out_high - p.out_low);
+        let v = p.out_low + input(v) * (p.out_high - p.out_low);
         if p.invert { 255. - v } else { v }
     };
 
-    let colour = p.mode != Mode::Tonal;
-    let (sin, cos) = (p.hue * PI / 180.0).sin_cos();
-    let sat = 1.0 + p.saturation / 100.0;
-    move |[r, g, b]| {
-        let mut c = [level(r), level(g), level(b)];
-        if colour && (p.hue != 0. || p.saturation != 0.) {
+    let colour = colour_transform(p.hue, p.saturation);
+    move |rgb| colour(rgb.map(&level))
+}
+
+fn colour_transform(hue: f64, saturation: f64) -> impl Fn([f64; 3]) -> [f64; 3] {
+    let (sin, cos) = (hue * PI / 180.0).sin_cos();
+    let sat = 1.0 + saturation / 100.0;
+    move |mut c| {
+        if hue != 0. || saturation != 0. {
             let [r, g, b] = c;
             let y = lum(r, g, b);
             let (ci, cq) = (
@@ -211,61 +278,55 @@ fn image_transform(p: &Params) -> impl Fn([f32; 3]) -> [f64; 3] {
     }
 }
 
-pub(crate) fn adjust(src: &Source, p: &Params) -> Adjusted {
+pub(crate) fn adjust(src: &Source, p: &Adjustments) -> Adjusted {
     let (w, h) = (src.w, src.h);
     let rows = (4_000_000 / w).max(1);
     let mut rgb = std::array::from_fn(|k| filter_channel(src, p, k, rows));
     let transform = image_transform(p);
-    let [red, green, blue] = &mut rgb;
-    let y = red
-        .par_iter_mut()
-        .zip(green)
-        .zip(blue)
-        .map(|((r, g), b)| {
-            let c = transform([*r, *g, *b]);
-            [*r, *g, *b] = c.map(|v| v as f32);
-            lum(c[0], c[1], c[2]) as f32
-        })
-        .collect();
-    let mut adj = Adjusted {
-        w,
-        h,
-        rgb,
-        y,
-        alpha: src.alpha.clone(),
+    let transform_pixel = |r: &mut f32, g: &mut f32, b: &mut f32| {
+        let c = transform([*r, *g, *b]);
+        [*r, *g, *b] = c.map(|v| v as f32);
+        c
     };
-    if p.median > 0. || p.gaussian > 0. || p.effects.iter().any(|e| e.before && e.active()) {
-        let [r, g, b] = &mut adj.rgb;
+    let mut alpha = src.alpha.clone();
+    let [red, green, blue] = &mut rgb;
+    let pixels = red.par_iter_mut().zip(green).zip(blue);
+    let filtered =
+        p.median > 0. || p.gaussian > 0. || p.effects.iter().any(effects::Effect::active);
+    let y = if filtered {
+        pixels.for_each(|((r, g), b)| {
+            transform_pixel(r, g, b);
+        });
+        let [r, g, b] = &mut rgb;
         let mut layer = effects::Layer {
             w,
             h,
             planes: vec![r, g, b],
         };
-        if let Some(a) = &mut adj.alpha {
+        if let Some(a) = &mut alpha {
             layer.planes.push(a);
         }
-        for (kind, amount) in [
-            (effects::EffectKind::Median, p.median),
-            (effects::EffectKind::Noise, p.gaussian),
-        ] {
-            if amount > 0. {
-                let filter = effects::Effect {
-                    before: true,
-                    amount,
-                    seed: p.grain_seed as u32,
-                    ..effects::Effect::new(kind)
-                };
-                effects::apply(&[filter], true, &mut layer);
-            }
-        }
-        effects::apply(&p.effects, true, &mut layer);
-        let [r, g, b] = &adj.rgb;
-        adj.y = (0..w * h)
+        effects::apply_before(p, &mut layer);
+        let [r, g, b] = &rgb;
+        (0..w * h)
             .into_par_iter()
             .map(|i| lum(f64::from(r[i]), f64::from(g[i]), f64::from(b[i])) as f32)
-            .collect();
+            .collect()
+    } else {
+        pixels
+            .map(|((r, g), b)| {
+                let [r, g, b] = transform_pixel(r, g, b);
+                lum(r, g, b) as f32
+            })
+            .collect()
+    };
+    Adjusted {
+        w,
+        h,
+        rgb,
+        y,
+        alpha,
     }
-    adj
 }
 
 fn resample(p: &[f32], w: usize, h: usize, gw: usize, gh: usize, sx: f64, sy: f64) -> Plane {
@@ -354,7 +415,6 @@ enum System {
         mixes: [u32; 16],
     },
     Palette {
-        match_to: Vec<[f64; 3]>,
         print: Vec<u32>,
         lut: PaletteMatcher,
         slot_luma: Option<Vec<f64>>,
@@ -487,7 +547,7 @@ fn system(adj: &Adjusted, p: &Params, shaped: bool) -> (System, u32, Option<Vec<
     }
 }
 
-pub(crate) fn light_paper(background: Rgb) -> bool {
+pub fn light_paper(background: Rgb) -> bool {
     let [r, g, b] = to_f64(background);
     lum(r, g, b) > 127.
 }
@@ -562,12 +622,12 @@ fn palette_system(swatches: &[Swatch], p: &Params, shaped: bool) -> (System, u32
         };
         return (sys, colours[paper]);
     }
-    let mut active: Vec<&Swatch> = swatches.iter().filter(|s| !s.off).collect();
-    if active.is_empty() {
-        active = swatches.iter().collect();
-    }
-    let match_to: Vec<_> = active.iter().map(|s| to_f64(s.source)).collect();
-    let mut print: Vec<u32> = active.iter().map(|s| pack(to_f64(s.print))).collect();
+    let all_off = swatches.iter().all(|s| s.off);
+    let (match_to, mut print): (Vec<_>, Vec<_>) = swatches
+        .iter()
+        .filter(|s| all_off || !s.off)
+        .map(|s| (to_f64(s.source), pack(to_f64(s.print))))
+        .unzip();
     let darkest = match_to
         .iter()
         .enumerate()
@@ -578,11 +638,9 @@ fn palette_system(swatches: &[Swatch], p: &Params, shaped: bool) -> (System, u32
             }
             print[i]
         });
-    let lut = PaletteMatcher::new(&match_to);
     let sys = System::Palette {
-        match_to,
         print,
-        lut,
+        lut: PaletteMatcher { colours: match_to },
         slot_luma: None,
     };
     (sys, darkest)
@@ -824,17 +882,17 @@ pub struct RenderedFrame {
     pub height: usize,
     pub masks: Option<Vec<u8>>,
     pub cmyk: Option<[u32; 16]>,
-    spot_inks: bool,
+    spot_inks: usize,
 }
 
 impl RenderedFrame {
     pub fn is_overprint(&self) -> bool {
-        self.spot_inks
+        self.spot_inks > 0
     }
 
     pub(crate) fn plate_labels(&self) -> &'static [&'static str] {
         if self.is_overprint() {
-            &["Ink 1", "Ink 2"]
+            &["Ink 1", "Ink 2", "Ink 3", "Ink 4"][..self.spot_inks]
         } else {
             &PLATE_NAMES
         }
@@ -851,7 +909,7 @@ struct Cells {
 pub struct Memory {
     trails: Vec<effects::Trail>,
     picture: Option<Arc<Adjusted>>,
-    cells: [Option<Cells>; 2],
+    cells: [Option<Cells>; 4],
 }
 
 const MOTION_GATE: f32 = 16.0;
@@ -923,12 +981,68 @@ pub struct Coverage {
     pub plate: Option<&'static str>,
 }
 
-pub fn coverage(f: &RenderedFrame) -> Vec<Coverage> {
-    let visible: f64 = f.px.par_iter().map(|v| f64::from(v >> 24)).sum();
-    if visible == 0. {
-        return vec![];
+// Most prints need only a few counters. RGB Line warp and Beam modulation
+// can preserve thousands of distinct colours, even within a single chunk.
+enum InkCounts {
+    Few(Vec<(u32, u64)>),
+    Many(std::collections::HashMap<u32, u64>),
+}
+
+impl InkCounts {
+    fn from_pixels(pixels: &[u32]) -> Self {
+        let mut counts = Self::Few(Vec::new());
+        for run in pixels.chunk_by(|a, b| a == b) {
+            let alpha = u64::from(run[0] >> 24);
+            if alpha > 0 {
+                counts.add(run[0] & 0xffffff, alpha * run.len() as u64);
+            }
+        }
+        counts
     }
+
+    #[inline]
+    fn add(&mut self, ink: u32, weight: u64) {
+        if let Self::Few(list) = self {
+            if let Some((_, count)) = list.iter_mut().find(|e| e.0 == ink) {
+                *count += weight;
+                return;
+            }
+            if list.len() < 64 {
+                list.push((ink, weight));
+                return;
+            }
+            *self = Self::Many(list.drain(..).collect());
+        }
+        if let Self::Many(map) = self {
+            *map.entry(ink).or_default() += weight;
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Many(mut a), Self::Many(b)) => {
+                a.reserve(b.len());
+                for (ink, n) in b {
+                    *a.entry(ink).or_default() += n;
+                }
+                Self::Many(a)
+            }
+            (mut counts, Self::Few(list)) | (Self::Few(list), mut counts) => {
+                for (ink, n) in list {
+                    counts.add(ink, n);
+                }
+                counts
+            }
+        }
+    }
+}
+
+pub fn coverage(f: &RenderedFrame) -> Vec<Coverage> {
     if let (Some(masks), Some(mixes)) = (&f.masks, f.cmyk) {
+        let visible: f64 = f.px.par_iter().map(|v| f64::from(v >> 24)).sum();
+        if visible == 0. {
+            return vec![];
+        }
         return f
             .plate_labels()
             .iter()
@@ -951,39 +1065,30 @@ pub fn coverage(f: &RenderedFrame) -> Vec<Coverage> {
             })
             .collect();
     }
-    let add = |list: &mut Vec<(u32, u64)>, ink: u32, n: u64| {
-        if let Some(e) = list.iter_mut().find(|e| e.0 == ink) {
-            e.1 += n;
-        } else {
-            list.push((ink, n));
-        }
-    };
     let counts =
         f.px.par_chunks(1 << 16)
-            .map(|px| {
-                let mut list = vec![];
-                for run in px.chunk_by(|a, b| a == b) {
-                    let n = u64::from(run[0] >> 24) * run.len() as u64;
-                    if n > 0 {
-                        add(&mut list, run[0] & 0xffffff, n);
-                    }
-                }
-                list
-            })
-            .reduce(Vec::new, |mut a, b| {
-                b.into_iter().for_each(|(ink, n)| add(&mut a, ink, n));
-                a
-            });
-    let mut out: Vec<_> = counts
+            .map(InkCounts::from_pixels)
+            .reduce_with(InkCounts::merge);
+    let entries = match counts {
+        Some(InkCounts::Few(list)) => list,
+        Some(InkCounts::Many(map)) => map.into_iter().collect(),
+        None => return vec![],
+    };
+    // Non-plate inks are exclusive. Their weights already sum to the visible area.
+    let visible = entries.iter().map(|(_, n)| n).sum::<u64>() as f64;
+    let mut out: Vec<_> = entries
         .into_iter()
         .map(|(v, n)| Coverage {
-            ink: [v as u8, (v >> 8) as u8, (v >> 16) as u8],
+            ink: unpack(v),
             share: n as f64 / visible,
             plate: None,
         })
         .collect();
-    out.sort_by(|a, b| {
-        let l = |c: &Coverage| pack_lum(pack(to_f64(c.ink)));
+    out.par_sort_unstable_by(|a, b| {
+        let l = |c: &Coverage| {
+            let [r, g, b] = to_f64(c.ink);
+            lum(r, g, b)
+        };
         l(a).total_cmp(&l(b)).then(a.ink.cmp(&b.ink))
     });
     out
@@ -1036,7 +1141,7 @@ mod tests {
         let src = Arc::new(Source::new(64, 48, 64, 48, &rgba));
         let mut context = RenderContext::default();
         let mut p = Params {
-            effects: vec![Effect::new(EffectKind::Blur)],
+            effects: vec![Effect::new(EffectKind::Slices)],
             output: Output::Custom {
                 width: 112,
                 height: 96,
@@ -1067,11 +1172,12 @@ mod tests {
             final_frame.px
         );
         p.effects[0].before = true;
-        p.effects[0].size = 100.;
-        let blurred = context
+        p.effects[0].spread = 100.;
+        p.effects[0].amount = 50.;
+        let shifted = context
             .preview_adjusted(RenderRequest::preview(&src, &p, Quality::Full, 512))
             .unwrap();
-        assert_ne!(blurred.px, plain.px);
+        assert_ne!(shifted.px, plain.px);
         p.effects[0].on = false;
         p.invert = true;
         let inverted = context
@@ -1101,22 +1207,26 @@ mod tests {
             out_high: 210.,
             ..Default::default()
         };
-        assert_eq!(adjust(&src, &p).rgb[0], [10., 10., 110., 210., 210.]);
+        assert_eq!(
+            adjust(&src, &p.adjustments()).rgb[0],
+            [10., 10., 110., 210., 210.]
+        );
         p.invert = true;
-        assert_eq!(adjust(&src, &p).rgb[0], [245., 245., 145., 45., 45.]);
+        assert_eq!(
+            adjust(&src, &p.adjustments()).rgb[0],
+            [245., 245., 145., 45., 45.]
+        );
     }
 
     #[test]
     fn neutral_levels_preserve_each_channel() {
         let bytes: Vec<_> = (0..=255u8).flat_map(|v| [v, 255 - v, v / 2, 255]).collect();
         let src = Source::new(256, 1, 256, 1, &bytes);
-        let a = adjust(
-            &src,
-            &Params {
-                mode: Mode::Rgb,
-                ..Default::default()
-            },
-        );
+        let p = Params {
+            mode: Mode::Rgb,
+            ..Default::default()
+        };
+        let a = adjust(&src, &p.adjustments());
         assert_eq!(a.rgb, src.rgb);
     }
 }

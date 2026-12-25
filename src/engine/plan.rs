@@ -65,31 +65,18 @@ pub fn pixels_hide_pattern(src: &Source, p: &Params) -> bool {
     let (cell, period) = (cell_step(src, p) as f64, period(src, p));
     match p.algorithm {
         Algorithm::Contour => false,
-        Algorithm::Xerox => p.size * src.unit() < cell,
+        Algorithm::Xerox | Algorithm::GrainTouch => p.size * src.unit() < cell,
         Algorithm::Text => period / 3. < cell,
         a if a.group() == Group::Glyph => period < 5. * cell,
         Algorithm::Beam => {
             let (band, stripe) = p.shape.beam_spacing();
             period * band.min(stripe) < 2. * cell
         }
-        Algorithm::LinesFlat | Algorithm::Lines45 => {
-            let dy = cell;
-            let base = halftone(p.algorithm).unwrap().1;
-            let channels = match p.mode {
-                Mode::Rgb => 3,
-                Mode::Cmyk => 4,
-                _ => 1,
-            };
-            plate_angles(p).into_iter().take(channels).any(|angle| {
-                let (cos, sin) = patterns::rotation(p.algorithm, base + p.angle + angle, &p.shape);
-                period < 2. * (cell * sin).hypot(dy * cos)
-            })
-        }
+        Algorithm::LinesFlat | Algorithm::Lines45 => period < 2. * cell,
         _ => {
             let shape = p.shape.effective(p.algorithm);
             let (wide, tall) = shape.scale();
-            let dy = cell;
-            let fastest = wide.max(tall) * cell.max(dy);
+            let fastest = wide.max(tall) * cell;
             if p.algorithm.has_centre() && shape.growth != 0. {
                 let reach = (src.width as f64).hypot(src.height as f64) / 2.;
                 let delta =
@@ -106,6 +93,7 @@ pub fn pixels_hide_pattern(src: &Source, p: &Params) -> bool {
 pub struct Layout {
     pub size: (usize, usize),
     pub(super) native: bool,
+    pub(super) shared: bool,
     pub(super) pitch: (f64, f64),
 }
 
@@ -158,6 +146,7 @@ pub fn layout(src: &Source, p: &Params, out: Output) -> crate::files::Result<Lay
     Ok(Layout {
         size: (width, height),
         native: matches!(out, Output::Native(_)),
+        shared: p.multiple_patterns(),
         pitch,
     })
 }
@@ -238,8 +227,8 @@ impl RenderPlan {
         p: &Params,
         mut export: Layout,
         preview: Option<(Quality, usize)>,
-        shared: bool,
     ) -> Self {
+        let shared = export.shared;
         if shared {
             let step = cell_step(src, p) as f64;
             export.pitch = (

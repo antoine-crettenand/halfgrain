@@ -16,7 +16,7 @@ fn typed_numbers_wait_and_make_one_undo_step() {
     assert_eq!(desk.app.store.active.params.size, 12.);
     assert_eq!(desk.app.revision, revision + 1);
     assert_eq!(desk.app.store.active.undo.len(), 1);
-    assert_eq!(desk.app.store.active.undo[0].value, before);
+    assert_eq!(desk.app.store.active.undo[0].value.params, before);
 
     desk.type_into(number, "20");
     desk.key(Key::Escape);
@@ -84,12 +84,27 @@ fn sections_fold_without_touching_settings() {
 }
 
 #[test]
-fn styles_are_available_outside_the_sidebar() {
+fn library_remembers_its_tab_independently_of_the_sidebar() {
     let mut desk = Desk::new();
-    assert!(desk.left_text("File").x < desk.left_text("Styles").x);
+    assert!(desk.left_text("File").x < desk.left_text("Library").x);
     assert!(desk.left_text("Patterns").x < desk.left_text("Palettes").x);
-    desk.click_left("Styles");
-    assert!(desk.draw(vec![]).iter().any(|(s, _)| s == "Saved styles"));
+    desk.click_left("Library");
+    let labels = desk.draw(vec![]);
+    for name in [
+        "Library",
+        "Style presets",
+        "My styles",
+        "Project variations",
+    ] {
+        assert!(labels.iter().any(|(s, r)| s == name && r.top() > 40.));
+    }
+    click_style(&mut desk, "Project variations");
+    assert!(desk.app.workspace.styles.as_ref().unwrap().is_variations());
+    click_style(&mut desk, "Close");
+    desk.click_left("Library");
+    assert!(desk.app.workspace.styles.as_ref().unwrap().is_variations());
+    click_style(&mut desk, "Style presets");
+    assert!(!desk.app.workspace.styles.as_ref().unwrap().is_variations());
     assert_eq!(desk.app.workspace.tab, Tab::Patterns);
 }
 
@@ -124,14 +139,7 @@ fn side_panels_scroll_without_visible_bars() {
             assert_eq!(desk.left_text("Current image"), image);
         }
     }
-    let image = |desk: &mut Desk| {
-        desk.draw(vec![])
-            .into_iter()
-            .find(|(s, r)| s == "Image" && r.left() > 1000.)
-            .unwrap()
-            .1
-            .center()
-    };
+    let image = |desk: &mut Desk| desk.inspector_label("Image").center();
     let at = image(&mut desk);
     scroll(&mut desk, at);
     assert!(image(&mut desk).y < at.y);
@@ -177,7 +185,7 @@ fn image_drag_keeps_automatic_inks_until_release() {
     let expected = halfgrain::engine::RenderRequest::preview(
         &desk.app.doc().unwrap().source,
         &desk.app.store.active.params,
-        desk.app.quality,
+        desk.app.preview.quality(),
         4096,
     )
     .render()
@@ -243,7 +251,12 @@ fn levels_drag_preserves_midpoint_and_typed_values_undo() {
 #[test]
 fn sliding_panels_leave_the_image_in_place() {
     let mut desk = Desk::new();
-    desk.app.preview.as_mut().unwrap().1 = (1600, 900);
+    desk.app.preview.display(
+        &desk.ctx,
+        egui::ColorImage::filled([1, 1], Color32::BLACK),
+        (1600, 900),
+        vec![],
+    );
     for view in [None, Some((1.25, vec2(-125., -90.)))] {
         desk.app.view = view;
         desk.draw(vec![]);
@@ -308,16 +321,9 @@ fn side_panels_slide_and_return_to_their_positions() {
 fn inspector_width_tracks_only_manual_resizing() {
     use halfgrain::engine::effects::{Effect, EffectKind};
     let mut desk = Desk::new();
-    let edge = |d: &mut Desk| {
-        d.draw(vec![])
-            .into_iter()
-            .find(|(name, rect)| name == "Colour" && rect.left() > 850.)
-            .unwrap()
-            .1
-            .left()
-    };
+    let edge = |d: &mut Desk| d.inspector_label("Colour").left();
     let initial = edge(&mut desk);
-    let boundary = pos2(1068., 300.);
+    let boundary = pos2(desk.inspector_left() + 4., 300.);
     desk.draw(vec![Event::PointerMoved(boundary)]);
     desk.press(boundary, true);
     let end = boundary + vec2(24., 0.);
@@ -370,7 +376,7 @@ fn fractional_ink_amount_commits_once_and_survives_undo() {
     assert_eq!(desk.app.store.active.params.bleed, 12.25);
 }
 
-fn style_control(d: &mut Desk, label: &str) -> Pos2 {
+pub(super) fn style_control(d: &mut Desk, label: &str) -> Pos2 {
     d.draw(vec![]);
     d.draw(vec![])
         .into_iter()
@@ -381,25 +387,275 @@ fn style_control(d: &mut Desk, label: &str) -> Pos2 {
         .center()
 }
 
-fn click_style(d: &mut Desk, label: &str) {
+pub(super) fn click_style(d: &mut Desk, label: &str) {
     let at = style_control(d, label);
     d.press(at, true);
     d.press(at, false);
     d.draw(vec![]);
 }
 
+pub(super) fn open_variations(d: &mut Desk) {
+    d.click_left("Library");
+    click_style(d, "Project variations");
+}
+
+fn tile_action(d: &mut Desk, name: &str, action: &str) {
+    let pos = style_control(d, name) - vec2(0., 35.);
+    for pressed in [true, false] {
+        d.draw(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    click_style(d, action);
+}
+
+#[test]
+fn copying_between_styles_and_variations_preserves_motion_and_the_live_edit() {
+    use halfgrain::engine::temporal::MotionKind;
+    fn assert_selected(d: &mut Desk, name: &str) {
+        let frame = d.frame_at(vec![], d.ctx.content_rect().size());
+        let accent = d.ctx.global_style().visuals.selection.bg_fill;
+        assert!(
+            frame.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == name
+                    && t.galley.job.sections[0].format.color == accent
+            )),
+            "Expected selected tile {name}"
+        );
+    }
+
+    let mut d = Desk::new();
+    let live = d.app.store.active.params.clone();
+    let mut saved = live.clone();
+    saved.invert = !live.invert;
+    saved.temporal.kind = MotionKind::Drift;
+    saved.temporal.speed = -0.75;
+    d.app.saved_settings.insert("Copper".into(), saved.clone());
+    d.click_left("Library");
+    tile_action(&mut d, "Copper", "Add to variations");
+    assert!(d.app.workspace.styles.as_ref().unwrap().is_variations());
+    assert_selected(&mut d, "Copper");
+    let variations = &d.app.doc().unwrap().book.variations;
+    assert_eq!(variations.len(), 1);
+    assert_eq!(variations[0].data.name, "Copper");
+    assert_eq!(variations[0].data.params, saved);
+    assert_eq!(d.app.store.active.params, live);
+
+    tile_action(&mut d, "Copper", "Save as style…");
+    assert!(d.draw(vec![]).iter().any(|(s, _)| s == "Copper 2"));
+    assert_eq!(d.app.saved_settings.len(), 1);
+    click_style(&mut d, "Save as style");
+    assert!(!d.app.workspace.styles.as_ref().unwrap().is_variations());
+    assert_selected(&mut d, "Copper 2");
+    assert_eq!(d.app.saved_settings.len(), 2);
+    assert_eq!(d.app.saved_settings["Copper"], saved);
+    assert_eq!(d.app.saved_settings["Copper 2"], saved);
+    assert_eq!(d.app.doc().unwrap().book.variations[0].data.name, "Copper");
+    assert_eq!(d.app.store.active.params, live);
+}
+
+#[test]
+fn adding_a_variation_at_the_playhead_closes_the_window_and_undo_keeps_the_copy() {
+    let mut d = Desk::new();
+    d.app.studio.player.open = true;
+    d.app.studio.player.seek(17);
+    d.app.request_preview();
+    d.settle();
+    open_variations(&mut d);
+    click_style(&mut d, "Capture");
+    let book = &d.app.doc().unwrap().book;
+    let shot = book.variations[0].data.clone();
+    let before = book.timeline.clone();
+    tile_action(&mut d, &shot.name, "Add to timeline");
+    assert!(d.app.workspace.styles.is_none());
+    assert!(d.app.timeline_visible());
+    assert_eq!(d.app.studio.player.frame, 17);
+    let keys = &d.app.doc().unwrap().book.timeline.transitions.keys;
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[&17], shot);
+    d.app.step_history(Step::Back);
+    let book = &d.app.doc().unwrap().book;
+    assert_eq!(book.timeline, before);
+    assert_eq!(book.variations[0].data, shot);
+}
+
+#[test]
+fn my_styles_actions_preserve_the_original_and_leave_the_project_untouched() {
+    let mut d = Desk::new();
+    let original = d.app.store.active.params.clone();
+    d.app
+        .saved_settings
+        .insert("Copper".into(), original.clone());
+    d.click_left("Library");
+    duplicate_and_rename(&mut d);
+    assert_eq!(d.app.saved_settings["Bronze"], original);
+    assert!(!d.app.saved_settings.contains_key("Copper 2"));
+    tile_action(&mut d, "Bronze", "Delete…");
+    click_style(&mut d, "Delete");
+    assert_eq!(d.app.saved_settings.len(), 1);
+    assert_eq!(d.app.saved_settings["Copper"], original);
+    assert!(d.app.doc().unwrap().book.variations.is_empty());
+    assert_eq!(d.app.store.active.params, original);
+}
+
+fn duplicate_and_rename(d: &mut Desk) {
+    tile_action(d, "Copper", "Duplicate");
+    click_style(d, "Actions");
+    click_style(d, "Rename…");
+    click_style(d, "Copper 2");
+    d.draw(vec![
+        Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        },
+        Event::Text(" Bronze ".into()),
+    ]);
+    click_style(d, "Rename");
+}
+
+#[test]
+fn variation_duplicate_rename_and_delete_are_separate_undo_steps() {
+    let mut d = Desk::new();
+    let original = d.app.store.active.params.clone();
+    d.app.add_variation("Copper", original.clone()).unwrap();
+    open_variations(&mut d);
+    duplicate_and_rename(&mut d);
+    let copy = &d.app.doc().unwrap().book.variations[1];
+    let key = copy.key;
+    assert_eq!(copy.data.name, "Bronze");
+    assert_eq!(copy.data.params, original);
+    tile_action(&mut d, "Bronze", "Delete…");
+    click_style(&mut d, "Cancel");
+    assert_eq!(d.app.doc().unwrap().book.variations.len(), 2);
+    tile_action(&mut d, "Bronze", "Delete…");
+    click_style(&mut d, "Delete");
+    click_style(&mut d, "Close");
+    assert_eq!(d.app.doc().unwrap().book.variations.len(), 1);
+    for name in ["Bronze", "Copper 2"] {
+        d.app.step_history(Step::Back);
+        let restored = &d.app.doc().unwrap().book.variations[1];
+        assert_eq!(restored.key, key);
+        assert_eq!(restored.data.name, name);
+    }
+    d.app.step_history(Step::Back);
+    let variations = &d.app.doc().unwrap().book.variations;
+    assert_eq!(variations.len(), 1);
+    assert_eq!(variations[0].data.name, "Copper");
+    assert_eq!(d.app.store.active.params, original);
+}
+
+#[test]
+fn replacing_a_variation_key_requires_confirmation_and_preserves_the_live_edit() {
+    let mut d = Desk::new();
+    let live = d.app.store.active.params.clone();
+    let first = d.app.add_variation("Copper", live.clone()).unwrap();
+    let mut other = live.clone();
+    other.invert = !live.invert;
+    d.app.add_variation("Bronze", other).unwrap();
+    d.app.add_to_timeline(first);
+    let before = d.app.doc().unwrap().book.timeline.clone();
+    open_variations(&mut d);
+    tile_action(&mut d, "Bronze", "Add to timeline");
+    click_style(&mut d, "Cancel");
+    assert_eq!(d.app.doc().unwrap().book.timeline, before);
+    tile_action(&mut d, "Bronze", "Add to timeline");
+    click_style(&mut d, "Replace");
+    assert!(d.app.workspace.styles.is_none());
+    let book = &d.app.doc().unwrap().book;
+    assert_eq!(
+        book.timeline.transitions.keys[&before.start_frame],
+        book.variations[1].data
+    );
+    assert_eq!(d.app.store.active.params, live);
+    d.app.step_history(Step::Back);
+    assert_eq!(d.app.doc().unwrap().book.timeline, before);
+}
+
+#[test]
+fn applying_the_live_look_exits_variation_preview_without_changing_keys() {
+    let mut d = Desk::new();
+    let live = d.app.store.active.params.clone();
+    let mut keyed = live.clone();
+    keyed.invert = !live.invert;
+    let key = d.app.add_variation("Inverted", keyed).unwrap();
+    d.app.add_variation("Copper", live.clone()).unwrap();
+    d.app.add_to_timeline(key);
+    d.settle();
+    assert!(d.app.previewing_variations());
+    let before = d.app.doc().unwrap().book.timeline.clone();
+    open_variations(&mut d);
+    click_style(&mut d, "Copper");
+    let request = d.app.preview.latest().id;
+    click_style(&mut d, "Apply");
+    assert!(!d.app.previewing_variations() && d.app.timeline_visible());
+    assert!(d.app.preview.latest().id > request);
+    assert_eq!(d.app.store.active.params, live);
+    assert_eq!(d.app.doc().unwrap().book.timeline, before);
+}
+
+#[test]
+fn variation_rename_respects_existing_names_and_escape_only_cancels_the_prompt() {
+    let mut d = Desk::new();
+    let live = d.app.store.active.params.clone();
+    d.app.add_variation("Copper", live.clone()).unwrap();
+    d.app.add_variation("Bronze", live).unwrap();
+    open_variations(&mut d);
+    tile_action(&mut d, "Copper", "Rename…");
+    d.draw(vec![Event::Text("Bronze".into())]);
+    click_style(&mut d, "Rename");
+    assert_eq!(d.app.doc().unwrap().book.variations[0].data.name, "Copper");
+    d.key(Key::Escape);
+    assert!(d.app.workspace.styles.is_some());
+    assert!(d.draw(vec![]).iter().any(|(s, _)| s == "Apply"));
+    tile_action(&mut d, "Copper", "Rename…");
+    d.draw(vec![Event::Text("Silver".into())]);
+    d.key(Key::Enter);
+    assert_eq!(d.app.doc().unwrap().book.variations[0].data.name, "Silver");
+}
+
+#[test]
+fn reapplying_the_same_two_colour_style_exits_preview_and_refreshes() {
+    let mut d = Desk::new();
+    d.click_left("Library");
+    click_style(&mut d, "Terminal");
+    click_style(&mut d, "Apply");
+    let live = d.app.store.active.params.clone();
+    let mut other = live.clone();
+    other.invert = !live.invert;
+    let key = d.app.add_variation("Negative", other).unwrap();
+    d.app.add_to_timeline(key);
+    d.settle();
+    d.click_left("Library");
+    click_style(&mut d, "Terminal");
+    let before = d.app.preview.latest().id;
+    click_style(&mut d, "Apply");
+    assert_eq!(d.app.store.active.params, live);
+    assert!(!d.app.previewing_variations());
+    assert!(d.app.preview.latest().id > before);
+}
+
 #[test]
 fn styles_browse_without_editing_and_apply_on_confirmation() {
     let mut d = Desk::new();
     let original = d.app.store.active.params.clone();
-    d.click_left("Styles");
+    d.click_left("Library");
     assert!(d.app.commands_blocked());
     click_style(&mut d, "Newsprint");
     assert_eq!(d.app.store.active.params, original);
     click_style(&mut d, "Close");
     assert!(!d.app.commands_blocked());
     assert_eq!(d.app.store.active.params, original);
-    d.click_left("Styles");
+    d.click_left("Library");
     click_style(&mut d, "Etching");
     click_style(&mut d, "Apply");
     assert_eq!(d.app.store.active.params.algorithm, Algorithm::Lines45);
@@ -413,10 +669,27 @@ fn styles_browse_without_editing_and_apply_on_confirmation() {
 }
 
 #[test]
+fn copying_a_style_preset_uses_auto_when_native_output_is_unavailable() {
+    let mut d = Desk::new();
+    d.app.store.active.params.output = Output::Native(1);
+    let live = d.app.store.active.params.clone();
+    assert!(native_available(&live));
+    d.click_left("Library");
+    tile_action(&mut d, "Poolside", "Add to variations");
+    assert!(d.app.workspace.styles.as_ref().unwrap().is_variations());
+    let copy = &d.app.doc().unwrap().book.variations[0].data;
+    assert_eq!(copy.name, "Poolside");
+    assert_eq!(copy.params.mode, Mode::Overprint);
+    assert!(!native_available(&copy.params));
+    assert_eq!(copy.params.output, Output::Auto);
+    assert_eq!(d.app.store.active.params, live);
+}
+
+#[test]
 fn styles_apply_both_poolside_plates_as_one_edit() {
     let mut d = Desk::new();
     let original = d.app.store.active.params.clone();
-    d.click_left("Styles");
+    d.click_left("Library");
     click_style(&mut d, "Poolside");
     click_style(&mut d, "Apply");
     let p = &d.app.store.active.params;
@@ -428,22 +701,45 @@ fn styles_apply_both_poolside_plates_as_one_edit() {
 }
 
 #[test]
+fn riso_presets_apply_an_editable_stack_in_one_step() {
+    let mut d = Desk::new();
+    let original = d.app.store.active.params.clone();
+    for (name, count) in [("Riso duo", 2), ("Riso trio", 3), ("Riso quartet", 4)] {
+        d.click_left("Library");
+        click_style(&mut d, name);
+        click_style(&mut d, "Apply");
+        let p = &d.app.store.active.params;
+        assert_eq!(p.mode, Mode::Overprint);
+        assert!(p.print.enabled);
+        assert_eq!(p.overprint.inks.len(), count);
+        for i in 0..count {
+            assert_eq!(p.algorithm_for(i, false), Algorithm::GrainTouch);
+        }
+        d.app.step_history(Step::Back);
+        assert_eq!(d.app.store.active.params, original);
+    }
+}
+
+#[test]
 fn styles_save_current_and_confirm_removal() {
     let mut d = Desk::new();
     let original = d.app.store.active.params.clone();
-    d.click_left("Styles");
+    d.click_left("Library");
     click_style(&mut d, "Newsprint");
     let field = style_control(&mut d, "Style name");
     d.type_into(field, " Newsprint ");
     click_style(&mut d, "Save current");
     assert_eq!(d.app.saved_settings["Newsprint"], original);
-    click_style(&mut d, "Remove…");
+    assert!(!d.draw(vec![]).iter().any(|(s, _)| s == "Remove…"));
+    click_style(&mut d, "Actions");
+    click_style(&mut d, "Delete…");
     click_style(&mut d, "Cancel");
     assert_eq!(d.app.saved_settings.len(), 1);
-    click_style(&mut d, "Remove…");
-    click_style(&mut d, "Remove");
+    click_style(&mut d, "Actions");
+    click_style(&mut d, "Delete…");
+    click_style(&mut d, "Delete");
     assert!(d.app.saved_settings.is_empty());
-    click_style(&mut d, "Presets");
+    click_style(&mut d, "Style presets");
     click_style(&mut d, "Newsprint");
     click_style(&mut d, "Apply");
     assert_eq!(d.app.store.active.params.algorithm, Algorithm::Dots45);
@@ -456,7 +752,7 @@ fn styles_apply_saved_motion() {
     let mut style = d.app.store.active.params.clone();
     style.temporal.kind = MotionKind::Beam;
     d.app.saved_settings.insert("Scan".into(), style);
-    d.click_left("Styles");
+    d.click_left("Library");
     click_style(&mut d, "Scan");
     click_style(&mut d, "Apply");
     assert_eq!(d.app.store.active.params.temporal.kind, MotionKind::Beam);
@@ -509,12 +805,22 @@ fn toolbar_actions_fit_beside_preview_modes() {
     for size in [vec2(760., 480.), vec2(1380., 880.)] {
         desk.draw_at(vec![], size);
         let labels = desk.draw_at(vec![], size);
-        assert!(!labels.iter().any(|(s, r)| s == "Adjusted" && r.top() < 40.));
+        assert!(
+            !labels.iter().any(|(s, r)| r.top() < 40.
+                && matches!(s.as_str(), "Adjusted" | "Styles" | "Variations"))
+        );
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|(s, r)| s == "Library" && r.top() < 40.)
+                .count(),
+            1
+        );
         let mut right = 0.;
         for name in [
             "File",
-            "Styles",
-            "Snapshots",
+            "Library",
+            "Timeline",
             "Original",
             "Split",
             "Dithered",

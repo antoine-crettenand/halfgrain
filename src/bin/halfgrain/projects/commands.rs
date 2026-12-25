@@ -31,7 +31,7 @@ pub(crate) enum ViewAction {
     Fit,
     ActualSize,
     Timeline,
-    Snapshots,
+    Library,
     Tooltips,
 }
 
@@ -73,7 +73,7 @@ pub(super) const MENUS: &[Menu] = &[
             ("invert", "Invert", Command::Edit(EditAction::Invert)),
             (
                 "capture",
-                "Capture Snapshot",
+                "Capture Variation",
                 Command::Edit(EditAction::Capture),
             ),
         ],
@@ -82,11 +82,7 @@ pub(super) const MENUS: &[Menu] = &[
         "View",
         &[
             ("fit", "Fit Canvas", Command::View(ViewAction::Fit)),
-            (
-                "shots",
-                "Toggle Snapshots",
-                Command::View(ViewAction::Snapshots),
-            ),
+            ("library", "Library…", Command::View(ViewAction::Library)),
             (
                 "timeline",
                 "Toggle Timeline",
@@ -99,6 +95,7 @@ pub(super) const MENUS: &[Menu] = &[
 impl App {
     pub(crate) fn commands_blocked(&self) -> bool {
         self.workspace.styles.is_some()
+            || self.palettes.adjustment.is_some()
             || self.export_open
             || self.studio.player.render_open
             || !self.studio.imports.is_empty()
@@ -148,7 +145,11 @@ impl App {
 
     fn edit_action(&mut self, action: EditAction) {
         match action {
-            EditAction::Capture => self.capture(self.frame_params()),
+            EditAction::Capture => {
+                if self.capture_current().is_none() {
+                    self.status = "Choose a variation key or Edit live to capture one look.".into();
+                }
+            }
             EditAction::History(step) => self.history = Some(step),
             #[cfg(any(target_os = "macos", test))]
             EditAction::Invert => {
@@ -161,9 +162,11 @@ impl App {
         match action {
             ViewAction::Fit => self.fit_canvas(),
             ViewAction::ActualSize => self.actual_size(ctx),
-            ViewAction::Snapshots => {
-                self.studio.show = !self.snapshots_visible();
-                self.hide_timeline();
+            ViewAction::Library => {
+                if self.doc().is_some() {
+                    self.studio.player.playing = false;
+                    self.workspace.styles = Some(styles::Styles::new(self));
+                }
             }
             ViewAction::Timeline => {
                 self.workspace.timeline_open = !self.studio.player.open;

@@ -1,13 +1,17 @@
 mod export;
+mod transitions;
+pub use transitions::{TransitionKind, TransitionSettings, TransitionTrack, VariationFrame};
 mod video;
+use crate::params::image_controls::{BLUR, HUE, SATURATION};
 use crate::{
-    engine::effects::Field,
+    engine::effects::{Effect, EffectKind, Field},
     engine::{self, Source},
     files::Result,
-    params::{Algorithm, Mode, Output, Params, Swatch},
+    params::{Mode, Output, Params, Rgb, Swatch},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io::Read,
     path::Path,
@@ -35,7 +39,11 @@ pub enum Property {
     Gain,
     Drift,
     Motion,
-    Effect { id: u32, field: Field },
+    Effect {
+        id: u32,
+        kind: EffectKind,
+        field: Field,
+    },
 }
 
 impl Property {
@@ -59,6 +67,19 @@ impl Property {
         Property::Motion,
     ];
 
+    pub fn effect(effect: &Effect, field: Field) -> Self {
+        // Channel shift is an in-place mode of Slice shift with the same controls.
+        let kind = match effect.kind {
+            EffectKind::Split => EffectKind::Slices,
+            kind => kind,
+        };
+        Self::Effect {
+            id: effect.id,
+            kind,
+            field,
+        }
+    }
+
     pub fn label(self, p: &Params) -> String {
         let name = match self {
             Self::Size if p.algorithm.is_fine() => "Pattern size",
@@ -68,20 +89,20 @@ impl Property {
             Self::Angle => "Angle",
             Self::Depth => "Depth",
             Self::Bleed => "Bleed",
-            Self::Hue => "Hue",
-            Self::Saturation => "Saturation",
+            Self::Hue => HUE.label,
+            Self::Saturation => SATURATION.label,
             Self::Black => "Black point",
             Self::Mid => "Midtone",
             Self::White => "White point",
             Self::Sharpen => "Sharpen",
             Self::Noise => "Noise",
-            Self::Blur => "Blur",
+            Self::Blur => BLUR.label,
             Self::Spread => "Spread",
             Self::Gain => "Ink gain",
             Self::Drift => "Ink drift",
             Self::Motion => "Motion strength",
-            Self::Effect { id, field } => {
-                return match p.effects.iter().find(|e| e.id == id) {
+            Self::Effect { field, .. } => {
+                return match p.effects.iter().find(|e| Self::effect(e, field) == self) {
                     Some(e) => {
                         let i = Field::ALL.iter().position(|f| *f == field).unwrap_or(0);
                         let slider = e.kind.controls()[i].as_ref().map_or("", |c| c.label);
@@ -101,19 +122,23 @@ impl Property {
             Self::Angle => p.angle,
             Self::Depth => p.depth,
             Self::Bleed => p.bleed,
-            Self::Hue => p.hue,
-            Self::Saturation => p.saturation,
+            Self::Hue => HUE.get(p),
+            Self::Saturation => SATURATION.get(p),
             Self::Black => p.black,
             Self::Mid => p.mid,
             Self::White => p.white,
             Self::Sharpen => p.sharpen,
             Self::Noise => p.noise,
-            Self::Blur => p.blur,
+            Self::Blur => BLUR.get(p),
             Self::Spread => p.spread,
             Self::Gain => p.print.gain,
             Self::Drift => p.print.drift,
             Self::Motion => p.temporal.amount,
-            Self::Effect { id, field } => p.effects.iter().find(|e| e.id == id)?.get(field),
+            Self::Effect { field, .. } => p
+                .effects
+                .iter()
+                .find(|e| Self::effect(e, field) == self)?
+                .get(field),
         })
     }
 
@@ -124,19 +149,23 @@ impl Property {
             Self::Angle => &mut p.angle,
             Self::Depth => &mut p.depth,
             Self::Bleed => &mut p.bleed,
-            Self::Hue => &mut p.hue,
-            Self::Saturation => &mut p.saturation,
+            Self::Hue => HUE.value(p),
+            Self::Saturation => SATURATION.value(p),
             Self::Black => &mut p.black,
             Self::Mid => &mut p.mid,
             Self::White => &mut p.white,
             Self::Sharpen => &mut p.sharpen,
             Self::Noise => &mut p.noise,
-            Self::Blur => &mut p.blur,
+            Self::Blur => BLUR.value(p),
             Self::Spread => &mut p.spread,
             Self::Gain => &mut p.print.gain,
             Self::Drift => &mut p.print.drift,
             Self::Motion => &mut p.temporal.amount,
-            Self::Effect { id, field } => match p.effects.iter_mut().find(|e| e.id == id) {
+            Self::Effect { field, .. } => match p
+                .effects
+                .iter_mut()
+                .find(|e| Self::effect(e, field) == self)
+            {
                 Some(e) => e.get_mut(field),
                 None => return,
             },
@@ -221,6 +250,12 @@ impl Track {
         Self {
             property,
             ..Self::default()
+        }
+    }
+
+    pub fn record(&mut self, params: &Params, frame: usize) {
+        if let Some(value) = self.property.get(params) {
+            self.keys.insert(frame, value);
         }
     }
 
@@ -321,6 +356,24 @@ impl PaletteTrack {
         self.sample(frame, None)
     }
 
+    fn reference(&self) -> Option<Vec<Rgb>> {
+        if !self.recolour {
+            return None;
+        }
+        let (_, first) = self.keys.first_key_value()?;
+        Some(first.iter().take(256).map(|s| s.print).collect())
+    }
+
+    fn apply(&self, p: &mut Params, frame: usize, period: Option<(usize, usize)>) {
+        if p.mode == Mode::Indexed
+            && let Some(inks) = self.sample(frame, period)
+        {
+            // Both split passes share the palette. Each resolves its own overlaps.
+            p.recolour_reference = self.reference();
+            p.palette = Some(inks);
+        }
+    }
+
     fn sample(&self, frame: usize, period: Option<(usize, usize)>) -> Option<Vec<Swatch>> {
         let (a, b, t) = segment(&self.keys, self.ease, self.repeat, frame, period)?;
         if self.recolour {
@@ -358,13 +411,6 @@ pub enum Format {
     Frames,
 }
 impl Format {
-    pub const ALL: [Format; 5] = [
-        Format::Mp4,
-        Format::ProRes,
-        Format::Gif,
-        Format::Webp,
-        Format::Frames,
-    ];
     pub fn label(self) -> &'static str {
         match self {
             Format::Mp4 => "MP4 film",
@@ -434,29 +480,39 @@ pub struct Timeline {
     pub mp4_quality: Mp4Quality,
     pub tracks: Vec<Track>,
     pub palette: PaletteTrack,
+    #[serde(skip_serializing_if = "TransitionTrack::is_default")]
+    pub transitions: TransitionTrack,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaletteKey<'a> {
-    params: Params,
+    adjustments: engine::Adjustments,
+    colours: usize,
+    locked: Cow<'a, [Rgb]>,
+    disabled_inks: Cow<'a, [Rgb]>,
+    ink_edits: Cow<'a, [(Rgb, Rgb)]>,
     start_frame: usize,
     frames: usize,
     fps: usize,
     animate_seed: bool,
     seamless: bool,
-    clip: Option<Clip>,
-    tracks: std::borrow::Cow<'a, [Track]>,
+    clip: Option<Cow<'a, Clip>>,
+    tracks: Cow<'a, [Track]>,
 }
 impl PaletteKey<'_> {
     pub fn into_owned(self) -> PaletteKey<'static> {
         PaletteKey {
-            tracks: std::borrow::Cow::Owned(self.tracks.into_owned()),
-            params: self.params,
+            adjustments: self.adjustments,
+            colours: self.colours,
+            locked: Cow::Owned(self.locked.into_owned()),
+            disabled_inks: Cow::Owned(self.disabled_inks.into_owned()),
+            ink_edits: Cow::Owned(self.ink_edits.into_owned()),
             start_frame: self.start_frame,
             frames: self.frames,
             fps: self.fps,
             animate_seed: self.animate_seed,
             seamless: self.seamless,
-            clip: self.clip,
+            clip: self.clip.map(|clip| Cow::Owned(clip.into_owned())),
+            tracks: Cow::Owned(self.tracks.into_owned()),
         }
     }
 }
@@ -498,6 +554,7 @@ impl Default for Timeline {
             mp4_quality: Mp4Quality::Compatible,
             tracks: Vec::new(),
             palette: PaletteTrack::default(),
+            transitions: TransitionTrack::default(),
         }
     }
 }
@@ -542,6 +599,34 @@ impl FrameRaster {
     }
 }
 
+fn vary_seeds(p: &mut Params, frame: usize) {
+    let vary_pattern = |pass: &mut Params| {
+        pass.shape.seed = (pass.shape.seed + frame as f64) % 1000.;
+        if pass.algorithm.controls(false).any(|c| c.id == "glyph_seed") {
+            // Glyph seeds start at one, unlike the other seed controls.
+            pass.shape.glyph_seed = 1. + (pass.shape.glyph_seed - 1. + frame as f64) % 9999.;
+        }
+    };
+    vary_pattern(p);
+    if p.multiple_patterns() {
+        let split = p.split_enabled();
+        let passes = if split { 2 } else { p.overprint.inks.len() };
+        for index in 1..passes {
+            let plate = if split { 0 } else { index };
+            let mut pass = p.pattern_for(plate, split);
+            vary_pattern(&mut pass);
+            p.set_pattern_for(plate, split, &pass);
+        }
+    }
+    if p.gaussian > 0. {
+        p.grain_seed = p.grain_seed.wrapping_add(frame) % 10_000;
+    }
+    for e in &mut p.effects {
+        e.seed = e.seed.wrapping_add(frame as u32) % 10_000;
+    }
+    p.print.seed = p.print.seed.wrapping_add(frame) % 100_000;
+}
+
 impl Timeline {
     pub fn output_frames(&self) -> usize {
         self.frames.saturating_sub(self.start_frame)
@@ -553,7 +638,11 @@ impl Timeline {
 
     pub fn raster(&self, src: &Source, base: &Params) -> Result<FrameRaster> {
         let first = self.sample(base, self.start_frame);
-        let output = base.output.resolved(&first);
+        let output = if self.has_variations() {
+            Self::variation_output(base.output)
+        } else {
+            base.output.resolved(&first)
+        };
         let size = engine::layout(src, &first, output)?.size;
         let movie_scale = match (self.format, base.output, output) {
             (Format::Mp4 | Format::ProRes, Output::Auto, Output::Native(1)) => {
@@ -568,15 +657,29 @@ impl Timeline {
         })
     }
 
-    pub fn next_effect_id(&self, effects: &[engine::effects::Effect]) -> u32 {
-        let used: std::collections::HashSet<_> = effects
-            .iter()
-            .map(|e| e.id)
-            .chain(self.tracks.iter().filter_map(|t| match t.property {
-                Property::Effect { id, .. } => Some(id),
-                _ => None,
-            }))
-            .collect();
+    pub fn next_effect_id(&self, effects: &[Effect]) -> u32 {
+        Self::allocate_effect_id(effects, [self])
+    }
+
+    pub fn allocate_effect_id<'a>(
+        effects: impl IntoIterator<Item = &'a Effect>,
+        timelines: impl IntoIterator<Item = &'a Timeline>,
+    ) -> u32 {
+        let mut used: std::collections::HashSet<_> = effects.into_iter().map(|e| e.id).collect();
+        for timeline in timelines {
+            used.extend(
+                timeline
+                    .tracks
+                    .iter()
+                    .filter_map(|track| match track.property {
+                        Property::Effect { id, .. } => Some(id),
+                        _ => None,
+                    }),
+            );
+            for key in timeline.transitions.keys.values() {
+                used.extend(key.params.effects.iter().map(|e| e.id));
+            }
+        }
         (1..=u32::MAX)
             .find(|id| !used.contains(id))
             .expect("available effect ID")
@@ -590,6 +693,9 @@ impl Timeline {
             || !(0.0..=100.0).contains(&self.smoothing)
         {
             return Err("Invalid timeline range".into());
+        }
+        if !self.transitions.settings.valid() {
+            return Err("Invalid variation transition settings".into());
         }
         if let Some(c) = &self.clip
             && (!(1..=120).contains(&c.fps)
@@ -611,19 +717,25 @@ impl Timeline {
     }
 
     pub fn smoothing_amount(&self, mode: Mode) -> f64 {
-        if self.looping() || self.recolouring(mode) {
+        if self.looping() || self.recolouring(mode) || self.has_variations() {
             0.
         } else {
             self.smoothing / 100.
         }
     }
 
-    pub fn sample(&self, base: &Params, frame: usize) -> Params {
+    fn position(&self, frame: usize) -> (usize, Option<(usize, usize)>) {
         let n = self.output_frames().max(1);
         let period =
             (self.looping() && frame >= self.start_frame && self.start_frame < self.frames)
                 .then_some((self.start_frame, self.frames));
         let frame = period.map_or(frame, |(start, _)| start + (frame - start) % n);
+        (frame, period)
+    }
+
+    pub fn sample(&self, base: &Params, frame: usize) -> Params {
+        let (frame, period) = self.position(frame);
+        let n = self.output_frames().max(1);
         let mut p = base.clone();
         p.time = frame as f64 / self.fps.max(1) as f64;
         if period.is_some() && p.temporal.kind != engine::temporal::MotionKind::Off {
@@ -642,30 +754,9 @@ impl Timeline {
                 track.property.set(&mut p, v);
             }
         }
-        if p.mode == Mode::Indexed
-            && let Some(inks) = self.palette.sample(frame, period)
-        {
-            if self.palette.recolour
-                && matches!(
-                    p.algorithm,
-                    Algorithm::GridDiffusion | Algorithm::Vertical | Algorithm::Horizontal
-                )
-            {
-                p.recolour_reference = self
-                    .palette
-                    .keys
-                    .values()
-                    .next()
-                    .map(|inks| inks.iter().take(256).map(|s| s.print).collect());
-            }
-            p.palette = Some(inks);
-        }
-        if self.animate_seed && period.is_none() {
-            for e in &mut p.effects {
-                e.seed = e.seed.wrapping_add(frame as u32) % 10_000;
-            }
-            p.shape.seed = (p.shape.seed + frame as f64) % 1000.;
-            p.print.seed = p.print.seed.wrapping_add(frame) % 100_000;
+        self.palette.apply(&mut p, frame, period);
+        if self.animate_seed && !self.looping() && frame > 0 {
+            vary_seeds(&mut p, frame);
         }
         p.sanitised()
     }
@@ -676,7 +767,9 @@ impl Timeline {
             .filter_map(|t| t.keys.keys().next_back().copied())
             .max();
         let inks = self.palette.keys.keys().next_back().copied();
-        tracks.max(inks)
+        tracks
+            .max(inks)
+            .max(self.transitions.keys.keys().next_back().copied())
     }
 
     pub fn key_frames(&self) -> std::collections::BTreeSet<usize> {
@@ -685,30 +778,31 @@ impl Timeline {
             all.extend(t.keys.keys().copied());
         }
         all.extend(self.palette.keys.keys().copied());
+        all.extend(self.transitions.keys.keys().copied());
         all
     }
 
     fn automatic_palette(&self, base: &Params) -> bool {
-        base.mode == Mode::Indexed && base.palette.is_none() && self.palette.keys.is_empty()
+        !self.has_variations()
+            && base.mode == Mode::Indexed
+            && base.palette.is_none()
+            && self.palette.keys.is_empty()
     }
 
-    pub fn palette_key(&self, base: &Params) -> Option<PaletteKey<'_>> {
+    pub fn palette_key<'a>(&'a self, base: &'a Params) -> Option<PaletteKey<'a>> {
         self.automatic_palette(base).then(|| PaletteKey {
-            params: Params {
-                mode: Mode::Indexed,
-                colours: base.colours,
-                locked: base.locked.clone(),
-                disabled_inks: base.disabled_inks.clone(),
-                ink_edits: base.ink_edits.clone(),
-                ..base.adjust_key()
-            },
+            adjustments: base.adjustments(),
+            colours: base.colours,
+            locked: Cow::Borrowed(&base.locked),
+            disabled_inks: Cow::Borrowed(&base.disabled_inks),
+            ink_edits: Cow::Borrowed(&base.ink_edits),
             start_frame: self.start_frame,
             frames: self.frames,
             fps: self.fps,
             animate_seed: self.animate_seed,
             seamless: self.seamless,
-            clip: self.clip.clone(),
-            tracks: std::borrow::Cow::Borrowed(&self.tracks),
+            clip: self.clip.as_ref().map(Cow::Borrowed),
+            tracks: Cow::Borrowed(&self.tracks),
         })
     }
 
@@ -757,7 +851,7 @@ impl Timeline {
                 }
                 (None, None) => unreachable!("a still is used without video"),
             };
-            Ok(engine::adjust(picture, &p))
+            Ok(engine::adjust(picture, &p.adjustments()))
         });
         Ok(Some(engine::Clusters::sequence(frames)?.swatches(base)))
     }
@@ -991,7 +1085,7 @@ mod tests {
             ..Default::default()
         };
         let lookup = t.palette_key(&p).unwrap();
-        assert!(matches!(lookup.tracks, std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(lookup.tracks, Cow::Borrowed(_)));
         let cached = lookup.into_owned();
         t.smoothing = 25.;
         assert_eq!(cached, t.palette_key(&p).unwrap());
@@ -999,6 +1093,43 @@ mod tests {
         assert_ne!(cached, t.palette_key(&p).unwrap());
         t.palette.keys.insert(0, vec![Swatch::new([0; 3])]);
         assert!(t.palette_key(&p).is_none());
+    }
+
+    #[test]
+    fn sequence_palette_depends_on_adjustments_ink_edits_and_ordered_input_effects() {
+        let timeline = Timeline::default();
+        let mut base = Params {
+            mode: Mode::Indexed,
+            gaussian: 10.,
+            ..Params::default()
+        };
+        let key = timeline.palette_key(&base).unwrap().into_owned();
+        base.noise = 50.;
+        base.effects.push(Effect::new(EffectKind::Glow));
+        assert_eq!(key, timeline.palette_key(&base).unwrap());
+        let changes_key = |edit: fn(&mut Params)| {
+            let mut p = base.clone();
+            edit(&mut p);
+            assert_ne!(key, timeline.palette_key(&p).unwrap());
+        };
+        changes_key(|p| p.noise = -50.);
+        changes_key(|p| p.saturation = 20.);
+        changes_key(|p| p.hue = 20.);
+        changes_key(|p| p.blur = 20.);
+        changes_key(|p| p.grain_seed = 31);
+        changes_key(|p| p.colours = 5);
+        changes_key(|p| p.locked.push([9; 3]));
+        changes_key(|p| p.disabled_inks.push([10; 3]));
+        changes_key(|p| p.ink_edits.push(([1; 3], [2; 3])));
+        base.effects[0].before = true;
+        base.effects.push(Effect {
+            before: true,
+            ..Effect::new(EffectKind::Slices)
+        });
+        let ordered = timeline.palette_key(&base).unwrap().into_owned();
+        assert_ne!(ordered, key);
+        base.effects.reverse();
+        assert_ne!(ordered, timeline.palette_key(&base).unwrap());
     }
 
     #[test]
@@ -1025,10 +1156,7 @@ mod tests {
             timeline.tracks.push(track);
             expected.push((property, value));
         }
-        let effect = Property::Effect {
-            id: 42,
-            field: Field::Amount,
-        };
+        let effect = Property::effect(&p.effects[0], Field::Amount);
         let mut track = Track::new(effect);
         track.keys.insert(0, 31.);
         timeline.tracks.push(track);

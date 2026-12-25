@@ -1,28 +1,31 @@
 use super::*;
+use panels::{click_style, open_variations, style_control};
+
+fn modal(desk: &mut Desk) -> Vec<(String, Rect)> {
+    desk.draw(vec![]);
+    desk.draw(vec![])
+        .into_iter()
+        .filter(|(_, r)| (480.0..900.0).contains(&r.center().x))
+        .collect()
+}
+
+fn click(desk: &mut Desk, label: &str) {
+    let rows = modal(desk);
+    let at = rows
+        .iter()
+        .find(|(s, _)| s == label)
+        .unwrap_or_else(|| panic!("{label} missing {rows:?}"))
+        .1
+        .center();
+    desk.press(at, true);
+    desk.press(at, false);
+}
 
 #[test]
 fn export_format_and_custom_size_controls() {
     let mut desk = Desk::new();
     desk.app.export_open = true;
     desk.app.store.active.params.output = Output::Auto;
-    let modal = |desk: &mut Desk| {
-        desk.draw(vec![]);
-        desk.draw(vec![])
-            .into_iter()
-            .filter(|(_, r)| (480.0..900.0).contains(&r.center().x))
-            .collect::<Vec<_>>()
-    };
-    let click = |desk: &mut Desk, label: &str| {
-        let rows = modal(desk);
-        let at = rows
-            .iter()
-            .find(|(s, _)| s == label)
-            .unwrap_or_else(|| panic!("{label} missing {rows:?}"))
-            .1
-            .center();
-        desk.press(at, true);
-        desk.press(at, false);
-    };
     assert!(!modal(&mut desk).iter().any(|(s, _)| s == "Black only"));
     click(&mut desk, "SVG");
     click(&mut desk, "Black only");
@@ -68,16 +71,69 @@ fn export_format_and_custom_size_controls() {
 }
 
 #[test]
+fn export_print_keeps_paper_size_when_changing_dpi_and_preserves_pixel_export() {
+    let mut desk = Desk::new();
+    desk.app.set_colour_mode(Mode::Overprint);
+    let p = &mut desk.app.store.active.params;
+    assert!(p.add_ink() && p.add_ink());
+    let initial = Output::Custom {
+        width: 1200,
+        height: 900,
+    };
+    p.output = initial;
+    desk.app.export_open = true;
+    click(&mut desk, "Ink layers");
+    click(&mut desk, "Print");
+    let rows = modal(&mut desk);
+    assert!(!rows.iter().any(|(s, _)| s == "Ink 4"));
+    assert!(rows.iter().any(|(s, _)| s == "1200 × 900 px · 4 PNGs"));
+    let dpi = rows.iter().find(|(s, _)| s == "300").unwrap().1.center();
+    desk.type_into(dpi, "600");
+    desk.key(Key::Enter);
+    click(&mut desk, "Unscreened");
+    click(&mut desk, "Advanced");
+    click(&mut desk, "Include colour proof");
+    let rows = modal(&mut desk);
+    assert!(rows.iter().any(|(s, _)| s == "Ink 4"));
+    assert!(
+        rows.iter().any(|(s, _)| s == "2400 × 1800 px · 5 PNGs"),
+        "{rows:?}"
+    );
+    let width = rows
+        .iter()
+        .find(|(s, _)| s.starts_with("101.6"))
+        .unwrap_or_else(|| panic!("{rows:?}"))
+        .1
+        .center();
+    desk.type_into(width, "127");
+    desk.key(Key::Enter);
+    let rows = modal(&mut desk);
+    assert!(rows.iter().any(|(s, _)| s == "3000 × 2250 px · 5 PNGs"));
+    let name = hex(desk.app.store.active.params.overprint.inks[0].colour);
+    let hint = rows.iter().find(|(s, _)| *s == name).unwrap().1.center();
+    desk.type_into(hint, "Blue");
+    desk.key(Key::Enter);
+    click(&mut desk, "Advanced");
+    click(&mut desk, "Advanced");
+    assert!(modal(&mut desk).iter().any(|(s, _)| s == "Blue"));
+    click(&mut desk, "Transparent");
+    assert!(
+        modal(&mut desk)
+            .iter()
+            .any(|(s, _)| s.contains("transparent PNG"))
+    );
+    assert_eq!(desk.app.store.active.params.output, initial);
+}
+
+#[test]
 fn recovery_preserves_each_document_for_the_same_source() {
     let mut d = Desk::new();
     let path = std::env::current_dir().unwrap().join("assets/sample.jpg");
     d.app.worker.open(vec![path.clone(), path.clone()]);
-    let start = std::time::Instant::now();
-    while d.app.store.docs().len() != 2 {
-        d.app.receive(&d.ctx);
-        assert!(start.elapsed().as_secs() < 10);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    d.app
+        .wait_for(&d.ctx, "opening both copies of the image", |a| {
+            a.store.docs().len() == 2
+        });
     for i in 0..2 {
         d.app.select(i);
         let (doc, _) = d.app.store.editing().unwrap();
@@ -129,28 +185,20 @@ fn unsaved_source_keeps_its_batch_draft_and_save_reservation() {
 #[test]
 fn closing_another_picture_leaves_the_current_one_alone() {
     let mut desk = Desk::new();
-    let wait = |desk: &mut Desk, done: &dyn Fn(&App) -> bool| {
-        let start = std::time::Instant::now();
-        while !done(&desk.app) {
-            desk.draw(vec![]);
-            assert!(start.elapsed().as_secs() < 20);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    };
     desk.app.store.active.params.invert = !desk.app.store.active.params.invert;
     for n in [2, 3] {
         desk.app.worker.open_bytes(format!("{n}"), SAMPLE.into());
-        wait(&mut desk, &|app| app.store.docs().len() == n);
+        desk.wait_for("opening another picture", |app| app.store.docs().len() == n);
     }
     let loaded = |app: &App| {
         app.tiles
             .contains_key(&(app.doc().unwrap().id, Algorithm::FloydSteinberg))
     };
-    wait(&mut desk, &loaded);
+    desk.wait_for("loading the pattern thumbnail", loaded);
     assert!(desk.app.tiles.len() < Group::Diffusion.members().len());
     desk.app.select(1);
     desk.settle();
-    wait(&mut desk, &loaded);
+    desk.wait_for("loading the pattern thumbnail", loaded);
     let patterns = desk.app.tiles.len();
     let view = Some((2., vec2(-300., -200.)));
     desk.app.view = view;
@@ -159,7 +207,7 @@ fn closing_another_picture_leaves_the_current_one_alone() {
         desk.app.close(i);
         assert_eq!(desk.app.doc().unwrap().id, id);
         assert_eq!((desk.app.view, desk.app.revision), (view, revision));
-        assert!(desk.app.preview.is_some());
+        assert!(desk.app.preview.frame().is_some());
     }
     assert!(desk.app.tiles.keys().all(|k| k.0 == id), "tiles are freed");
     assert_eq!(desk.app.tiles.len(), patterns);
@@ -197,7 +245,9 @@ fn file_menu_exposes_document_actions() {
         );
     }
     assert!(!labels.iter().any(|(s, rect)| {
-        rect.top() >= 40. && (s == "Snapshots" || s.starts_with("Capture snapshot"))
+        rect.top() >= 40.
+            && (matches!(s.as_str(), "Variations" | "Project variations" | "Library")
+                || s.starts_with("Capture variation"))
     }));
 }
 
@@ -239,56 +289,44 @@ fn worker_messages_respect_revisions_and_finish_pending_operations() {
 }
 
 #[test]
-fn snapshots_toggle_tracks_the_visible_strip_when_switching_from_timeline() {
+fn variations_window_preserves_the_timeline_and_playhead() {
     let mut desk = Desk::new();
-    for (label, snapshots, timeline) in [
-        ("Snapshots", true, false),
-        ("Timeline", false, true),
-        ("Snapshots", true, false),
-        ("Snapshots", false, false),
-    ] {
-        desk.click_left(label);
-        assert_eq!(desk.app.snapshots_visible(), snapshots);
-        assert_eq!(desk.app.timeline_visible(), timeline);
-        assert_eq!(
-            desk.draw(vec![]).iter().any(|(s, _)| s == "+ Capture"),
-            snapshots
-        );
-    }
-    assert!(desk.app.doc().unwrap().book.shots.is_empty());
+    open_variations(&mut desk);
+    assert!(desk.app.workspace.styles.as_ref().unwrap().is_variations());
+    assert!(!desk.app.timeline_visible());
+    click_style(&mut desk, "Close");
+    assert!(!desk.app.commands_blocked());
+    assert!(!desk.app.timeline_visible());
+
+    desk.app.studio.player.open = true;
+    desk.app.studio.player.seek(17);
+    desk.app.studio.player.playing = true;
+    desk.app.store.editing().unwrap().0.book.timeline.fps = 1;
+    open_variations(&mut desk);
+    assert!(desk.app.workspace.styles.as_ref().unwrap().is_variations());
+    assert!(desk.app.timeline_visible());
+    assert!(!desk.app.studio.player.playing);
+    assert_eq!(desk.app.studio.player.frame, 17);
+    desk.key(Key::Escape);
+    assert!(!desk.app.commands_blocked());
+    assert!(desk.app.timeline_visible());
+    assert_eq!(desk.app.studio.player.frame, 17);
+    assert!(desk.app.doc().unwrap().book.variations.is_empty());
 }
 
 #[test]
-fn snapshot_strip_captures_compares_and_restores() {
+fn variations_window_captures_compares_and_restores() {
     let mut desk = Desk::new();
-    desk.click_left("Snapshots");
-    let click = |desk: &mut Desk, text: &str| {
-        let pos = desk
-            .draw(vec![])
-            .into_iter()
-            .find(|(s, _)| s == text)
-            .unwrap()
-            .1
-            .center();
-        desk.press(pos, true);
-        desk.press(pos, false);
-        desk.draw(vec![]);
-    };
-    desk.draw(vec![]);
     let original = desk.app.store.active.params.clone();
-    click(&mut desk, "+ Capture");
-    let shot = &desk.app.doc().unwrap().book.shots[0];
+    open_variations(&mut desk);
+    click_style(&mut desk, "Capture");
+    let shot = &desk.app.doc().unwrap().book.variations[0];
     let key = shot.key;
     let name = shot.data.name.clone();
+    click_style(&mut desk, "Close");
     desk.app.store.active.params.invert = !original.invert;
-    let thumb = desk
-        .draw(vec![])
-        .into_iter()
-        .find(|(s, _)| s == &name)
-        .unwrap()
-        .1
-        .left_center()
-        + vec2(20., -35.);
+    open_variations(&mut desk);
+    let thumb = style_control(&mut desk, &name) - vec2(0., 35.);
     for pressed in [true, false] {
         desk.draw(vec![
             Event::ModifiersChanged(Modifiers::SHIFT),
@@ -305,13 +343,91 @@ fn snapshot_strip_captures_compares_and_restores() {
     assert_eq!(desk.app.doc().unwrap().book.compare, Some(key));
     assert!(desk.app.workspace.mode == Preview::Split);
     assert_ne!(desk.app.store.active.params.invert, original.invert);
-    click(&mut desk, "End comparison");
+    assert!(!desk.app.commands_blocked());
+    open_variations(&mut desk);
+    click_style(&mut desk, "End comparison");
     assert!(desk.app.doc().unwrap().book.compare.is_none());
     assert!(desk.app.doc().unwrap().book.reference.is_none());
     assert!(desk.app.workspace.mode == Preview::Dithered);
-    desk.press(thumb, true);
-    desk.press(thumb, false);
+    if desk.app.workspace.styles.is_none() {
+        open_variations(&mut desk);
+    }
+    click_style(&mut desk, &name);
+    assert_ne!(desk.app.store.active.params.invert, original.invert);
+    click_style(&mut desk, "Apply");
     assert_eq!(desk.app.store.active.params, original);
-    click(&mut desk, "Hide");
-    assert!(!desk.app.studio.show);
+    assert!(!desk.app.commands_blocked());
+}
+
+#[test]
+fn variation_transition_opens_in_preview_and_undo_keeps_the_captures() {
+    let mut desk = Desk::new();
+    open_variations(&mut desk);
+    click_style(&mut desk, "Capture");
+    click_style(&mut desk, "Close");
+    desk.app.store.active.params.invert = !desk.app.store.active.params.invert;
+    open_variations(&mut desk);
+    click_style(&mut desk, "Capture");
+    let edit = desk.app.store.active.params.clone();
+    let original = &mut desk.app.store.editing().unwrap().0.book.timeline;
+    original.start_frame = 6;
+    original.frames = 30;
+    original.seamless = true;
+    let before = original.clone();
+    click_style(&mut desk, "Transition…");
+    click_style(&mut desk, "Darks first");
+    click_style(&mut desk, "Detail first");
+    click_style(&mut desk, "Add to timeline");
+    desk.settle();
+    assert!(desk.app.workspace.styles.is_none());
+    let book = &desk.app.doc().unwrap().book;
+    let timeline = book.timeline.clone();
+    let keys = &timeline.transitions.keys;
+    assert_eq!(
+        desk.app.timeline_defaults.transitions.settings,
+        timeline.transitions.settings
+    );
+    assert!(!desk.app.timeline_defaults.has_variations());
+    assert_eq!(
+        timeline.transitions.settings.kind,
+        halfgrain::motion::TransitionKind::Detail
+    );
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[&6], book.variations[0].data);
+    assert_eq!(keys[&18], book.variations[1].data);
+    assert!(desk.app.timeline_visible() && desk.app.previewing_variations());
+    assert!(desk.app.variation_frame().unwrap().single_look().is_none());
+    assert_eq!(desk.app.store.active.params, edit);
+    desk.app.step_history(Step::Back);
+    assert_eq!(desk.app.doc().unwrap().book.timeline, before);
+    assert_eq!(desk.app.doc().unwrap().book.variations.len(), 2);
+    desk.app.step_history(Step::Forward);
+    assert_eq!(desk.app.doc().unwrap().book.timeline, timeline);
+    assert!(!desk.app.timeline_defaults.has_variations());
+    open_variations(&mut desk);
+    click_style(&mut desk, "Edit transition");
+    desk.settle();
+    assert!(desk.app.workspace.styles.is_none());
+    assert!(desk.app.previewing_variations());
+    assert_eq!(desk.app.doc().unwrap().book.timeline, timeline);
+
+    desk.app.step_history(Step::Back);
+    open_variations(&mut desk);
+    desk.app.store.active.params.size = 7.;
+    click_style(&mut desk, "Capture");
+    desk.app.store.editing().unwrap().0.book.timeline.seamless = false;
+    click_style(&mut desk, "Transition…");
+    click_style(&mut desk, "All variations");
+    click_style(&mut desk, "Add to timeline");
+    desk.settle();
+    assert!(desk.app.workspace.styles.is_none());
+    let book = &desk.app.doc().unwrap().book;
+    assert_eq!(book.timeline.key_frames(), [6, 18, 29].into());
+    assert!(
+        book.timeline
+            .transitions
+            .keys
+            .values()
+            .eq(book.variations.iter().map(|s| &s.data))
+    );
 }

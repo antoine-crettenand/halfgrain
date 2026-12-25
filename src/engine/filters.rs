@@ -1,5 +1,4 @@
-use super::{Plane, Source};
-use crate::params::Params;
+use super::{Adjustments, Plane, Source};
 use rayon::prelude::*;
 
 pub(super) fn box_blur(p: &[f32], w: usize, h: usize, r: usize) -> Plane {
@@ -103,13 +102,13 @@ pub(super) fn encoded(v: f32) -> f32 {
     }
 }
 
-pub(super) fn filter_channel(src: &Source, p: &Params, channel: usize, rows: usize) -> Plane {
+pub(super) fn filter_channel(src: &Source, p: &Adjustments, channel: usize, rows: usize) -> Plane {
     let (w, h) = (src.w, src.h);
-    if p.noise >= 0. && p.blur == 0. && p.sharpen == 0. {
+    if p.denoise == 0. && p.blur == 0. && p.sharpen == 0. {
         return src.rgb[channel].clone();
     }
     let side = w.max(h) as f64;
-    let noise = -p.noise / 100.;
+    let noise = p.denoise / 100.;
     let denoise_r = if noise > 0. {
         (side * (0.003 + noise * 0.008)).round().max(1.) as usize
     } else {
@@ -178,6 +177,7 @@ pub(super) fn filter_channel(src: &Source, p: &Params, channel: usize, rows: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::Params;
     #[test]
     fn strips_agree_with_whole_frame() {
         let pixels: Vec<_> = (0..123 * 85)
@@ -190,7 +190,8 @@ mod tests {
             radius: 90.,
             noise: -31.,
             ..Default::default()
-        };
+        }
+        .adjustments();
         let strips = filter_channel(&s, &p, 0, 13);
         let full = filter_channel(&s, &p, 0, 85);
         for (a, b) in strips.iter().zip(full) {

@@ -2,7 +2,12 @@ use super::*;
 use std::time::Duration;
 
 impl Player {
-    pub(super) fn seek(&mut self, frame: usize) {
+    pub(crate) fn edit_live(&mut self) -> bool {
+        self.playing = false;
+        std::mem::take(&mut self.preview)
+    }
+
+    pub(crate) fn seek(&mut self, frame: usize) {
         self.frame = frame;
         self.preview = true;
         self.playing = false;
@@ -48,8 +53,7 @@ pub(super) fn controls(ui: &mut Ui, player: &mut Player) {
         .on_hover_text("Use the inspector values to edit and record keys.")
         .clicked()
     {
-        player.playing = false;
-        player.preview = false;
+        player.edit_live();
     }
     if ui
         .add(widgets::segment(
@@ -60,6 +64,28 @@ pub(super) fn controls(ui: &mut Ui, player: &mut Player) {
         .clicked()
     {
         player.seek(player.frame);
+    }
+}
+
+pub(crate) fn capture(ui: &mut Ui, player: &Player, timeline: &Timeline, live: &Params) -> bool {
+    let source = match player.variation_frame(timeline, live) {
+        Some(frame) => frame.single_look().map(Cow::Owned),
+        None => Some(Cow::Borrowed(live)),
+    };
+    let button = egui::Button::new((Icon::Variations.atom(), "Capture"));
+    let response = ui.add_enabled(source.is_some(), button);
+    if let Some(params) = source.as_deref() {
+        response
+            .on_hover_ui(|ui| {
+                ui.label("Capture variation  ⌘K");
+                ui.weak(transitions::with_motion(params.algorithm.label(), params));
+            })
+            .clicked()
+    } else {
+        response.on_disabled_hover_text(
+            "Choose Edit live or a variation key to capture a single look.",
+        );
+        false
     }
 }
 
@@ -112,7 +138,7 @@ pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>, mode: Mode
         let seed = if still { rate } else { length };
         let mut vary = !timeline.looping() && animate_seed;
         if seed.add_enabled(!timeline.looping(), egui::Checkbox::new(&mut vary, "Vary seed"))
-            .on_hover_text("Change the random pattern on every frame.")
+            .on_hover_text("Vary random patterns, grain and effects on each frame.")
             .on_disabled_hover_text("Seamless loop keeps the seed fixed.")
             .changed() {
             animate_seed = vary;
@@ -131,7 +157,7 @@ pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>, mode: Mode
     if start - 1 != timeline.start_frame {
         timeline.to_mut().start_frame = start - 1;
     }
-    let locked = timeline.looping() || timeline.recolouring(mode);
+    let locked = timeline.looping() || timeline.recolouring(mode) || timeline.has_variations();
     let mut displayed = if locked { 0. } else { smoothing };
     ui.add_enabled_ui(!locked, |ui| {
         widgets::slider_with_help(
@@ -147,6 +173,8 @@ pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>, mode: Mode
     .response
     .on_disabled_hover_text(if timeline.looping() {
         "Seamless loop keeps smoothing off."
+    } else if timeline.has_variations() {
+        "Transitions between variations keep smoothing off so each print stays distinct."
     } else {
         "Recolour keeps smoothing off."
     });

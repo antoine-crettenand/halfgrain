@@ -1,5 +1,6 @@
 use super::*;
 use crate::files::Result;
+use std::borrow::Cow;
 use std::sync::Weak;
 
 enum Target<'a> {
@@ -90,7 +91,7 @@ impl RenderContext {
     ) -> Vec<Swatch> {
         self.cache.select(source);
         let picture = self.cache.picture(source, Quality::Standard);
-        let mut base = start.clone();
+        let mut base = start.clone().sanitised();
         let colour = (start.hue, start.saturation) != (current.hue, current.saturation);
         if colour {
             base.hue = 0.;
@@ -99,16 +100,10 @@ impl RenderContext {
         let adjusted = self.cache.standard.get(&picture, &base);
         let mut inks = self.cache.palette(adjusted, &base);
         if colour {
-            let settings = Params {
-                mode: Mode::Indexed,
-                hue: current.hue,
-                saturation: current.saturation,
-                ..Default::default()
-            };
-            let transform = image_transform(&settings);
+            let transform = colour_transform(current.hue, current.saturation);
             for ink in &mut inks {
                 if ink.source == ink.print && !base.locked.contains(&ink.source) {
-                    ink.source = unpack(pack(transform(ink.source.map(f32::from))));
+                    ink.source = unpack(pack(transform(to_f64(ink.source))));
                     ink.print = ink.source;
                 }
             }
@@ -118,6 +113,44 @@ impl RenderContext {
 
     pub fn render(&mut self, request: RenderRequest<'_>) -> Result<RenderedFrame> {
         self.render_inner(request, false)
+    }
+
+    pub fn preview_variations(
+        &mut self,
+        source: &Arc<Source>,
+        frame: &crate::motion::VariationFrame,
+        quality: Quality,
+        max_side: usize,
+    ) -> Result<RenderedFrame> {
+        self.cache.select(source);
+        let mut variations = std::mem::take(&mut self.cache.variations);
+        let result = variations.render(source, frame, Some((quality, max_side)), |p| {
+            let request = RenderRequest::preview(source, p, quality, max_side);
+            let mut job = request.prepare(&mut self.cache, false)?;
+            // Glyph, screen and pixel patterns must use one preview budget.
+            job.export.as_mut().unwrap().shared = true;
+            let image = job.rasterise(&mut self.cache);
+            Ok(self.finish_frame(job, image))
+        });
+        self.cache.variations = variations;
+        result
+    }
+
+    pub fn preview_plate(
+        &mut self,
+        request: RenderRequest<'_>,
+        index: usize,
+    ) -> Result<RenderedFrame> {
+        if request.params.mode != Mode::Overprint
+            || index >= request.params.overprint.inks.len().min(4)
+        {
+            return Err("Solo requires an Overprint ink.".into());
+        }
+        let mut frame = self.render(request.clean())?;
+        let masks = frame.masks.as_mut().ok_or("Missing ink separations")?;
+        let mixes = frame.cmyk.as_ref().ok_or("Missing ink colours")?;
+        overprint::apply_inks(&mut frame.px, masks, mixes, 1 << index);
+        Ok(frame)
     }
 
     pub fn preview_adjusted(&mut self, request: RenderRequest<'_>) -> Result<RenderedFrame> {
@@ -130,7 +163,11 @@ impl RenderContext {
         adjusted: bool,
     ) -> Result<RenderedFrame> {
         let mut job = request.prepare(&mut self.cache, adjusted)?;
-        let mut frame = job.clean_frame(&mut self.cache);
+        let frame = job.clean_frame(&mut self.cache);
+        Ok(self.finish_frame(job, frame))
+    }
+
+    fn finish_frame(&mut self, job: PreparedRender<'_>, mut frame: RenderedFrame) -> RenderedFrame {
         if job.finishing {
             let pitch = job.effect_pitch(&frame);
             self.finish(&mut frame, &job.params, pitch, job.history.map(|(_, m)| m));
@@ -138,7 +175,7 @@ impl RenderContext {
         if let Some((_, max_side)) = job.preview {
             frame.fit_texture(max_side);
         }
-        Ok(frame)
+        frame
     }
 
     fn finish(
@@ -274,7 +311,10 @@ impl PreparedRender<'_> {
         if self.preview.is_some() && self.export.is_some() {
             cache.clean = None;
         }
-        let frame = self.rasterise(cache);
+        let mut frame = self.rasterise(cache);
+        if self.preview.is_some() && self.export.is_some() {
+            frame.coverage = coverage(&frame);
+        }
         if self.finishing
             && frame.px.len() <= 5_000_000
             && let Some(key) = key
@@ -294,7 +334,7 @@ impl PreparedRender<'_> {
             .map(|(a, m)| (*a, &mut **m));
         let picture;
         let (src, adj) = match self.target {
-            Target::Production(src) => (src, Arc::new(adjust(src, p))),
+            Target::Production(src) => (src, Arc::new(adjust(src, &p.adjustments()))),
             Target::Preview {
                 source, quality, ..
             } => {
@@ -314,26 +354,39 @@ impl PreparedRender<'_> {
             }
             return adjusted_frame(&adj, src.size(), p.palette.take());
         };
-        let mut frame = layers::render(src, &adj, p, export, preview, history);
-        if preview.is_some() {
-            frame.coverage = coverage(&frame);
-        }
-
-        frame
+        let field = match (p.split_enabled(), p.split.kind) {
+            (true, SplitKind::Detail) if preview.is_some() => Cow::Borrowed(cache.detail(&adj)),
+            (true, SplitKind::Detail) => Cow::Owned(detail::contrast(&adj)),
+            _ => Cow::Borrowed(adj.y.as_slice()),
+        };
+        layers::render(src, &adj, p, export, preview, history, &field)
     }
 }
 
 #[derive(Default)]
 struct PreviewCache {
+    variations: VariationCache,
     source: Weak<Source>,
     scaled: [Option<Arc<Source>>; Quality::ALL.len()],
     adjusted: AdjustCache,
     standard: AdjustCache,
     palette: Option<PreviewPalette>,
+    detail: (Weak<Adjusted>, Plane),
     clean: Option<(CleanKey, RenderedFrame)>,
 }
 
 impl PreviewCache {
+    fn detail(&mut self, picture: &Arc<Adjusted>) -> &[f32] {
+        // Changing the split or either pattern leaves the adjusted image intact.
+        let id = Arc::downgrade(picture);
+        let (key, field) = &mut self.detail;
+        if !key.ptr_eq(&id) {
+            *key = id;
+            detail::contrast_into(picture, field);
+        }
+        field
+    }
+
     fn prepare_preview(
         &mut self,
         source: &Arc<Source>,
@@ -440,16 +493,16 @@ impl PreviewPalette {
 }
 
 #[derive(Default)]
-struct AdjustCache(Option<(std::sync::Weak<Source>, Params, Arc<Adjusted>)>);
+struct AdjustCache(Option<(Weak<Source>, Adjustments, Arc<Adjusted>)>);
 
 impl AdjustCache {
     fn get(&mut self, src: &Arc<Source>, p: &Params) -> Arc<Adjusted> {
-        let (id, key) = (Arc::downgrade(src), p.adjust_key());
+        let (id, key) = (Arc::downgrade(src), p.adjustments());
         match &self.0 {
             Some((i, k, a)) if i.ptr_eq(&id) && *k == key => a.clone(),
             _ => {
                 self.0 = None;
-                let a = Arc::new(adjust(src, p));
+                let a = Arc::new(adjust(src, &key));
                 self.0 = Some((id, key, a.clone()));
                 a
             }
@@ -482,6 +535,29 @@ fn adjusted_frame(
         coverage: vec![],
         masks: None,
         cmyk: None,
-        spot_inks: false,
+        spot_inks: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effects::{Effect, EffectKind};
+
+    #[test]
+    fn finishing_and_positive_noise_reuse_adjusted_pixels() {
+        let source = Arc::new(Source::new(4, 4, 4, 4, &[255; 64]));
+        let mut cache = AdjustCache::default();
+        let mut p = Params::default();
+        let original = cache.get(&source, &p);
+        p.effects.push(Effect::new(EffectKind::Glow));
+        p.print.enabled = true;
+        p.noise = 30.;
+        assert!(Arc::ptr_eq(&original, &cache.get(&source, &p)));
+        p.noise = -30.;
+        let denoised = cache.get(&source, &p);
+        assert!(!Arc::ptr_eq(&original, &denoised));
+        p.effects[0].before = true;
+        assert!(!Arc::ptr_eq(&denoised, &cache.get(&source, &p)));
     }
 }

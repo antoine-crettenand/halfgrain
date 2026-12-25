@@ -179,7 +179,7 @@ fn screen_map(ui: &mut Ui, p: &mut Params, status: &mut String) {
             .button("Load screen…")
             .on_hover_text("Grayscale image up to 256 × 256")
             .clicked()
-            && let Some(path) = image_dialog().pick_file()
+            && let Some(path) = image_only_dialog().pick_file()
         {
             match halfgrain::params::ScreenMap::read(&path) {
                 Ok(m) => p.screen = Some(m),
@@ -197,7 +197,10 @@ fn screen_map(ui: &mut Ui, p: &mut Params, status: &mut String) {
 
 fn shape_groups(ui: &mut Ui, p: &mut Params, d: &Params, mut softness: Option<&mut f64>) {
     let a = p.algorithm;
-    let controls: Vec<_> = a.controls(p.mode == Mode::Cmyk).collect();
+    let controls: Vec<_> = a
+        .controls(p.mode == Mode::Cmyk)
+        .filter(|c| p.mode != Mode::Rgb || c.id != "beam_blur")
+        .collect();
     for (key, title) in [
         ("main", ""),
         ("appearance", "Appearance"),
@@ -206,7 +209,12 @@ fn shape_groups(ui: &mut Ui, p: &mut Params, d: &Params, mut softness: Option<&m
         ("advanced", "Advanced"),
         ("plates", "Plate angles"),
     ] {
-        let group = || controls.iter().copied().filter(|c| category(c.id) == key);
+        let group = || {
+            controls
+                .iter()
+                .copied()
+                .filter(|c| category(a, c.id) == key)
+        };
         let changed = group().filter(|c| c.get(&p.shape) != c.default).count();
         let has_controls = group().next().is_some();
         let show = match key {
@@ -254,9 +262,7 @@ fn advanced(
         widgets::slider_with_help(
             ui,
             ("Softness", "%"),
-            Some(
-                "Widen the transition between shadows and highlights while retaining individual marks.",
-            ),
+            Some("Widen the transition between the two patterns while retaining individual marks."),
             value,
             0.0..=100.,
             1.,
@@ -271,8 +277,9 @@ fn advanced(
     true
 }
 
-fn category(id: &str) -> &'static str {
+fn category(algorithm: Algorithm, id: &str) -> &'static str {
     match id {
+        "cluster" if algorithm == Algorithm::GrainTouch => "advanced",
         "mod_weight" | "skip_distance" | "rotate_tile" | "threshold" | "screen_gain"
         | "glyph_font" | "glyph_grid" | "glyph_typed" | "beam_axis" | "beam_wave" | "beam_gap" => {
             "main"
@@ -331,4 +338,31 @@ fn control(ui: &mut Ui, p: &mut Params, c: &halfgrain::params::Control) {
         c.step,
         c.default,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beam_blur_is_hidden_in_rgb_without_losing_its_value() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(("fold", "advanced")), true));
+        let defaults = crate::patterns::defaults(Algorithm::BeamModulation);
+        let mut p = defaults.clone();
+        p.shape.beam_blur = 27.;
+        for mode in [Mode::Tonal, Mode::Rgb, Mode::Indexed] {
+            p.mode = mode;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(300.);
+                shape_groups(ui, &mut p, &defaults, None);
+            });
+            out.textures_delta.clear();
+            let shown = out.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Blur radius"),
+            );
+            assert_eq!(shown, mode != Mode::Rgb, "{mode:?}");
+            assert_eq!(p.shape.beam_blur, 27.);
+        }
+    }
 }

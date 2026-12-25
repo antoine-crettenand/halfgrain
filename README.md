@@ -8,7 +8,7 @@ I like the point where you can see every dot up close, then step back and the wh
 
 Open Halfgrain and you’ll find a still life waiting for you. Pick **Dots** and a palette from **Small press**. Turn up **Pattern size** until the shadow on the pear starts to break apart.
 
-Press **⌘K** to keep a snapshot, then switch to **Atkinson**. Shift-click the snapshot to compare the two. Hold **O** to see the original.
+Press **⌘K** to keep this version of the pear, then switch to **Atkinson**. Open **Library → Project variations**, right-click the first tile and choose **Compare**. Drag the divider to see how the two patterns handle the shadow. Hold **O** to see the original.
 
 If you like where it’s going, save a `.halfgrain` project with **⌘S**. You can also export a PNG, take the individual inks into another app, or open the timeline and put the dots in motion.
 
@@ -23,6 +23,6 @@ open target/release/Halfgrain.app
 
 The app comes with native video support. If you have FFmpeg and ffprobe installed, Halfgrain will use them for a wider range of formats.
 
-**1.0 RC3** · Older projects still open. If you used **Stochastic**, expect the dots to land in slightly different places.
+**Development build** · This build reads and writes version 2 projects. Use an earlier build to open version 1 files.
 
 [User guide](docs/guide.md) · [Development notes](docs/development.md) · [MIT license](LICENSE) · [Third-party notices](notices/README.md)

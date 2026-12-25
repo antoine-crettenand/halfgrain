@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::TestWait;
 use eframe::App as _;
 use egui::Event;
 
@@ -9,6 +10,7 @@ mod effects;
 mod panels;
 mod patterns;
 mod preferences;
+mod preview;
 mod spacing;
 mod timeline;
 
@@ -47,9 +49,9 @@ impl Desk {
             .ctx
             .run_ui(input, |ui| self.app.ui(ui, &mut self.frame));
         out.textures_delta.clear();
-        self.image_rect = self.app.preview.as_ref().and_then(|(texture, _)| {
+        self.image_rect = self.app.preview.frame().and_then(|frame| {
             out.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Mesh(mesh) if mesh.texture_id == texture.id() => {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == frame.texture.id() => {
                     Some(mesh.calc_bounds())
                 }
                 _ => None,
@@ -69,24 +71,61 @@ impl Desk {
             })
             .collect()
     }
-    fn settle(&mut self) {
-        let start = std::time::Instant::now();
+    fn wait_for(&mut self, operation: &'static str, ready: impl Fn(&App) -> bool) {
+        let wait = TestWait::new(operation);
         loop {
             self.draw(vec![]);
-            if self.app.preview.is_some() && !self.app.rendering {
-                break;
+            if ready(&self.app) {
+                return;
             }
-            assert!(start.elapsed().as_secs() < 20, "{}", self.app.status);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            wait.poll(&self.app);
         }
     }
-    fn effect_toolbar(&mut self, eye: bool) {
-        let labels = self.draw(vec![]);
-        let header = labels
+
+    fn requested_image(&self) -> egui::ColorImage {
+        let wait = TestWait::new("rendering the requested preview");
+        loop {
+            if let crate::worker::Event::Preview(result) = wait.next_event(&self.app)
+                && result.id == self.app.preview.latest().id
+            {
+                return result.image;
+            }
+        }
+    }
+
+    fn settle(&mut self) {
+        self.wait_for("rendering the preview", |a| {
+            a.preview.frame().is_some() && !a.preview.pending()
+        });
+    }
+
+    fn inspector_left(&self) -> f32 {
+        self.ctx.content_rect().right() - self.app.workspace.fit_insets.y
+    }
+
+    fn inspector_labels(&mut self) -> Vec<(String, Rect)> {
+        let mut labels = self.draw(vec![]);
+        let left = self.inspector_left();
+        labels.retain(|(_, rect)| rect.center().x >= left);
+        labels
+    }
+
+    fn inspector_label(&mut self, name: &str) -> Rect {
+        let labels = self.inspector_labels();
+        labels
             .iter()
-            .find(|(s, r)| s == "Effects" && r.left() > 1000.)
-            .unwrap()
-            .1;
+            .find(|(s, _)| s == name)
+            .unwrap_or_else(|| panic!("Missing {name} in inspector: {labels:?}"))
+            .1
+    }
+
+    fn inspector_shows(&mut self, name: &str) -> bool {
+        self.inspector_labels().iter().any(|(s, _)| s == name)
+    }
+
+    fn effect_toolbar(&mut self, eye: bool) {
+        let labels = self.inspector_labels();
+        let header = labels.iter().find(|(s, _)| s == "Effects").unwrap().1;
         let plus = labels
             .iter()
             .find(|(s, r)| {
@@ -107,12 +146,7 @@ impl Desk {
     }
 
     fn remove_effect(&mut self, name: &str) {
-        let row = self
-            .draw(vec![])
-            .into_iter()
-            .find(|(s, r)| s == name && r.left() > 1000.)
-            .unwrap()
-            .1;
+        let row = self.inspector_label(name);
         let at = pos2(self.ctx.content_rect().right() - 30., row.center().y);
         self.press(at, true);
         self.press(at, false);
@@ -125,19 +159,12 @@ impl Desk {
         } else {
             "Colours"
         };
-        let at = self
-            .draw(vec![])
-            .into_iter()
-            .find(|(s, r)| s == label && r.left() > 1000.)
-            .unwrap()
-            .1
-            .left_center()
-            + vec2(14. + 33. * index as f32, 30.);
+        let at = self.inspector_label(label).left_center() + vec2(14. + 33. * index as f32, 30.);
         self.press(at, true);
         self.press(at, false);
         self.draw(vec![]);
     }
-    // Older projects could suspend a live split by switching straight to Overprint.
+    // A project can contain a suspended split, even though the picker prevents that switch.
     fn load_suspended_split(&mut self) {
         let mut params = self.app.store.active.params.clone();
         assert!(params.split_enabled());
@@ -149,19 +176,13 @@ impl Desk {
     }
 
     fn open_controls(&mut self, label: &str) {
-        let pos = self
-            .draw(vec![])
-            .into_iter()
-            .find(|(t, r)| t == label && r.left() > 1000.)
-            .unwrap()
-            .1
-            .center();
+        let pos = self.inspector_label(label).center();
         self.press(pos, true);
         self.press(pos, false);
         self.draw(vec![]);
     }
     fn row(&mut self, label: &str) -> (Pos2, Pos2) {
-        let texts = self.draw(vec![]);
+        let texts = self.inspector_labels();
         let at = texts.iter().find(|t| t.0 == label).unwrap().1;
         let value = texts
             .iter()

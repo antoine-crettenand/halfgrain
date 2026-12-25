@@ -19,12 +19,10 @@ fn compare_drag_and_canvas_shortcuts() {
             .textures_delta
             .clear();
     };
-    let start = std::time::Instant::now();
-    while app.preview.is_none() {
-        draw(&mut app, vec![]);
-        assert!(start.elapsed().as_secs() < 10, "{}", app.status);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    app.wait_for(&ctx, "rendering the split preview", |a| {
+        a.preview.frame().is_some()
+    });
+    draw(&mut app, vec![]);
     let p = pos2(380., 240.);
     let q = pos2(475., 240.);
     let press = |pos, pressed| Event::PointerButton {
@@ -73,7 +71,7 @@ fn a_failed_preview_explains_itself_only_while_it_fails() {
         height: 20_000,
     };
     desk.app.refresh();
-    let start = std::time::Instant::now();
+    let wait = TestWait::new("showing the output size warning");
     let complains = |desk: &mut Desk| {
         let texts = desk.draw(vec![]);
         texts
@@ -81,8 +79,7 @@ fn a_failed_preview_explains_itself_only_while_it_fails() {
             .any(|t| t.0.contains("200 MP") || t.0.contains("too large") || t.0.contains("exceed"))
     };
     while !complains(&mut desk) {
-        assert!(start.elapsed().as_secs() < 20);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        wait.poll(&desk.app);
     }
     desk.app.store.active.params.output = fine;
     desk.app.refresh();
@@ -117,18 +114,24 @@ fn keyboard_zoom_keeps_the_middle_of_the_canvas() {
 #[test]
 fn slow_drags_use_a_draft_until_release() {
     let mut desk = Desk::new();
-    desk.app.slow = true;
+    desk.app.preview.note_duration(
+        desk.app.preview.quality(),
+        std::time::Duration::from_millis(100),
+    );
     let (slider, _) = desk.row("Pixel size");
     desk.press(slider, true);
     desk.draw(vec![Event::PointerMoved(slider + vec2(20., 0.))]);
-    assert!(desk.app.requested == Quality::Draft && desk.app.dragging);
-    assert!(desk.app.preview.is_some(), "the last picture stays up");
+    assert!(desk.app.preview.latest().quality == Quality::Draft && desk.app.dragging);
+    assert!(
+        desk.app.preview.frame().is_some(),
+        "the last picture stays up"
+    );
     let revision = desk.app.revision;
     desk.press(slider + vec2(20., 0.), false);
-    assert_eq!(desk.app.requested, Quality::Standard);
+    assert_eq!(desk.app.preview.latest().quality, Quality::Standard);
     assert_eq!(desk.app.revision, revision, "nothing but detail changed");
     desk.settle();
-    assert_eq!(desk.app.shown, desk.app.request);
+    assert_eq!(desk.app.preview.settled_id(), desk.app.preview.latest().id);
 }
 
 #[test]
@@ -139,13 +142,13 @@ fn quality_keeps_the_canvas_and_automatic_inks() {
     desk.app.refresh();
     desk.settle();
     let inks = desk.app.extracted.clone();
-    let cover = desk.app.preview.as_ref().unwrap().1;
+    let cover = desk.app.preview.frame().unwrap().cover;
     assert!(inks.is_some());
     for q in Quality::ALL {
         desk.app.set_quality(q);
         desk.settle();
         assert_eq!(desk.app.extracted, inks, "{q:?}");
-        assert_eq!(desk.app.preview.as_ref().unwrap().1, cover);
+        assert_eq!(desk.app.preview.frame().unwrap().cover, cover);
     }
     assert!(desk.app.store.active.undo.is_empty());
 }

@@ -1,17 +1,17 @@
 use super::*;
 
 fn split_pair_button(desk: &mut Desk, side: &str, role: &str) -> Pos2 {
-    let labels = desk.draw(vec![]);
+    let labels = desk.inspector_labels();
     let y = labels
         .iter()
-        .rfind(|(t, r)| t == side && r.left() > 1000.)
+        .rfind(|(t, _)| t == side)
         .unwrap()
         .1
         .center()
         .y;
     labels
         .iter()
-        .find(|(t, r)| t == role && r.left() > 1000. && (r.center().y - y).abs() < 3.)
+        .find(|(t, r)| t == role && (r.center().y - y).abs() < 3.)
         .unwrap_or_else(|| panic!("missing {side} {role}"))
         .1
         .center()
@@ -30,11 +30,11 @@ fn split_pairs_follow_the_patterns_and_both_rows_stay_editable() {
     let mut desk = Desk::new();
     let inks = [0, 90, 160, 255].map(|v| Swatch::new([v; 3])).to_vec();
     desk.app.choose_palette(Some(inks.clone()));
-    desk.open_controls("Split by tone");
+    desk.open_controls("Tone");
     let row_count = |desk: &mut Desk, label: &str| {
-        desk.draw(vec![])
+        desk.inspector_labels()
             .iter()
-            .filter(|(t, r)| t == label && r.left() > 1000.)
+            .filter(|(t, _)| t == label)
             .count()
     };
     assert_eq!(row_count(&mut desk, "Ink"), 0);
@@ -67,21 +67,28 @@ fn split_pairs_follow_the_patterns_and_both_rows_stay_editable() {
     desk.app.select_pattern(Algorithm::Ascii);
     assert_eq!(row_count(&mut desk, "Ink"), 2);
     assert_eq!(pairs(&desk), [Some([1, 3]), Some([1, 2])]);
+    desk.open_controls("Detail");
+    assert_eq!(row_count(&mut desk, "Smooth"), 2);
+    assert_eq!(row_count(&mut desk, "Detailed"), 2);
+    assert_eq!(pairs(&desk), [Some([1, 3]), Some([1, 2])]);
+    assign_pair(&mut desk, "Detailed", "Ink", "#000000");
+    desk.open_controls("Tone");
+    assert_eq!(pairs(&desk), [Some([1, 3]), Some([0, 2])]);
 }
 
 #[test]
 fn tonal_split_has_independent_pickers_and_a_single_paper() {
     let mut desk = Desk::new();
-    desk.open_controls("Split by tone");
+    desk.open_controls("Tone");
     desk.app.select_pattern(Algorithm::Ascii);
     desk.open_controls("Highlights");
     desk.app.select_pattern(Algorithm::MosaicRound);
-    let labels = desk.draw(vec![]);
+    let labels = desk.inspector_labels();
     assert_eq!(labels.iter().filter(|(s, _)| s == "Paper").count(), 1);
     assert!(!labels.iter().any(|(s, _)| s == "Inks"));
     let at = labels
         .iter()
-        .rfind(|(s, r)| s == "Shadows" && r.left() > 1000.)
+        .rfind(|(s, _)| s == "Shadows")
         .unwrap()
         .1
         .left_center()
@@ -100,6 +107,13 @@ fn tonal_split_has_independent_pickers_and_a_single_paper() {
     assert_ne!(p.split_tonal_ink(false).0, [0; 3]);
     assert_eq!(p.split_tonal_ink(true).0, [0; 3]);
     assert_eq!(p.background, [255; 3]);
+    let colours = p.split.colours;
+    desk.open_controls("Detail");
+    let labels = desk.draw(vec![]);
+    for name in ["Smooth", "Detailed"] {
+        assert_eq!(labels.iter().filter(|(s, _)| s == name).count(), 2);
+    }
+    assert_eq!(desk.app.store.active.params.split.colours, colours);
 }
 
 #[test]
@@ -139,16 +153,14 @@ fn two_colour_patterns_offer_three_modes_and_restore_the_original_settings() {
         }
         let indexed = mode == Mode::Indexed;
         assert_eq!(p.mode, if indexed { Mode::Indexed } else { Mode::Tonal });
-        let has = |labels: &[(String, Rect)], name: &str| {
-            labels.iter().any(|(t, r)| t == name && r.left() > 1000.)
-        };
-        let labels = desk.draw(vec![]);
+        let has = |labels: &[(String, Rect)], name: &str| labels.iter().any(|(t, _)| t == name);
+        let labels = desk.inspector_labels();
         assert!(has(&labels, "Ink") && has(&labels, "Paper"));
         for name in ["Inks", "Midtones", "Spread", "Steps per channel"] {
             assert!(!has(&labels, name), "{name}");
         }
         desk.open_controls(if indexed { "Indexed" } else { "Tonal" });
-        let menu = desk.draw(vec![]);
+        let menu = desk.inspector_labels();
         for (value, name) in Mode::ALL {
             assert_eq!(has(&menu, name), !matches!(value, Mode::Cmyk | Mode::Rgb));
         }
@@ -187,15 +199,8 @@ fn indexed_pair_can_choose_swap_and_reset_without_editing_swatches() {
     desk.app.step_history(Step::Back);
     assert_eq!(desk.app.store.active.params.ink_pair, None);
     desk.app.step_history(Step::Forward);
-    let labels = desk.draw(vec![]);
-    let centre = |name: &str| {
-        labels
-            .iter()
-            .find(|(s, r)| s == name && r.left() > 1000.)
-            .unwrap()
-            .1
-            .center()
-    };
+    let labels = desk.inspector_labels();
+    let centre = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1.center();
     let swap = centre("Ink").lerp(centre("Paper"), 0.5) - vec2(9., 0.);
     desk.press(swap, true);
     desk.press(swap, false);
@@ -210,7 +215,7 @@ fn indexed_pair_can_choose_swap_and_reset_without_editing_swatches() {
 fn two_colour_split_and_overprint_keep_independent_patterns() {
     let mut desk = Desk::new();
     desk.app.set_colour_mode(Mode::Rgb);
-    desk.open_controls("Split by tone");
+    desk.open_controls("Tone");
     desk.app.select_pattern(Algorithm::Ascii);
     assert_eq!(desk.app.store.active.params.mode, Mode::Rgb);
     desk.open_controls("Highlights");
@@ -244,7 +249,7 @@ fn two_colour_mode_restores_registration_and_respects_a_new_split() {
     assert_eq!(desk.app.store.active.params, original);
     desk.app.select_pattern(Algorithm::Ascii);
     desk.app.set_colour_mode(Mode::Tonal);
-    desk.open_controls("Split by tone");
+    desk.open_controls("Tone");
     assert!(desk.app.store.active.params.split_enabled());
     assert_eq!(desk.app.store.active.params.mode, Mode::Tonal);
 }
@@ -304,19 +309,163 @@ fn overprint_registration_is_one_click_away_and_independent_per_ink() {
 }
 
 #[test]
+fn overprint_colour_changes_keep_the_picker_inspector_and_canvas_in_place() {
+    let mut desk = Desk::new();
+    desk.open_controls("Tonal");
+    desk.open_controls("Overprint");
+    desk.settle();
+    let row = desk.inspector_label("Inks");
+    let canvas = desk.image_rect.unwrap();
+    let width = desk.app.workspace.fit_insets.y;
+    let click = |d: &mut Desk, pos| {
+        d.press(pos, true);
+        d.draw(vec![Event::PointerButton {
+            pos,
+            pressed: false,
+            button: egui::PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        }])
+    };
+    let mut picker = None;
+    for (i, offset) in [(0, 35.), (1, 102.)] {
+        let before = desk.app.store.active.params.overprint.inks.clone();
+        let release = click(
+            &mut desk,
+            row.left_center() + vec2(widgets::LABEL + offset, 0.),
+        );
+        if let Some(position) = picker {
+            assert!(
+                release
+                    .iter()
+                    .any(|(t, rect)| t == "Ink colour" && rect.center() == position)
+            );
+        }
+        assert_eq!(desk.inspector_label("Inks"), row);
+        assert_eq!(desk.app.pattern_target().plate, 0);
+        let labels = desk.draw(vec![]);
+        let at = |name| labels.iter().rfind(|(t, _)| t == name).unwrap().1.center();
+        let popup = at("Ink colour");
+        assert_eq!(popup, *picker.get_or_insert(popup));
+        click(&mut desk, at("Tones") + vec2(0., 60.));
+        let inks = &desk.app.store.active.params.overprint.inks;
+        assert_ne!(inks[i].colour, before[i].colour);
+        assert_eq!(inks[1 - i], before[1 - i]);
+        assert_eq!(desk.image_rect, Some(canvas));
+        assert_eq!(desk.app.workspace.fit_insets.y, width);
+    }
+    desk.key(Key::Escape);
+    let advanced = desk
+        .inspector_labels()
+        .into_iter()
+        .find(|(text, r)| text == "Advanced" && r.top() > row.bottom())
+        .unwrap()
+        .1;
+    click(&mut desk, advanced.center());
+    let first = picker_control(&mut desk, "Ink 1");
+    let second = picker_control(&mut desk, "Ink 2");
+    for tab in [first, second] {
+        click(&mut desk, tab);
+        assert_eq!(picker_control(&mut desk, "Ink 1"), first);
+        assert_eq!(picker_control(&mut desk, "Ink 2"), second);
+        assert_eq!(desk.inspector_label("Inks"), row);
+        assert_eq!(desk.app.pattern_target().plate, 0);
+    }
+    desk.open_controls("Invert");
+    let inks = &desk.app.store.active.params.overprint.inks;
+    assert!(!inks[0].invert && inks[1].invert);
+}
+
+#[test]
+fn overprint_solo_preview_uses_only_the_selected_ink_and_paper() {
+    let mut desk = Desk::new();
+    desk.open_controls("Tonal");
+    desk.open_controls("Overprint");
+    desk.open_controls("Pattern");
+    desk.open_controls("Advanced");
+    desk.settle();
+    for (control, plate) in [("Solo", 0), ("Ink 2", 1), ("Ink 1", 0)] {
+        let at = desk.inspector_label(control).center();
+        let previous = desk.app.preview.latest().id;
+        desk.press(at, true);
+        desk.press(at, false);
+        assert!(desk.app.preview.latest().id > previous);
+        let [r, g, b] = desk.app.store.active.params.overprint.inks[plate].colour;
+        let ink = Color32::from_rgb(r, g, b);
+        let image = desk.requested_image();
+        let pixels = image.pixels();
+        assert!(
+            pixels.contains(&ink),
+            "Missing ink after clicking {control}"
+        );
+        assert!(pixels.contains(&Color32::WHITE));
+        assert!(pixels.iter().all(|&p| p == ink || p == Color32::WHITE));
+    }
+}
+
+#[test]
+fn overprint_solo_follows_plate_selection_without_adding_undo_entries() {
+    let mut desk = Desk::new();
+    desk.open_controls("Tonal");
+    desk.open_controls("Overprint");
+    let width = desk.app.workspace.fit_insets.y;
+    for label in ["Solo", "Lock separations", "Remove ink"] {
+        assert!(!desk.inspector_shows(label));
+    }
+    desk.open_controls("+");
+    assert_eq!(desk.app.pattern_target().plate, 2);
+    desk.open_controls("+");
+    assert_eq!(desk.app.pattern_target().plate, 3);
+    assert!(desk.inspector_shows("Overprint · 4 inks"));
+    desk.open_controls("Ink 3");
+    desk.open_controls("Pattern");
+    desk.open_controls("Advanced");
+    desk.open_controls("Lock separations");
+    desk.open_controls("Invert");
+    let (_, white) = desk.row("Levels");
+    desk.type_into(white, "196");
+    desk.key(Key::Enter);
+    let before = desk.app.store.active.params.clone();
+    assert!(before.overprint.locked());
+    for (i, ink) in before.overprint.inks.iter().enumerate() {
+        assert_eq!(ink.invert, i == 2);
+        assert_eq!(ink.white, if i == 2 { 196. } else { 255. });
+    }
+    assert_eq!(desk.app.workspace.fit_insets.y, width);
+
+    desk.app.workspace.mode = Preview::Original;
+    let edits = desk.app.store.active.undo.len();
+    let request = desk.app.preview.latest().id;
+    desk.open_controls("Solo");
+    assert!(desk.app.workspace.mode == Preview::Dithered);
+    assert_eq!(desk.app.patterns.solo, Some(2));
+    assert!(desk.app.preview.latest().id > request);
+    desk.open_controls("Ink 4");
+    assert_eq!(desk.app.patterns.solo, Some(3));
+    assert_eq!(desk.app.pattern_target().plate, 2);
+    desk.open_controls("Pattern");
+    desk.open_controls("Ink 2");
+    assert_eq!(desk.app.patterns.solo, Some(1));
+    assert!(desk.inspector_shows("Overprint · Solo ink 2"));
+    assert_eq!(desk.app.store.active.params, before);
+    assert_eq!(desk.app.store.active.undo.len(), edits);
+    desk.open_controls("Pattern");
+    desk.open_controls("Remove ink");
+    let inks = &desk.app.store.active.params.overprint.inks;
+    assert_eq!(inks.len(), 3);
+    assert_eq!(inks[1], before.overprint.inks[2]);
+    assert_eq!(desk.app.patterns.solo, None);
+    desk.app.step_history(Step::Back);
+    assert_eq!(desk.app.store.active.params, before);
+}
+
+#[test]
 fn colour_mode_menu_places_indexed_spread_before_the_palette() {
     let mut desk = Desk::new();
     desk.open_controls("Tonal");
     desk.open_controls("Indexed");
     assert_eq!(desk.app.store.active.params.mode, Mode::Indexed);
-    let labels = desk.draw(vec![]);
-    let row = |name: &str| {
-        labels
-            .iter()
-            .find(|(s, r)| s == name && r.left() > 1000.)
-            .unwrap()
-            .1
-    };
+    let labels = desk.inspector_labels();
+    let row = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1;
     assert!(row("Mode").bottom() < row("Spread").top());
     assert!(row("Spread").bottom() < row("Palette").top());
     assert!(row("Palette").bottom() < row("Colours").top());
@@ -328,11 +477,86 @@ fn colour_mode_menu_places_indexed_spread_before_the_palette() {
 }
 
 #[test]
+fn colour_pass_controls_follow_both_split_patterns_without_resetting_values() {
+    let mut desk = Desk::new();
+    desk.open_controls("Pattern");
+    let inspect = |desk: &mut Desk, mode, first, second: Option<Algorithm>| {
+        let p = &mut desk.app.store.active.params;
+        p.mode = mode;
+        p.algorithm = first;
+        p.split.enabled = second.is_some();
+        if let Some(algorithm) = second {
+            p.set_pattern_for(
+                0,
+                true,
+                &Params {
+                    algorithm,
+                    ..Default::default()
+                },
+            );
+        }
+        let labels = desk.inspector_labels();
+        let has = |name| labels.iter().any(|(s, _)| s == name);
+        if mode == Mode::Rgb && second.is_some() && has("Steps per channel") {
+            assert!(has("RGB · Mixed"));
+        }
+        (
+            has("Steps per channel"),
+            has("Spread"),
+            has("RGB · Continuous"),
+        )
+    };
+    use Algorithm::*;
+    desk.app.store.active.params.levels = 5;
+    desk.app.store.active.params.spread = 37.;
+    for a in [LineWarp, BeamModulation] {
+        assert_eq!(inspect(&mut desk, Mode::Rgb, a, None), (false, false, true));
+        for b in [LineWarp, BeamModulation, Ascii, MosaicRound] {
+            assert_eq!(
+                inspect(&mut desk, Mode::Rgb, a, Some(b)),
+                (false, false, true)
+            );
+        }
+        for (first, second) in [(a, Bayer4), (Bayer4, a)] {
+            assert_eq!(
+                inspect(&mut desk, Mode::Rgb, first, Some(second)),
+                (true, true, false)
+            );
+        }
+        assert_eq!(
+            inspect(&mut desk, Mode::Cmyk, a, None),
+            (false, false, false)
+        );
+        assert_eq!(
+            inspect(&mut desk, Mode::Indexed, a, None),
+            (false, false, false)
+        );
+    }
+    for a in [RoundDot, Text, XeroxGrain] {
+        assert_eq!(inspect(&mut desk, Mode::Rgb, a, None), (true, false, false));
+        assert_eq!(
+            inspect(&mut desk, Mode::Cmyk, a, None),
+            (false, false, false)
+        );
+        assert_eq!(
+            inspect(&mut desk, Mode::Indexed, a, None),
+            (false, true, false)
+        );
+    }
+    assert_eq!(
+        inspect(&mut desk, Mode::Rgb, Beam, None),
+        (true, true, false)
+    );
+    let p = &desk.app.store.active.params;
+    assert_eq!((p.levels, p.spread), (5, 37.));
+}
+
+#[test]
 fn rgb_and_cmyk_show_only_their_own_colour_controls() {
     let mut desk = Desk::new();
     desk.open_controls("Tonal");
     desk.open_controls("RGB");
-    let labels = desk.draw(vec![]);
+    let labels = desk.inspector_labels();
     let y = labels
         .iter()
         .find(|(s, _)| s == "Steps per channel")
@@ -343,9 +567,7 @@ fn rgb_and_cmyk_show_only_their_own_colour_controls() {
     for level in 2..=6 {
         let at = labels
             .iter()
-            .find(|(s, r)| {
-                s == &level.to_string() && r.left() > 1000. && (r.center().y - y).abs() < 4.
-            })
+            .find(|(s, r)| s == &level.to_string() && (r.center().y - y).abs() < 4.)
             .unwrap()
             .1
             .center();
@@ -359,9 +581,9 @@ fn rgb_and_cmyk_show_only_their_own_colour_controls() {
             desk.open_controls("RGB");
             desk.open_controls("CMYK");
         }
-        let labels = desk.draw(vec![]);
-        let has = |name: &str| labels.iter().any(|(s, r)| s == name && r.left() > 1000.);
-        assert!(!has("Colour laboratory…"));
+        let labels = desk.inspector_labels();
+        let has = |name: &str| labels.iter().any(|(s, _)| s == name);
+        assert!(!has("Palette"));
         assert!(has("Spread") && has("Hue") && has("Saturation"));
         assert_eq!(has("Steps per channel"), mode == Mode::Rgb);
         assert_eq!(has("Transparent"), mode == Mode::Cmyk);
@@ -377,35 +599,29 @@ fn tonal_ink_count_keeps_colours_and_background_aligned() {
     desk.app.store.active.params.midtones = [70, 90, 120];
     let initial = desk.app.store.active.params.clone();
     for n in [3, 2, 1] {
-        let labels = desk.draw(vec![]);
+        let labels = desk.inspector_labels();
         let y = labels
             .iter()
-            .find(|(s, r)| s == "Inks" && r.left() > 1000.)
+            .find(|(s, _)| s == "Inks")
             .unwrap()
             .1
             .center()
             .y;
         let at = labels
             .iter()
-            .find(|(s, r)| s == &n.to_string() && r.left() > 1000. && (r.center().y - y).abs() < 4.)
+            .find(|(s, r)| s == &n.to_string() && (r.center().y - y).abs() < 4.)
             .unwrap()
             .1
             .center();
         desk.press(at, true);
         desk.press(at, false);
-        let labels = desk.draw(vec![]);
-        let has = |name: &str| labels.iter().any(|(s, r)| s == name && r.left() > 1000.);
-        assert!(!has("Colour laboratory…"));
+        let labels = desk.inspector_labels();
+        let has = |name: &str| labels.iter().any(|(s, _)| s == name);
+        assert!(!has("Palette"));
         assert_eq!(has("Midtones"), n == 3);
         assert_eq!(has("Shadows"), n > 1);
         assert!(has(if n == 1 { "Ink" } else { "Highlights" }));
-        let bounds = |name: &str| {
-            labels
-                .iter()
-                .find(|(s, r)| s == name && r.left() > 1000.)
-                .unwrap()
-                .1
-        };
+        let bounds = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1;
         let background = bounds("Background");
         let transparent = bounds("Transparent");
         assert!(
@@ -418,6 +634,273 @@ fn tonal_ink_count_keeps_colours_and_background_aligned() {
     }
     desk.open_controls("Transparent");
     assert_ne!(desk.app.store.active.params.knockout, initial.knockout);
+}
+
+pub(super) fn open_palette_adjustments(desk: &mut Desk, source: &str) {
+    desk.open_controls(source);
+    desk.open_controls("Adjust palette…");
+    let labels = desk.draw(vec![]);
+    for name in [
+        "Adjust palette",
+        "Hue rotation",
+        "Saturation",
+        "Temperature",
+        "Contrast",
+    ] {
+        assert!(labels.iter().any(|(s, _)| s == name), "Missing {name}");
+    }
+    assert!(desk.app.palettes.adjustment.is_some());
+}
+
+pub(super) fn rotate_palette_hue(desk: &mut Desk) {
+    let row = desk
+        .draw(vec![])
+        .into_iter()
+        .rfind(|(s, _)| s == "Hue rotation")
+        .unwrap()
+        .1;
+    let at = row.left_center() + vec2(widgets::LABEL + 24., 0.);
+    desk.press(at, true);
+    desk.settle();
+    desk.press(at, false);
+    desk.settle();
+}
+
+fn choose_harmony(desk: &mut Desk, from: &str, to: &str) {
+    let labels = desk.draw(vec![]);
+    let row = labels.iter().find(|(s, _)| s == "Harmony").unwrap().1;
+    let combo = labels
+        .iter()
+        .find(|(name, r)| name == from && (row.center().y - r.center().y).abs() < 3.)
+        .unwrap()
+        .1
+        .center();
+    desk.press(combo, true);
+    desk.press(combo, false);
+    desk.draw(vec![]);
+    let item = desk
+        .inspector_labels()
+        .into_iter()
+        .rfind(|(name, _)| name == to)
+        .unwrap()
+        .1
+        .center();
+    desk.press(item, true);
+    desk.press(item, false);
+    desk.settle();
+}
+
+#[test]
+fn adjust_palette_keeps_the_exact_current_image_preview_until_an_ink_changes() {
+    let mut d = Desk::new();
+    d.app.choose_palette(None);
+    d.app.refresh();
+    d.settle();
+    let request = d.app.preview.latest().id;
+    let texture = d.app.preview.frame().unwrap().texture.id();
+    let coverage = d.app.preview.coverage().to_vec();
+    let inks = d.app.extracted.clone().unwrap();
+    let pending_import = d.app.revision;
+    open_palette_adjustments(&mut d, "Current image");
+    assert_ne!(d.app.revision, pending_import);
+    assert!(!d.app.studio.player.playing);
+    assert_eq!(d.app.preview.latest().id, request);
+    assert_eq!(d.app.preview.frame().unwrap().texture.id(), texture);
+    assert!(d.image_rect.is_some());
+    assert!(d.app.palettes.draft().is_none());
+    d.open_controls("Cancel");
+    assert_eq!(d.app.preview.latest().id, request);
+
+    open_palette_adjustments(&mut d, "Current image");
+    choose_harmony(&mut d, "Original", "Analogous");
+    rotate_palette_hue(&mut d);
+    assert_ne!(d.app.preview.frame().unwrap().texture.id(), texture);
+    choose_harmony(&mut d, "Analogous", "Original");
+    assert_eq!(d.app.preview.frame().unwrap().texture.id(), texture);
+    assert_eq!(d.app.preview.coverage(), coverage);
+    assert_eq!(d.app.extracted, Some(inks));
+    assert!(d.app.store.active.params.palette.is_none());
+    d.open_controls("Apply");
+    assert!(d.app.palettes.adjustment.is_some());
+}
+
+#[test]
+fn adjust_palette_cancel_during_a_pending_render_requests_a_fresh_full_preview() {
+    let mut d = Desk::new();
+    d.app.choose_palette(Some(
+        [[32, 63, 132], [234, 117, 42]].map(Swatch::new).to_vec(),
+    ));
+    d.app.refresh();
+    d.settle();
+    let stale = d.app.preview.frame().unwrap().texture.id();
+    open_palette_adjustments(&mut d, "Custom");
+    // Simulate an unfinished frame. Its predecessor must never be restored.
+    d.app.preview.begin(false, None, false);
+    rotate_palette_hue(&mut d);
+    let draft = d.app.preview.latest().id;
+    d.app.preview.note_duration(
+        d.app.preview.quality(),
+        std::time::Duration::from_millis(100),
+    );
+    d.open_controls("Cancel");
+    d.settle();
+    assert_ne!(d.app.preview.frame().unwrap().texture.id(), stale);
+    assert_eq!(d.app.preview.latest().id, draft + 1);
+    assert_eq!(d.app.preview.latest().quality, d.app.preview.quality());
+}
+
+#[test]
+fn cancelling_palette_adjustments_keeps_the_next_phosphor_frame_intact() {
+    use halfgrain::engine::effects::{Effect, EffectKind};
+    let next_frame = |with_draft| {
+        let mut d = Desk::new();
+        d.app.choose_palette(Some(
+            [[251, 230, 200], [249, 250, 253]].map(Swatch::new).to_vec(),
+        ));
+        d.app.store.active.params.effects = vec![Effect {
+            angle: 50.,
+            ..Effect::new(EffectKind::Phosphor)
+        }];
+        d.app.studio.player.seek(0);
+        d.app.refresh();
+        d.settle();
+        if with_draft {
+            open_palette_adjustments(&mut d, "Custom");
+            choose_harmony(&mut d, "Original", "Complementary");
+            assert!(d.app.palettes.draft().is_some());
+            d.open_controls("Cancel");
+            d.settle();
+        }
+        // Only the afterglow of the previous frame can light these dark inks.
+        d.app.store.active.params.palette = Some([[0; 3], [1; 3]].map(Swatch::new).to_vec());
+        d.app.studio.player.seek(1);
+        d.app.request_preview();
+        d.requested_image()
+    };
+    let uninterrupted = next_frame(false);
+    assert!(uninterrupted.pixels().iter().any(|pixel| pixel.r() > 50));
+    assert!(next_frame(true).pixels() == uninterrupted.pixels());
+}
+
+#[test]
+fn adjust_palette_preserves_canvas_views_on_open_and_reset() {
+    let mut d = Desk::new();
+    d.app.choose_palette(Some(
+        [[32, 63, 132], [234, 117, 42]].map(Swatch::new).to_vec(),
+    ));
+    for view in [Preview::Original, Preview::Split, Preview::Adjusted] {
+        d.app.workspace.mode = view;
+        d.app.refresh();
+        d.settle();
+        let texture = d.app.preview.frame().unwrap().texture.id();
+        open_palette_adjustments(&mut d, "Custom");
+        assert!(d.app.workspace.mode == view);
+        assert_eq!(d.image_rect.is_none(), view == Preview::Original);
+        rotate_palette_hue(&mut d);
+        let draft_view = if view == Preview::Split {
+            Preview::Split
+        } else {
+            Preview::Dithered
+        };
+        assert!(d.app.workspace.mode == draft_view);
+        let draft = d.app.preview.latest().id;
+        d.open_controls("Reset");
+        d.settle();
+        assert_eq!(d.app.preview.latest().id, draft);
+        d.app.reject_preview(draft, "Late draft failure".into());
+        assert!(d.app.workspace.mode == view);
+        assert_eq!(d.app.preview.frame().unwrap().texture.id(), texture);
+        assert_eq!(d.image_rect.is_none(), view == Preview::Original);
+        d.open_controls("Cancel");
+    }
+}
+
+#[test]
+fn adjust_palette_previews_then_commits_a_single_edit_and_preserves_ink_assignments() {
+    let mut desk = Desk::new();
+    let mut inks = [
+        [34, 53, 119],
+        [24, 180, 160],
+        [122, 80, 40],
+        [227, 97, 30],
+        [232, 222, 113],
+    ]
+    .map(Swatch::new);
+    inks[0].print = [20, 41, 96];
+    inks[2].off = true;
+    merge(&mut inks, &[4], 3);
+    desk.app.choose_palette(Some(inks.to_vec()));
+    desk.app.toggle_lock(inks[0].source);
+    desk.app.refresh();
+    desk.settle();
+    let original = desk.app.store.active.params.clone();
+    let undo = desk.app.store.active.undo.len();
+    open_palette_adjustments(&mut desk, "Custom");
+    let request = desk.app.preview.latest().id;
+    choose_harmony(&mut desk, "Original", "Analogous");
+    assert!(desk.app.preview.settled_id() > request);
+    rotate_palette_hue(&mut desk);
+    assert_eq!(desk.app.store.active.params, original);
+    assert_eq!(desk.app.store.active.undo.len(), undo);
+    desk.open_controls("Apply");
+    assert!(desk.app.palettes.adjustment.is_none());
+    let edited = desk.app.store.active.params.clone();
+    let result = edited.palette.as_ref().unwrap();
+    assert_ne!(result[1].print, inks[1].print);
+    assert_ne!(result[3].print, inks[3].print);
+    inks[1].print = result[1].print;
+    inks[3].print = result[3].print;
+    inks[4].print = result[3].print;
+    assert_eq!(result, &inks);
+    assert_eq!(edited.locked, original.locked);
+    assert_eq!(desk.app.store.active.undo.len(), undo + 1);
+    desk.app.step_history(Step::Back);
+    assert_eq!(desk.app.store.active.params, original);
+    desk.app.step_history(Step::Forward);
+    assert_eq!(desk.app.store.active.params, edited);
+}
+
+#[test]
+fn adjust_palette_freezes_current_image_only_on_apply() {
+    let mut desk = Desk::new();
+    desk.app.choose_palette(None);
+    desk.app.refresh();
+    desk.settle();
+    let inks = desk.app.extracted.clone().unwrap();
+    let original = desk.app.store.active.params.clone();
+    let undo = desk.app.store.active.undo.len();
+    for exit in ["Cancel", "Escape"] {
+        open_palette_adjustments(&mut desk, "Current image");
+        rotate_palette_hue(&mut desk);
+        assert_eq!(desk.app.store.active.params, original);
+        if exit == "Escape" {
+            desk.key(Key::Escape);
+        } else {
+            desk.open_controls(exit);
+        }
+        desk.settle();
+        assert!(desk.app.palettes.adjustment.is_none());
+        assert_eq!(desk.app.store.active.params, original);
+        assert_eq!(desk.app.extracted.as_ref(), Some(&inks));
+        assert_eq!(desk.app.store.active.undo.len(), undo);
+    }
+    open_palette_adjustments(&mut desk, "Current image");
+    rotate_palette_hue(&mut desk);
+    desk.open_controls("Apply");
+    desk.settle();
+    let frozen = desk.app.store.active.params.palette.as_ref().unwrap();
+    assert_ne!(frozen, &inks);
+    assert!(
+        frozen
+            .iter()
+            .map(|s| s.source)
+            .eq(inks.iter().map(|s| s.source))
+    );
+    assert_eq!(desk.app.store.active.undo.len(), undo + 1);
+    desk.app.step_history(Step::Back);
+    desk.settle();
+    assert_eq!(desk.app.store.active.params, original);
+    assert_eq!(desk.app.extracted.as_ref(), Some(&inks));
 }
 
 #[test]
@@ -435,14 +918,14 @@ fn palette_saving_lives_in_the_library_and_keeps_the_source() {
             .or(desk.app.extracted.as_ref())
             .unwrap()
             .clone();
-        let labels = desk.draw(vec![]);
+        let labels = desk.inspector_labels();
+        assert!(labels.iter().any(|(s, _)| s == "Palette"));
         assert!(
-            labels
-                .iter()
-                .any(|(s, r)| s == "Palette" && r.left() > 1000.)
+            !labels.iter().any(|(s, _)| matches!(
+                s.as_str(),
+                "Palette name" | "Save" | "Match" | "From file…"
+            ))
         );
-        assert!(!labels.iter().any(|(s, r)| r.left() > 1000.
-            && matches!(s.as_str(), "Palette name" | "Save" | "Match" | "From file…")));
         desk.click_left("+");
         desk.type_in_library("Palette name", name);
         desk.click_left("Save");
@@ -482,15 +965,15 @@ fn palette_grid_preserves_adjustments() {
     );
     assert_eq!(desk.app.store.active.params.size, 6.);
     assert_eq!(desk.app.store.active.undo.len(), 1);
-    assert_eq!(desk.app.store.active.undo[0].value, before);
+    assert_eq!(desk.app.store.active.undo[0].value.params, before);
     desk.click_left("Current image");
     assert!(desk.app.store.active.params.palette.is_none());
 }
 
 fn picker_control(desk: &mut Desk, name: &str) -> Pos2 {
-    desk.draw(vec![])
+    desk.inspector_labels()
         .into_iter()
-        .rfind(|(s, r)| s == name && r.left() > 1000.)
+        .rfind(|(s, _)| s == name)
         .unwrap()
         .1
         .center()
@@ -499,14 +982,7 @@ fn picker_control(desk: &mut Desk, name: &str) -> Pos2 {
 #[test]
 fn picker_popup_edits_tonal_ink_and_dismisses_outside() {
     let mut desk = Desk::new();
-    let labels = desk.draw(vec![]);
-    let at = labels
-        .iter()
-        .find(|(name, r)| name == "Background" && r.left() > 1000.)
-        .unwrap()
-        .1
-        .left_center()
-        - vec2(18., 0.);
+    let at = desk.inspector_label("Background").left_center() - vec2(18., 0.);
     desk.press(at, true);
     desk.press(at, false);
     desk.draw(vec![]);
@@ -533,14 +1009,7 @@ fn indexed_picker_floats_switches_inks_and_dismisses_without_moving_controls() {
         .choose_palette(Some(vec![Swatch::new([1, 2, 3]), Swatch::new([4, 5, 6])]));
     desk.app.refresh();
     desk.settle();
-    let image_y = |desk: &mut Desk| {
-        desk.draw(vec![])
-            .into_iter()
-            .find(|(label, r)| label == "Image" && r.left() > 1000.)
-            .unwrap()
-            .1
-            .top()
-    };
+    let image_y = |desk: &mut Desk| desk.inspector_label("Image").top();
     let before = image_y(&mut desk);
     let edits = desk.app.store.active.undo.len();
     for (index, hex) in [(0, "#010203"), (1, "#040506")] {
@@ -571,14 +1040,7 @@ fn indexed_picker_keeps_the_second_row_accessible() {
     desk.app.refresh();
     desk.settle();
     desk.click_ink(0);
-    let at = desk
-        .draw(vec![])
-        .into_iter()
-        .find(|(s, r)| s == "Palette" && r.left() > 1000.)
-        .unwrap()
-        .1
-        .left_center()
-        + vec2(14., 63.);
+    let at = desk.inspector_label("Palette").left_center() + vec2(14., 63.);
     desk.press(at, true);
     desk.press(at, false);
     desk.draw(vec![]);
@@ -729,6 +1191,69 @@ fn tones_preserves_lightness_and_colours_neutral_inks() {
     assert!(r == g && g == b && r > original[0]);
 }
 
+fn first_swatch(desk: &mut Desk) -> Pos2 {
+    desk.inspector_label("Palette").left_center() + vec2(14., 30.)
+}
+
+fn click_swatch(desk: &mut Desk, pos: Pos2, button: egui::PointerButton, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        desk.draw(vec![
+            Event::ModifiersChanged(modifiers),
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            },
+        ]);
+    }
+}
+
+#[test]
+fn merged_swatch_unlocks_all_member_sources() {
+    use egui::PointerButton::{Primary, Secondary};
+    let mut desk = Desk::new();
+    let inks = [
+        [22, 38, 82],
+        [128, 45, 136],
+        [238, 109, 52],
+        [250, 231, 141],
+    ]
+    .map(Swatch::new);
+    desk.app.choose_palette(Some(inks.to_vec()));
+    desk.app.refresh();
+    desk.settle();
+    let first = first_swatch(&mut desk);
+    let at = |i: usize| first + vec2(i as f32 * 33., 0.);
+    for i in [0, 1, 3] {
+        click_swatch(&mut desk, at(i), Primary, Modifiers::ALT);
+    }
+    for i in [0, 1] {
+        click_swatch(&mut desk, at(i), Primary, Modifiers::SHIFT);
+    }
+    click_swatch(&mut desk, at(2), Primary, Modifiers::COMMAND);
+    desk.settle();
+    let params = &desk.app.store.active.params;
+    assert_eq!(params.palette.as_ref().unwrap()[0].merged, Some(2));
+    assert_eq!(params.palette.as_ref().unwrap()[1].merged, Some(2));
+    let locks = params.locked.clone();
+    assert_eq!(locks, [inks[0].source, inks[1].source, inks[3].source]);
+    // Let the post-click tooltip delay pass before hovering the merged ink.
+    for _ in 0..8 {
+        desk.draw(vec![]);
+    }
+    desk.draw(vec![Event::PointerMoved(first)]);
+    assert!((0..60).any(|_| desk.draw(vec![]).iter().any(|(s, _)| s == "Unlock")));
+    click_swatch(&mut desk, first, Secondary, Modifiers::NONE);
+    assert_eq!(desk.app.store.active.params.locked, locks);
+    click_swatch(&mut desk, first, Primary, Modifiers::ALT);
+    assert_eq!(desk.app.store.active.params.locked, [inks[3].source]);
+    assert!(desk.app.store.active.params.palette.as_ref().unwrap()[2].off);
+    desk.app.step_history(Step::Back);
+    assert_eq!(desk.app.store.active.params.locked, locks);
+}
+
 #[test]
 fn swatch_shortcuts_remove_merge_and_undo() {
     let mut desk = Desk::new();
@@ -736,30 +1261,9 @@ fn swatch_shortcuts_remove_merge_and_undo() {
     desk.app.choose_palette(Some(inks.clone()));
     desk.app.refresh();
     desk.settle();
-    let pos = desk
-        .draw(vec![])
-        .into_iter()
-        .find(|(s, r)| s == "Palette" && r.left() > 1000.)
-        .unwrap()
-        .1
-        .left_center()
-        + vec2(14., 30.);
+    let pos = first_swatch(&mut desk);
     use egui::PointerButton::{Primary, Secondary};
-    let click = |desk: &mut Desk, pos, button, modifiers| {
-        for pressed in [true, false] {
-            desk.draw(vec![
-                Event::ModifiersChanged(modifiers),
-                Event::PointerMoved(pos),
-                Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    modifiers,
-                },
-            ]);
-        }
-    };
-    click(&mut desk, pos, Primary, Modifiers::NONE);
+    click_swatch(&mut desk, pos, Primary, Modifiers::NONE);
     assert_eq!(desk.app.selected, [0]);
     assert!(desk.app.store.active.params.locked.is_empty());
     let labels = desk.draw(vec![]);
@@ -769,23 +1273,23 @@ fn swatch_shortcuts_remove_merge_and_undo() {
             .iter()
             .any(|(s, _)| matches!(s.as_str(), "Match" | "Print" | "Remove"))
     );
-    click(&mut desk, pos, Primary, Modifiers::ALT);
+    click_swatch(&mut desk, pos, Primary, Modifiers::ALT);
     assert_eq!(desk.app.store.active.params.locked, [[0; 3]]);
-    click(&mut desk, pos, Secondary, Modifiers::NONE);
+    click_swatch(&mut desk, pos, Secondary, Modifiers::NONE);
     assert!(desk.app.store.active.params.palette.as_ref().unwrap()[0].off);
-    click(&mut desk, pos + vec2(33., 0.), Secondary, Modifiers::NONE);
+    click_swatch(&mut desk, pos + vec2(33., 0.), Secondary, Modifiers::NONE);
     assert!(!desk.app.store.active.params.palette.as_ref().unwrap()[1].off);
-    click(&mut desk, pos, Secondary, Modifiers::NONE);
+    click_swatch(&mut desk, pos, Secondary, Modifiers::NONE);
     assert_eq!(desk.app.store.active.params.palette.as_ref(), Some(&inks));
-    click(&mut desk, pos, Primary, Modifiers::ALT);
+    click_swatch(&mut desk, pos, Primary, Modifiers::ALT);
     assert!(desk.app.store.active.params.locked.is_empty());
-    click(&mut desk, pos, Secondary, Modifiers::ALT);
+    click_swatch(&mut desk, pos, Secondary, Modifiers::ALT);
     assert!(desk.app.selected.is_empty());
     assert_eq!(
         desk.app.store.active.params.palette.as_deref(),
         Some(&inks[1..])
     );
-    click(&mut desk, pos, Secondary, Modifiers::ALT);
+    click_swatch(&mut desk, pos, Secondary, Modifiers::ALT);
     assert_eq!(
         desk.app.store.active.params.palette.as_deref(),
         Some(&inks[1..])
@@ -793,9 +1297,9 @@ fn swatch_shortcuts_remove_merge_and_undo() {
     desk.app.step_history(Step::Back);
     assert_eq!(desk.app.store.active.params.palette.as_ref(), Some(&inks));
     desk.settle();
-    click(&mut desk, pos, Primary, Modifiers::SHIFT);
+    click_swatch(&mut desk, pos, Primary, Modifiers::SHIFT);
     assert!(!egui::Popup::is_any_open(&desk.ctx));
-    click(&mut desk, pos + vec2(33., 0.), Primary, Modifiers::COMMAND);
+    click_swatch(&mut desk, pos + vec2(33., 0.), Primary, Modifiers::COMMAND);
     assert_eq!(
         desk.app.store.active.params.palette.as_ref().unwrap()[0].merged,
         Some(1)
@@ -875,7 +1379,7 @@ fn locking_an_automatic_colour_keeps_the_palette() {
         assert_eq!(now.len(), n);
         assert!(now.contains(&before[4]));
     }
-    let sum: f64 = desk.app.coverage.iter().map(|c| c.share).sum();
+    let sum: f64 = desk.app.preview.coverage().iter().map(|c| c.share).sum();
     assert!((sum - 1.).abs() < 1e-9);
 }
 
@@ -1031,4 +1535,86 @@ fn palette_name_is_inline_and_keyboard_operable() {
     desk.key(Key::Enter);
     assert_eq!(desk.app.palettes.saved["Proof"], inks);
     assert!(desk.app.palettes.name.is_none());
+}
+
+#[test]
+fn palette_browser_file_menu_fits_beside_save_in_a_narrow_panel() {
+    let mut d = Desk::new();
+    d.click_left("Palettes");
+    let divider = pos2(244., 340.);
+    d.draw(vec![Event::PointerMoved(divider)]);
+    d.press(divider, true);
+    d.draw(vec![Event::PointerMoved(pos2(218., 340.))]);
+    d.press(pos2(218., 340.), false);
+    let at = d.left_text("+") - vec2(30., 0.);
+    d.press(at, true);
+    d.press(at, false);
+    d.draw(vec![]);
+    let menu = d.draw(vec![]);
+    for label in ["Import palette…", "Export palette…"] {
+        assert!(
+            menu.iter().any(|(s, r)| s == label && r.left() < 245.),
+            "Missing {label}"
+        );
+    }
+    assert!(d.app.palettes.name.is_none());
+}
+
+#[test]
+fn cancelling_palette_adjustments_restores_the_preview_and_playhead() {
+    let mut d = Desk::new();
+    d.app.choose_palette(Some(
+        [[36, 71, 108], [232, 103, 55]].map(Swatch::new).to_vec(),
+    ));
+    d.app.refresh();
+    let mut other = d.app.store.active.params.clone();
+    other.invert = !other.invert;
+    let key = d.app.add_variation("Inverted", other).unwrap();
+    d.app.add_to_timeline(key);
+    d.app.studio.player.seek(12);
+    d.app.request_preview();
+    d.settle();
+    let before = d.app.doc().unwrap().book.timeline.clone();
+    assert!(d.app.previewing_variations());
+    let texture = d.app.preview.frame().unwrap().texture.id();
+    open_palette_adjustments(&mut d, "Custom");
+    assert!(d.app.previewing_variations());
+    assert_eq!(d.app.preview.frame().unwrap().texture.id(), texture);
+    rotate_palette_hue(&mut d);
+    assert!(!d.app.previewing_variations());
+    d.open_controls("Cancel");
+    d.settle();
+    assert!(d.app.previewing_variations());
+    assert_eq!(d.app.studio.player.frame, 12);
+    assert_eq!(d.app.preview.frame().unwrap().texture.id(), texture);
+    assert_eq!(d.app.doc().unwrap().book.timeline, before);
+}
+
+#[test]
+fn palette_saving_reserves_unreadable_names_for_click_and_return() {
+    for (name, enter) in [("Proof", false), ("Proof", true), ("Print", false)] {
+        let mut desk = Desk::new();
+        desk.app.palettes.saved = read_palettes(r#"{"Proof":{"future":1}}"#);
+        desk.click_left("Palettes");
+        desk.click_left("Lava lamp");
+        desk.click_left("+");
+        desk.type_in_library("Palette name", name);
+        if enter {
+            desk.key(Key::Enter);
+        } else {
+            desk.click_left("Save");
+        }
+
+        let saved = desk.app.palettes.saved.write().unwrap();
+        let data: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(data["Proof"], serde_json::json!({"future":1}));
+        if name == "Print" {
+            assert_eq!(
+                data[name],
+                serde_json::json!(desk.app.store.active.params.palette)
+            );
+        } else {
+            assert_eq!(desk.app.palettes.name.as_deref(), Some("Proof"));
+        }
+    }
 }

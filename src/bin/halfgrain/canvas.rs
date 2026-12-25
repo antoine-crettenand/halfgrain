@@ -4,7 +4,7 @@ impl App {
     fn sampling_ink(&mut self, ui: &Ui) -> bool {
         if self.workspace.hide_right
             || self.store.active.params.mode != Mode::Indexed
-            || self.lab.open
+            || self.palettes.adjustment.is_some()
             || self.selected.last().copied() != self.palettes.sampling
             || ui.input(|i| i.key_pressed(Key::Escape) || i.pointer.secondary_clicked())
         {
@@ -30,9 +30,9 @@ impl App {
         let video = self.studio.player.original.as_ref();
         let (source, original_tex) = video.map_or((&d.source, &d.original), |(s, t)| (s, t));
         let original = sampling || self.workspace.show_original(ui);
-        let preview = self.preview.as_ref().filter(|_| !original);
+        let preview = self.preview.frame().filter(|_| !original);
         let divider = split_divider(ui, rect, &mut self.workspace, preview.is_some());
-        let (width, height) = preview.map_or_else(|| source.size(), |(_, cover)| *cover);
+        let (width, height) = preview.map_or_else(|| source.size(), |frame| frame.cover);
         let size = vec2(width as f32, height as f32);
 
         let unit = source.size().0 as f32 / size.x;
@@ -67,7 +67,7 @@ impl App {
         image.display(
             &painter,
             &mut self.original_tiles,
-            preview.map(|(texture, _)| texture),
+            preview.map(|frame| &frame.texture),
             original,
             divider,
             d.book.reference.as_ref(),
@@ -77,16 +77,8 @@ impl App {
         }
         draw_canvas_handles(ui, rect, centre, r.hovered());
 
-        if let Some(colour) = image.sample(ui, &r, sampling || self.lab.picking) {
-            self.apply_sample(sampling, colour);
-        }
-    }
-
-    fn apply_sample(&mut self, sampling: bool, colour: [u8; 3]) {
-        if sampling {
+        if let Some(colour) = image.sample(ui, &r, sampling) {
             self.sample_ink(colour);
-        } else {
-            self.lab.sample(colour);
         }
     }
 }

@@ -11,10 +11,12 @@ pub struct StandardColours {
     highlights_amount: f64,
     background: Rgb,
     knockout: bool,
-    spot_inks: [SpotInk; 2],
+    pub(super) spot_inks: Vec<SpotInk>,
     coverage: f64,
     colours: usize,
     palette: Option<Vec<Swatch>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recolour_reference: Option<Vec<Rgb>>,
     locked: Vec<Rgb>,
     disabled_inks: Vec<Rgb>,
     ink_edits: Vec<(Rgb, Rgb)>,
@@ -29,10 +31,11 @@ impl StandardColours {
             highlights_amount: p.highlights_amount,
             background: p.background,
             knockout: p.knockout,
-            spot_inks: p.overprint.inks,
+            spot_inks: p.overprint.inks.clone(),
             coverage: p.overprint.coverage,
             colours: p.colours,
             palette: p.palette.clone(),
+            recolour_reference: p.recolour_reference.clone(),
             locked: p.locked.clone(),
             disabled_inks: p.disabled_inks.clone(),
             ink_edits: p.ink_edits.clone(),
@@ -60,15 +63,16 @@ impl StandardColours {
         p.highlights_amount = self.highlights_amount;
         p.background = self.background;
         p.knockout = self.knockout;
-        p.overprint.inks = self.spot_inks;
         p.overprint.coverage = self.coverage;
         if !self.same_palette(p) {
             for side in &mut p.split.colours {
                 side.ink_pair = None;
             }
         }
+        p.overprint.inks = self.spot_inks;
         p.colours = self.colours;
         p.palette = self.palette;
+        p.recolour_reference = self.recolour_reference;
         p.locked = self.locked;
         p.disabled_inks = self.disabled_inks;
         p.ink_edits = self.ink_edits;
@@ -90,8 +94,7 @@ impl Params {
             && (self.algorithm.two_colour() || self.algorithm_for(0, true).two_colour())
     }
 
-    /// Older splits used a single explicit Indexed pair for both passes.
-    /// After the first edit, Auto on one side must be independent of the other.
+    /// Start both sides with the selected pair. After an edit, Auto applies to one side only.
     pub fn split_ink_pair(&self, highlights: bool) -> Option<[usize; 2]> {
         if !self.split.independent_pairs && self.split.colours.iter().all(|c| c.ink_pair.is_none())
         {

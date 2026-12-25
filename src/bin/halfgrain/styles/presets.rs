@@ -1,5 +1,6 @@
 use super::*;
 use halfgrain::engine::effects::{Effect, EffectKind};
+use halfgrain::engine::print::{Print, STOCKS};
 use std::sync::LazyLock;
 
 pub(super) struct Preset {
@@ -18,7 +19,7 @@ impl Preset {
     }
 }
 
-pub(super) static PRESETS: LazyLock<[Preset; 6]> = LazyLock::new(|| {
+pub(super) static PRESETS: LazyLock<[Preset; 9]> = LazyLock::new(|| {
     [
         Preset::new(
             "Cyanotype",
@@ -105,6 +106,48 @@ pub(super) static PRESETS: LazyLock<[Preset; 6]> = LazyLock::new(|| {
                 ..Params::default()
             },
         ),
+        Preset::new(
+            "Riso duo",
+            "Cobalt shadows and fluorescent pink on uncoated stock.",
+            riso(
+                STOCKS[3],
+                1.,
+                20.,
+                &[
+                    ([13, 69, 178], [10., 92., 210.], [0., 0.]),
+                    ([255, 62, 136], [12., 146., 244.], [1., -1.]),
+                ],
+            ),
+        ),
+        Preset::new(
+            "Riso trio",
+            "Mint, pink and sunflower yellow with coarse grain on cotton.",
+            riso(
+                STOCKS[6],
+                1.5,
+                24.,
+                &[
+                    ([64, 195, 175], [20., 137., 252.], [0., 0.]),
+                    ([255, 104, 161], [6., 85., 202.], [-1., 1.]),
+                    ([255, 196, 54], [3., 104., 219.], [2., 0.]),
+                ],
+            ),
+        ),
+        Preset::new(
+            "Riso quartet",
+            "Fine teal, yellow and hot pink grain with a deep violet shadow plate.",
+            riso(
+                STOCKS[1],
+                1.,
+                11.,
+                &[
+                    ([0, 146, 161], [5., 120., 228.], [0., 0.]),
+                    ([255, 218, 26], [11., 95., 212.], [0., 1.]),
+                    ([249, 62, 114], [8., 96., 210.], [-1., 0.]),
+                    ([87, 42, 116], [2., 73., 179.], [1., 1.]),
+                ],
+            ),
+        ),
     ]
 });
 
@@ -151,5 +194,44 @@ fn etching() -> Params {
     p.split.enabled = true;
     p.split.point = 63.;
     p.split.softness = 18.;
+    p
+}
+
+fn riso(
+    (_, paper, grain, fibre): (&str, Rgb, f64, f64),
+    size: f64,
+    cluster: f64,
+    plates: &[(Rgb, [f64; 3], [f64; 2])],
+) -> Params {
+    let mut p = Params {
+        mode: Mode::Overprint,
+        algorithm: Algorithm::GrainTouch,
+        size,
+        print: Print {
+            enabled: true,
+            paper,
+            grain,
+            fibre,
+            softness: 73.,
+            pressure: 6.,
+            dropout: 1.,
+            ..Default::default()
+        },
+        ..Params::default()
+    };
+    p.shape.cluster = cluster;
+    for (i, &(colour, [black, mid, white], [x, y])) in plates.iter().enumerate() {
+        if i >= p.overprint.inks.len() {
+            p.add_ink();
+        }
+        let ink = &mut p.overprint.inks[i];
+        ink.colour = colour;
+        [ink.black, ink.mid, ink.white] = [black, mid, white];
+        [ink.x, ink.y] = [x, y];
+        if i > 0 {
+            let pattern = p.pattern_for(0, false);
+            p.set_pattern_for(i, false, &pattern);
+        }
+    }
     p
 }

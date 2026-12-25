@@ -154,6 +154,10 @@ beammod Tonal 64c9005d
 beammod Indexed 16402c56
 beammod Rgb ba9145d3
 beammod Cmyk 7be22512
+graintouch Tonal 116fa60f
+graintouch Indexed b1b178a8
+graintouch Rgb a758d7eb
+graintouch Cmyk c7c057e9
 xeroxgrain Tonal cb0080f0
 xeroxgrain Indexed d99010ac
 xeroxgrain Rgb f16505f6

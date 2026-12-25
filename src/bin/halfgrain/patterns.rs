@@ -10,6 +10,9 @@ pub(super) struct Editing {
     token: Arc<()>,
     requested: HashSet<Algorithm>,
     pub(super) target: Target,
+    // Colour edits must not switch the variable-height Pattern section above them.
+    pub(super) colour_plate: usize,
+    pub(super) solo: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -21,7 +24,7 @@ pub(super) struct Target {
 impl Target {
     pub(super) fn active(self, p: &Params) -> Self {
         let plate = if p.mode == Mode::Overprint {
-            self.plate
+            self.plate.min(p.overprint.inks.len().saturating_sub(1))
         } else {
             0
         };
@@ -198,14 +201,21 @@ impl App {
             && editor.params.multiple_patterns()
             && !doc.book.pattern_locks.is_empty()
         {
-            let second = Target {
-                plate: usize::from(editor.params.mode == Mode::Overprint),
-                highlights: editor.params.split_enabled(),
+            let split = editor.params.split_enabled();
+            let count = if split {
+                2
+            } else {
+                editor.params.overprint.inks.len()
             };
-            visit(&mut doc.book.pattern_locks, &mut editor.params);
-            second.edit(&mut editor.params, |p| {
-                visit(&mut doc.book.pattern_locks, p)
-            });
+            for i in 0..count {
+                let target = Target {
+                    plate: if split { 0 } else { i },
+                    highlights: split && i == 1,
+                };
+                target.edit(&mut editor.params, |p| {
+                    visit(&mut doc.book.pattern_locks, p)
+                });
+            }
         }
     }
 

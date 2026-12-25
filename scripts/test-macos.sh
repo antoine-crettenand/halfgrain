@@ -26,10 +26,28 @@ test "$(plutil -extract NSHumanReadableCopyright raw "$plist")" = "Copyright © 
 test "$(plutil -extract CFBundleIconFile raw "$plist")" = Halfgrain.icns
 iconutil -c iconset "$resources/Halfgrain.icns" -o "$work/Check.iconset"
 cmp assets/Halfgrain.png "$work/Check.iconset/icon_512x512@2x.png"
-for size in 16 32 128 256 512; do
-    test -s "$work/Check.iconset/icon_${size}x${size}.png"
-    test -s "$work/Check.iconset/icon_${size}x${size}@2x.png"
-done
+python3 - "$work/Check.iconset" <<'CHECK'
+from pathlib import Path
+import subprocess
+import sys
+
+# Check decoded margins. A malformed small icon can still extract as an opaque PNG.
+for points in (16, 32, 128, 256, 512):
+    for scale, suffix in ((1, ""), (2, "@2x")):
+        path = Path(sys.argv[1]) / f"icon_{points}x{points}{suffix}.png"
+        size = points * scale
+        alpha = subprocess.check_output([
+            "ffmpeg", "-nostdin", "-v", "error", "-i", path, "-vf",
+            "format=rgba,alphaextract", "-f", "rawvideo", "-",
+        ])
+        if len(alpha) != size * size:
+            raise SystemExit(f"Unexpected dimensions for {path.name}")
+        middle = size // 2
+        margin = int(size * 100 / 1024 + 0.5)
+        for line in (alpha[middle * size:(middle + 1) * size], alpha[middle::size]):
+            if any((a >= 128) != (margin <= i < size - margin) for i, a in enumerate(line)):
+                raise SystemExit(f"Unexpected visible size or alignment for {path.name}")
+CHECK
 case $arch in
     arm64) target=aarch64-apple-darwin ;;
     x86_64) target=x86_64-apple-darwin ;;

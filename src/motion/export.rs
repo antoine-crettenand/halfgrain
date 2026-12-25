@@ -135,6 +135,7 @@ impl Sequence<'_> {
         let mut bytes = Vec::new();
         let mut memory = engine::Memory::default();
         let mut renderer = engine::RenderContext::default();
+        let mut variations = engine::VariationCache::default();
         for frame in 0..timeline.output_frames() {
             if (self.cancelled)() {
                 return Err("Export cancelled".into());
@@ -148,12 +149,22 @@ impl Sequence<'_> {
             } else {
                 src
             };
-            let p = timeline.sample(self.base, timeline.start_frame + frame);
-            let out = self.raster.output(input, &p);
-            let image = renderer.render(
-                engine::RenderRequest::production(input, &p, out)
-                    .temporal(timeline.smoothing_amount(self.base.mode), &mut memory),
-            )?;
+            let position = timeline.start_frame + frame;
+            let image = if let Some(pair) = timeline.variation_frame(self.base, position) {
+                if decoder.is_some() {
+                    variations = engine::VariationCache::transient();
+                }
+                variations.render(input, &pair, None, |p| {
+                    renderer.render(engine::RenderRequest::production(input, p, p.output))
+                })?
+            } else {
+                let p = timeline.sample(self.base, position);
+                let out = self.raster.output(input, &p);
+                renderer.render(
+                    engine::RenderRequest::production(input, &p, out)
+                        .temporal(timeline.smoothing_amount(self.base.mode), &mut memory),
+                )?
+            };
 
             write(frame, image)?;
         }

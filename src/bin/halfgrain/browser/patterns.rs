@@ -33,8 +33,10 @@ impl App {
                     if selected && reveal {
                         reveal_group(ui, name);
                     }
-                    let header = if index == 0 { heading_row } else { heading };
-                    if !header(ui, name, name, items.len(), true, selected) {
+                    if index != 0 {
+                        ui.separator();
+                    }
+                    if !heading_row(ui, name, items.len(), selected) {
                         continue;
                     }
                     ui.add_space(design::SEGMENT_GAP);

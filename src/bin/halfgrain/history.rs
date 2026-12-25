@@ -1,4 +1,6 @@
 use super::*;
+use halfgrain::params::SplitKind;
+use halfgrain::params::image_controls::{BLUR, HUE, SATURATION};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -18,20 +20,71 @@ impl<T> Record<T> {
     }
 }
 
-pub(super) type Settings = Vec<Record<Params>>;
+pub(super) type Settings = Vec<Record<SettingsEdit>>;
+
+#[derive(Clone)]
+pub(super) struct SettingsEdit {
+    pub(super) params: Params,
+    link: Option<PatternLink>,
+}
+
+#[derive(Clone, Copy)]
+struct PatternLink {
+    document: u64,
+    key: patterns::Parameter,
+    value: f64,
+}
+
+// Record membership only. A slider drag changes a lock's value, not its state.
+pub(super) struct HeldLocks(u64);
+
+impl HeldLocks {
+    pub(super) fn capture(doc: &Doc) -> Self {
+        let keys = doc.book.pattern_locks.keys();
+        Self(keys.fold(0, |mask, &key| mask | (1 << key as u8)))
+    }
+
+    fn contains(&self, key: patterns::Parameter) -> bool {
+        self.0 & (1 << key as u8) != 0
+    }
+}
+
+impl SettingsEdit {
+    pub(super) fn new(params: Params) -> Self {
+        Self { params, link: None }
+    }
+
+    pub(super) fn with_new_link(mut self, doc: &Doc, previous: HeldLocks) -> Self {
+        // Only the lock that coupled two values belongs to this edit. Other
+        // padlock clicks are independent preferences and stay out of history.
+        self.link = doc
+            .book
+            .pattern_locks
+            .iter()
+            .find(|(key, _)| !previous.contains(**key))
+            .map(|(&key, &value)| PatternLink {
+                document: doc.id,
+                key,
+                value,
+            });
+        self
+    }
+}
 
 pub(super) enum Edit {
     Timeline(Box<halfgrain::motion::Timeline>),
     Remove(u64),
-    Restore(usize, Box<projects::Shot>),
+    Rename(u64, String),
+    Restore(usize, Box<projects::VariationEntry>),
 }
 
 impl Edit {
     fn label(&self) -> &'static str {
         match self {
             Self::Timeline(_) => "Timeline",
-            Self::Remove(_) => "Remove snapshot",
-            Self::Restore(..) => "Restore snapshot",
+            Self::Rename(..) => "Rename variation",
+            Self::Remove(_) => "Remove variation",
+            Self::Restore(..) => "Restore variation",
         }
     }
 }
@@ -97,7 +150,7 @@ impl App {
         let local = self.doc().and_then(|d| d.book.history.stack(step).last());
         match (settings, local) {
             (Some(s), Some(l)) if l.order > s.order => Some(Target::Local(&l.value)),
-            (Some(s), _) => Some(Target::Settings(&s.value)),
+            (Some(s), _) => Some(Target::Settings(&s.value.params)),
             (_, Some(l)) => Some(Target::Local(&l.value)),
             _ => None,
         }
@@ -125,38 +178,59 @@ impl App {
                     player.open = true;
                     Edit::Timeline(Box::new(old))
                 }
-                Edit::Remove(key) => {
-                    let Some(i) = b.shots.iter().position(|s| s.key == key) else {
+                Edit::Rename(key, name) => {
+                    let Some(shot) = b.variations.iter_mut().find(|s| s.key == key) else {
                         return;
                     };
-                    Edit::Restore(i, Box::new(b.remove_shot(i, &mut self.workspace.mode)))
+                    Edit::Rename(key, std::mem::replace(&mut shot.data.name, name))
+                }
+                Edit::Remove(key) => {
+                    let Some(i) = b.variations.iter().position(|s| s.key == key) else {
+                        return;
+                    };
+                    Edit::Restore(i, Box::new(b.remove_variation(i, &mut self.workspace.mode)))
                 }
                 Edit::Restore(i, shot) => {
                     let key = shot.key;
                     if shot.thumb.is_none() {
-                        self.worker.snapshots(
+                        self.worker.variations(
                             d.id,
                             d.proxy.clone(),
                             vec![(key, shot.data.params.clone())],
                             false,
                         );
                     }
-                    b.shots.insert(i.min(b.shots.len()), *shot);
+                    b.variations.insert(i.min(b.variations.len()), *shot);
                     Edit::Remove(key)
                 }
             };
             b.history.stacks(step).1.push(Record::new(inverse));
         } else {
-            let editor = &mut self.store.active;
-            let (from, to) = step.stacks(&mut editor.undo, &mut editor.redo);
-            let p = from.pop().unwrap().value;
-            to.push(Record::new(editor.params.clone()));
-            self.apply(p);
-            self.restore_pattern_lock_values();
+            self.step_settings(step);
         }
         self.workspace.feedback.applied(step, detail);
         self.dragging = false;
         self.refresh();
+    }
+
+    fn step_settings(&mut self, step: Step) {
+        let editor = &mut self.store.active;
+        let (from, to) = step.stacks(&mut editor.undo, &mut editor.redo);
+        let SettingsEdit { params, link } = from.pop().unwrap().value;
+        to.push(Record::new(SettingsEdit {
+            params: editor.params.clone(),
+            link,
+        }));
+        if let Some(link) = link
+            && let Some(book) = self.store.settings_book_mut(link.document)
+        {
+            match step {
+                Step::Back => book.pattern_locks.remove(&link.key),
+                Step::Forward => book.pattern_locks.insert(link.key, link.value),
+            };
+        }
+        self.apply(params);
+        self.restore_pattern_lock_values();
     }
 }
 
@@ -172,7 +246,11 @@ impl Feedback {
             Step::Back => "Undid",
             Step::Forward => "Redid",
         };
-        self.recent = Some((Instant::now(), format!("{action} · {detail}")));
+        self.notify(format!("{action} · {detail}"));
+    }
+
+    pub(super) fn notify(&mut self, message: String) {
+        self.recent = Some((Instant::now(), message));
     }
 
     pub(super) fn clear(&mut self) {
@@ -262,6 +340,13 @@ fn describe(a: &Params, b: &Params) -> String {
         ($field:ident,$label:literal) => {
             field!($field, $label, |v| format!("{v}{}", widgets::unit($label)))
         };
+        ($control:ident) => {
+            let (from, to) = ($control.get(a), $control.get(b));
+            if from != to {
+                let suffix = $control.unit;
+                changes.push(format!("{}  {from}{suffix} → {to}{suffix}", $control.label));
+            }
+        };
     }
     let state = |on: bool| if on { "On" } else { "Off" };
     let colour = |v| format!("#{}", hex(v).to_uppercase());
@@ -311,7 +396,7 @@ fn describe(a: &Params, b: &Params) -> String {
     field!(grain_seed, "Noise seed");
     field!(radius, "Sharpen radius");
     field!(noise, "Denoise / noise");
-    field!(blur, "Blur");
+    field!(BLUR);
     field!(linear_filters, "Linear-light filters", state);
     field!(black, "Black point");
     field!(mid, "Midpoint");
@@ -329,12 +414,19 @@ fn describe(a: &Params, b: &Params) -> String {
     field!(knockout, "Transparent background", state);
     field!(colours, "Colours");
     field!(spread, "Spread");
-    field!(hue, "Hue");
-    field!(saturation, "Saturation");
+    field!(HUE);
+    field!(SATURATION);
     field!(levels, "Steps per channel");
     field!(alpha_threshold, "Alpha cutoff");
+    if a.split != b.split {
+        let label = match b.split.enabled.then_some(b.split.kind) {
+            None => "Pattern split off",
+            Some(SplitKind::Tone) => "Split by tone",
+            Some(SplitKind::Detail) => "Split by detail",
+        };
+        changes.push(label.to_owned());
+    }
     for (changed, label) in [
-        (a.split != b.split, "Split by tone"),
         (a.overprint != b.overprint, "Overprint"),
         (a.palette != b.palette, "Palette"),
         (a.ink_pair != b.ink_pair, "Ink and paper"),
@@ -360,6 +452,21 @@ fn describe(a: &Params, b: &Params) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_history_uses_the_same_units_as_the_inspector() {
+        let start = Params::default();
+        for (control, expected) in [
+            (HUE, "Hue  0° → 17°"),
+            (SATURATION, "Saturation  0% → 17%"),
+            (BLUR, "Blur  0% → 17%"),
+        ] {
+            let mut edited = start.clone();
+            *control.value(&mut edited) = 17.;
+            assert_eq!(describe(&start, &edited), expected);
+        }
+    }
+
     #[test]
     fn hints_follow_history_direction() {
         let from = Params::default();

@@ -102,7 +102,7 @@ fn auto_mp4_preserves_preview_colours() {
 }
 
 #[test]
-fn lossless_quality_is_saved_and_older_timelines_default_to_compatible() {
+fn mp4_defaults_to_compatible_and_preserves_lossless_quality() {
     let mut t: Timeline = serde_json::from_str(r#"{"format":"Mp4"}"#).unwrap();
     assert_eq!(t.mp4_quality, Mp4Quality::Compatible);
     t.mp4_quality = Mp4Quality::Lossless;

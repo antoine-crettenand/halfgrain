@@ -2,9 +2,10 @@ pub use crate::shape::{CONTROLS, Control, Shape};
 use serde::{Deserialize, Serialize};
 
 pub type Rgb = [u8; 3];
+pub mod image_controls;
 mod print_patterns;
 mod two_colour;
-pub use print_patterns::{Overprint, SpotInk, ToneColours, ToneSplit};
+pub use print_patterns::{Overprint, SplitKind, SpotInk, ToneColours, ToneSplit};
 pub use two_colour::StandardColours;
 
 macro_rules! algorithms {
@@ -14,8 +15,6 @@ macro_rules! algorithms {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Group { $($group),* }
         impl Group {
-            pub const ALL: &[Group] = &[$(Group::$group),*];
-            pub fn label(self) -> &'static str { match self { $(Group::$group => stringify!($group)),* } }
             pub fn members(self) -> &'static [Algorithm] { match self { $(Group::$group => &[$(Algorithm::$v),*]),* } }
         }
         impl Algorithm {
@@ -49,7 +48,10 @@ algorithms! {
         BiThread "bithread" "Bi-thread", Bytewav "bytewav" "Bytewav", Bitslash "bitslash" "Bitslash",
     }
     Beam { BeamModulation "beammod" "Beam modulation" }
-    Grain { XeroxGrain "xeroxgrain" "Xerox grain", Xerox "xerox" "Xerox" }
+    Grain {
+        GrainTouch "graintouch" "Grain Touch",
+        XeroxGrain "xeroxgrain" "Xerox grain", Xerox "xerox" "Xerox",
+    }
     Mosaic {
         MosaicRound "mosaic" "Round mosaic", MosaicBrick "brick" "Brick mosaic",
         MosaicDiamond "mosaicdiamond" "Diamond mosaic", MosaicSquare "mosaicsquare" "Square mosaic",
@@ -143,7 +145,7 @@ impl Algorithm {
                 | Group::Modulation
                 | Group::Engraving
                 | Group::Experimental
-        ) || matches!(self, Self::Text | Self::Xerox)
+        ) || matches!(self, Self::Text | Self::Xerox | Self::GrainTouch)
     }
     pub(crate) fn follows_tone(self) -> bool {
         matches!(
@@ -204,6 +206,10 @@ pub struct Swatch {
     pub merged: Option<usize>,
 }
 impl Swatch {
+    pub fn active(&self) -> bool {
+        !self.off && self.merged.is_none()
+    }
+
     pub fn new(c: Rgb) -> Self {
         Self {
             source: c,
@@ -322,7 +328,8 @@ pub struct Params {
     pub effects: Vec<crate::engine::effects::Effect>,
     pub temporal: crate::engine::temporal::Temporal,
     pub time: f64,
-    #[serde(skip)]
+    /// Original print colours used to order overlapping dots in a captured Recolour frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recolour_reference: Option<Vec<Rgb>>,
 }
 
@@ -359,7 +366,7 @@ impl Default for Params {
             grain_seed: 1,
             radius: 20.0,
             noise: 0.0,
-            blur: 0.0,
+            blur: image_controls::BLUR.default,
             invert: false,
             mode: Mode::Tonal,
             ink_pair: None,
@@ -382,8 +389,8 @@ impl Default for Params {
             ink_edits: vec![],
             levels: 2,
             spread: 80.0,
-            hue: 0.0,
-            saturation: 0.0,
+            hue: image_controls::HUE.default,
+            saturation: image_controls::SATURATION.default,
             effects: Vec::new(),
             temporal: Default::default(),
             time: 0.,
@@ -405,32 +412,6 @@ impl Params {
     }
     pub fn shapes_cells(&self) -> bool {
         self.draws_cells() && (self.round_dots || self.cell_bleed() > 0.)
-    }
-
-    pub(crate) fn adjust_key(&self) -> Params {
-        let colour = self.mode != Mode::Tonal;
-        Params {
-            linear_filters: self.linear_filters,
-            black: self.black,
-            mid: self.mid,
-            white: self.white,
-            out_low: self.out_low,
-            out_high: self.out_high,
-            sharpen: self.sharpen,
-            sharpen_threshold: self.sharpen_threshold,
-            median: self.median,
-            gaussian: self.gaussian,
-            grain_seed: self.grain_seed,
-            radius: self.radius,
-            noise: self.noise.min(0.0),
-            blur: self.blur,
-            invert: self.invert,
-            mode: if colour { Mode::Rgb } else { Mode::Tonal },
-            hue: self.hue,
-            saturation: self.saturation,
-            effects: self.effects.iter().filter(|e| e.before).copied().collect(),
-            ..Params::default()
-        }
     }
 
     fn sanitise_pattern(&mut self) {
@@ -479,7 +460,6 @@ impl Params {
             &mut self.median,
             &mut self.gaussian,
             &mut self.radius,
-            &mut self.blur,
             &mut self.highlights_amount,
             &mut self.midtones_amount,
             &mut self.shadows_amount,
@@ -490,8 +470,9 @@ impl Params {
         self.grain_seed = self.grain_seed.min(9999);
         pct(&mut self.alpha_threshold);
         self.noise = bounded(self.noise, -100.0, 100.0, 0.0);
-        self.hue = bounded(self.hue, -180.0, 180.0, 0.0);
-        self.saturation = bounded(self.saturation, -100.0, 100.0, 0.0);
+        image_controls::HUE.sanitise(&mut self);
+        image_controls::SATURATION.sanitise(&mut self);
+        image_controls::BLUR.sanitise(&mut self);
         self.black = bounded(self.black, 0.0, 247.0, 0.0);
         self.white = bounded(self.white, self.black + 8.0, 255.0, 255.0);
         self.mid = bounded(self.mid, self.black, self.white, 128.0);
@@ -499,16 +480,24 @@ impl Params {
         self.out_high = bounded(self.out_high, 0.0, 255.0, 255.0);
         self.inks = self.inks.clamp(1, 3);
         self.levels = self.levels.clamp(2, 6);
+        self.sanitise_palette();
+        self
+    }
+
+    fn sanitise_palette(&mut self) {
         self.locked.truncate(64);
         self.disabled_inks.truncate(64);
         self.ink_edits.truncate(64);
         self.colours = self.colours.clamp(self.locked.len().max(2), 64);
         if let Some(p) = &mut self.palette {
-            p.truncate(256);
-            drop_broken_merges(p);
+            sanitise_swatches(p);
         }
-        self.palette = self.palette.filter(|p| !p.is_empty());
-        self
+        self.palette = self.palette.take().filter(|p| !p.is_empty());
+        self.recolour_reference = self.recolour_reference.take().filter(|reference| {
+            self.palette
+                .as_ref()
+                .is_some_and(|p| p.len() == reference.len())
+        });
     }
 }
 
@@ -520,7 +509,8 @@ fn bounded(x: f64, min: f64, max: f64, fallback: f64) -> f64 {
     }
 }
 
-fn drop_broken_merges(palette: &mut [Swatch]) {
+pub fn sanitise_swatches(palette: &mut Vec<Swatch>) {
+    palette.truncate(256);
     let visible: Vec<_> = palette.iter().map(|s| s.merged.is_none()).collect();
     for s in palette {
         s.merged = s.merged.filter(|&to| visible.get(to) == Some(&true));

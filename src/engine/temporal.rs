@@ -1,5 +1,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,30 +27,34 @@ impl MotionKind {
         MotionKind::Pulse,
         MotionKind::Beam,
     ];
+
+    fn description(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Off => ("Off", "The dots only move with the picture"),
+            Self::Roll => (
+                "Roll",
+                "Bands roll down the picture, like a drifting TV picture",
+            ),
+            Self::Drift => ("Drift", "Waves travel across the picture along an angle"),
+            Self::Ripple => ("Ripple", "Rings spread out from the centre"),
+            Self::Crawl => ("Crawl", "Fine grain travels diagonally through the dots"),
+            Self::Shimmer => ("Shimmer", "Fine grain glints and fades in place"),
+            Self::Pulse => ("Pulse", "The whole picture breathes lighter and darker"),
+            Self::Beam => (
+                "Beam",
+                "A bright scan line sweeps down, like a tube screen refreshing",
+            ),
+        }
+    }
+
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Roll => "Roll",
-            Self::Drift => "Drift",
-            Self::Ripple => "Ripple",
-            Self::Crawl => "Crawl",
-            Self::Shimmer => "Shimmer",
-            Self::Pulse => "Pulse",
-            Self::Beam => "Beam",
-        }
+        self.description().0
     }
+
     pub fn hint(self) -> &'static str {
-        match self {
-            Self::Off => "The dots only move with the picture",
-            Self::Roll => "Bands roll down the picture, like a drifting TV picture",
-            Self::Drift => "Waves travel across the picture along an angle",
-            Self::Ripple => "Rings spread out from the centre",
-            Self::Crawl => "An ordered pattern marches diagonally through the dots",
-            Self::Shimmer => "Patches of grain flicker on and off",
-            Self::Pulse => "The whole picture breathes lighter and darker",
-            Self::Beam => "A bright scan line sweeps down, like a tube screen refreshing",
-        }
+        self.description().1
     }
+
     pub fn preview(self, time: f64) -> [u8; 48 * 48] {
         let t = Temporal {
             kind: self,
@@ -58,14 +63,11 @@ impl MotionKind {
             ..Temporal::default()
         };
         let field = Wobble::field(t, time, 48, 48);
+        let bayer = patterns::Matrix::bayer8();
         std::array::from_fn(|i| {
             let (x, y) = (i % 48, i / 48);
             let tone = 0.22 + x as f64 / 86. + field.at(x, y);
-            if tone > bayer8(x as i64, y as i64) {
-                219
-            } else {
-                35
-            }
+            if tone >= bayer.at(x, y) { 219 } else { 35 }
         })
     }
 
@@ -117,6 +119,7 @@ pub(super) struct Wobble {
     t: Temporal,
     phase: f64,
     wavelength: f64,
+    grain_frequency: f64,
     w: f64,
     h: f64,
     cos: f64,
@@ -134,22 +137,33 @@ impl Wobble {
 
     fn field(t: Temporal, time: f64, w: usize, h: usize) -> Self {
         let long = w.max(h) as f64;
+        let wavelength = (t.scale / 100. * long).max(1.);
+        let cycles = time * t.speed;
+        let phase = match t.kind {
+            MotionKind::Crawl | MotionKind::Shimmer => cycles.fract(),
+            _ => cycles,
+        };
+        let (sin, cos) = if t.kind == MotionKind::Shimmer {
+            (phase * TAU).sin_cos()
+        } else {
+            t.angle.to_radians().sin_cos()
+        };
         Self {
             t,
-            phase: time * t.speed,
-            wavelength: (t.scale / 100. * long).max(1.),
+            phase,
+            wavelength,
+            // Keep grain near the dot scale, even on a coarse dither grid.
+            grain_frequency: 1. / (1. + wavelength / 96.),
             w: w as f64,
             h: h as f64,
-            cos: t.angle.to_radians().cos(),
-            sin: t.angle.to_radians().sin(),
+            cos,
+            sin,
         }
     }
 
     pub(super) fn at(&self, x: usize, y: usize) -> f64 {
-        use std::f64::consts::TAU;
         let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
         let l = self.wavelength;
-        let step = (self.phase * 8.).floor();
         let m = match self.t.kind {
             MotionKind::Off => 0.,
             MotionKind::Roll => (TAU * (fy / l - self.phase)).sin(),
@@ -158,18 +172,8 @@ impl Wobble {
                 let r = ((fx - self.w / 2.).powi(2) + (fy - self.h / 2.).powi(2)).sqrt();
                 (TAU * (r / l - self.phase)).sin()
             }
-            MotionKind::Crawl => {
-                let cell = (l / 8.).max(1.);
-                let s = step as i64;
-                let cx = (fx / cell).floor() as i64 + s;
-                let cy = (fy / cell).floor() as i64 + s;
-                bayer8(cx, cy) * 2. - 1.
-            }
-            MotionKind::Shimmer => {
-                let cell = (l / 4.).max(1.);
-                let (cx, cy) = ((fx / cell).floor() as i64, (fy / cell).floor() as i64);
-                hash(cx + step as i64 * 7919, cy - step as i64 * 104_729) * 2. - 1.
-            }
+            MotionKind::Crawl => self.crawl(fx, fy),
+            MotionKind::Shimmer => self.shimmer(fx, fy),
             MotionKind::Pulse => (TAU * self.phase).sin(),
             MotionKind::Beam => {
                 let pos = self.phase.rem_euclid(1.) * (self.h + 2. * l) - l;
@@ -179,21 +183,173 @@ impl Wobble {
         };
         m * self.t.amount / 100.
     }
-}
 
-fn bayer8(x: i64, y: i64) -> f64 {
-    let (x, y) = (x.rem_euclid(8) as u32, y.rem_euclid(8) as u32);
-    let mut v = 0;
-    for bit in (0..3).rev() {
-        let (xb, yb) = ((x >> bit) & 1, (y >> bit) & 1);
-        v = v * 4 + ((xb ^ yb) << 1 | yb);
+    fn crawl(&self, x: f64, y: f64) -> f64 {
+        const PERIOD: i64 = 8;
+        let along = (x + y) * 0.5 * self.grain_frequency + self.phase * PERIOD as f64;
+        let across = (x - y) * 0.5 * self.grain_frequency;
+        // Subtract a shifted copy so every diagonal averages to zero over a cycle.
+        patterns::interpolate_noise(along, across, |i, j| {
+            hash(i.rem_euclid(PERIOD), j) - hash((i + 3).rem_euclid(PERIOD), j)
+        })
     }
-    (f64::from(v) + 0.5) / 64.
+
+    fn shimmer(&self, x: f64, y: f64) -> f64 {
+        let u = x * self.grain_frequency;
+        let v = y * self.grain_frequency;
+        // Rotate between independent textures at constant power. Each dot peaks at its own time.
+        let a = patterns::noise(0.8 * u + 0.6 * v, 0.8 * v - 0.6 * u, 0) * 2. - 1.;
+        let b = patterns::noise(0.8 * u - 0.6 * v, 0.8 * v + 0.6 * u, 1) * 2. - 1.;
+        (a * self.cos + b * self.sin) * FRAC_1_SQRT_2
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grain_does_not_leave_a_stationary_pattern_over_a_cycle() {
+        for kind in [MotionKind::Crawl, MotionKind::Shimmer] {
+            let t = Temporal {
+                kind,
+                ..Temporal::default()
+            };
+            let mut average = [0.; 64];
+            for frame in 0..48 {
+                let f = Wobble::field(t, f64::from(frame) / 24., 1920, 1080);
+                for (x, mean) in average.iter_mut().enumerate() {
+                    *mean += f.at(x, 6) / 48.;
+                }
+            }
+            assert!(average.iter().all(|v| v.abs() < 0.001), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn grain_does_not_pulse_or_pause_at_the_loop_seam() {
+        for kind in [MotionKind::Crawl, MotionKind::Shimmer] {
+            let t = Temporal {
+                kind,
+                ..Temporal::default()
+            };
+            let mut changes = [0.; 48];
+            let mut previous = Wobble::field(t, 0., 1920, 1080);
+            for (frame, change) in changes.iter_mut().enumerate() {
+                let next = Wobble::field(t, (frame + 1) as f64 / 24., 1920, 1080);
+                for x in 0..1920 {
+                    *change += (next.at(x, 71) - previous.at(x, 71)).abs();
+                }
+                previous = next;
+            }
+            let mean = changes.iter().sum::<f64>() / changes.len() as f64;
+            assert!(mean > 0.);
+            assert!(
+                changes.iter().all(|v| (v / mean - 1.).abs() < 0.15),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn grain_varies_from_dot_to_dot_on_both_axes() {
+        for kind in [MotionKind::Crawl, MotionKind::Shimmer] {
+            let t = Temporal {
+                kind,
+                ..Temporal::default()
+            };
+            let f = Wobble::field(t, 0., 1920, 1080);
+            for (dx, dy) in [(1, 0), (0, 1)] {
+                let changes = (0..256)
+                    .filter(|&i| f.at(i * dx, i * dy) != f.at((i + 1) * dx, (i + 1) * dy))
+                    .count();
+                assert!(changes > 240, "{kind:?} changed only {changes} times");
+            }
+        }
+    }
+
+    #[test]
+    fn reversing_speed_retraces_the_grain_across_the_loop_seam() {
+        for kind in [MotionKind::Crawl, MotionKind::Shimmer] {
+            let frame = |speed, time| {
+                Wobble::field(
+                    Temporal {
+                        kind,
+                        speed,
+                        ..Temporal::default()
+                    },
+                    time,
+                    1920,
+                    1080,
+                )
+            };
+            for i in 0..=24 {
+                let time = f64::from(i) / 24.;
+                let forward = frame(1., 1. - time);
+                let backward = frame(-1., time);
+                for x in 0..64 {
+                    assert!((forward.at(x, 17) - backward.at(x, 17)).abs() < 1e-10);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crawl_carries_the_texture_diagonally() {
+        let t = Temporal {
+            kind: MotionKind::Crawl,
+            ..Temporal::default()
+        };
+        // At this scale a diagonal advances by one dot in three frames at 24 fps.
+        let initial = Wobble::field(t, 0., 1200, 800);
+        let later = Wobble::field(t, 3. / 24., 1200, 800);
+        for x in 0..64 {
+            assert_eq!(later.at(x, 8), initial.at(x + 1, 9));
+        }
+    }
+
+    #[test]
+    fn grain_repeats_even_at_large_whole_cycle_offsets() {
+        for kind in [MotionKind::Crawl, MotionKind::Shimmer] {
+            assert_eq!(kind.preview(1e20), kind.preview(0.));
+        }
+    }
+
+    #[test]
+    fn grain_tiles_match_their_reference_previews() {
+        for (kind, label, reference) in [
+            (MotionKind::Crawl, "Crawl", 0x20a2df1f),
+            (MotionKind::Shimmer, "Shimmer", 0x4fe4c3e1),
+        ] {
+            assert_eq!(kind.label(), label);
+            assert!(kind.hint().len() > label.len());
+            assert_eq!(crc32fast::hash(&kind.preview(0.375)), reference, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn thumbnail_lights_a_dot_at_its_bayer_threshold() {
+        // The Bayer rank at (25, 7) is 32/64. Bring the preview ramp to exactly half tone.
+        let shift = 0.5_f64 - (0.22 + 25. / 86.);
+        let time = (shift / 0.4).asin() / std::f64::consts::PI;
+        let dot = |time| MotionKind::Pulse.preview(time)[7 * 48 + 25];
+        assert_eq!(dot(time - 0.001), 35);
+        assert_eq!(dot(time), 219);
+    }
+
+    #[test]
+    fn motion_thumbnail_midtones_disperse_dots_instead_of_clustering_them() {
+        let tile = MotionKind::Off.preview(0.);
+        for rows in tile.as_chunks::<96>().0 {
+            for x in (20..28).step_by(2) {
+                let lit = [x, x + 1, x + 48, x + 49]
+                    .into_iter()
+                    .filter(|&i| rows[i] == 219)
+                    .count();
+                assert!((1..=3).contains(&lit), "solid 2×2 block in a midtone");
+            }
+        }
+    }
 
     #[test]
     fn motion_previews_animate_except_off() {

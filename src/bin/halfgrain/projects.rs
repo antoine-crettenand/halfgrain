@@ -2,17 +2,15 @@ mod commands;
 pub(crate) use commands::{Command, EditAction, SaveMode, ViewAction};
 mod store;
 use super::*;
-use halfgrain::project::{Project, Revision, Session, Snapshot, SourceFile};
-mod snapshots;
-#[cfg(test)]
-use snapshots::ShotAction;
+use halfgrain::project::{Project, Revision, Session, SourceFile, Variation};
+mod variations;
 pub(super) use store::DocumentStore;
 use store::Editor;
 
-pub(super) struct Shot {
+pub(super) struct VariationEntry {
     pub(super) key: u64,
     pub(super) thumb: Option<TextureHandle>,
-    pub(super) data: Snapshot,
+    pub(super) data: Variation,
 }
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -50,7 +48,7 @@ pub(super) struct Book {
     revision: Option<Revision>,
     pub(super) linked: bool,
     pub(super) saving: Option<store::PendingSave>,
-    pub(super) shots: Vec<Shot>,
+    pub(super) variations: Vec<VariationEntry>,
     next: u64,
     pub(super) compare: Option<u64>,
     pub(super) reference: Option<TextureHandle>,
@@ -73,10 +71,14 @@ impl CloseDecision {
     }
 }
 
-fn sync_session_colours(session: &mut Session) {
+fn prepare_session(session: &mut Session) {
     session.params.sync_pattern_colours();
-    for snapshot in &mut session.snapshots {
-        snapshot.params.sync_pattern_colours();
+    for variation in session
+        .variations
+        .iter_mut()
+        .chain(session.timeline.transitions.keys.values_mut())
+    {
+        variation.params.sync_pattern_colours();
     }
 }
 
@@ -91,7 +93,7 @@ impl Book {
         }
     }
 
-    fn accept_snapshot(
+    fn accept_variation(
         &mut self,
         ctx: &egui::Context,
         key: u64,
@@ -101,10 +103,10 @@ impl Book {
         if large && self.compare != Some(key) {
             return;
         }
-        let Some(shot) = self.shots.iter_mut().find(|s| s.key == key) else {
+        let Some(shot) = self.variations.iter_mut().find(|s| s.key == key) else {
             return;
         };
-        let texture = ctx.load_texture("snapshot", img, TextureOptions::NEAREST);
+        let texture = ctx.load_texture("variation", img, TextureOptions::NEAREST);
         if large {
             self.reference = Some(texture);
         } else {
@@ -115,18 +117,18 @@ impl Book {
     pub(super) fn new(source: SourceFile, project: Option<(PathBuf, Session, Revision)>) -> Self {
         let (path, saved, revision) = match project {
             Some((path, mut session, revision)) => {
-                sync_session_colours(&mut session);
+                prepare_session(&mut session);
                 (Some(path), Some(session), Some(revision))
             }
             None => (None, None, None),
         };
         let linked = path.is_some() && source.path.is_some();
         let parked = saved.as_ref().map(|s| Editor::new(s.params.clone()));
-        let shots: Vec<_> = saved
+        let variations: Vec<_> = saved
             .iter()
-            .flat_map(|s| s.snapshots.iter().cloned())
+            .flat_map(|s| s.variations.iter().cloned())
             .enumerate()
-            .map(|(i, data)| Shot {
+            .map(|(i, data)| VariationEntry {
                 key: i as u64,
                 thumb: None,
                 data,
@@ -162,8 +164,8 @@ impl Book {
             revision,
             linked,
             saving: None,
-            next: shots.len() as u64,
-            shots,
+            next: variations.len() as u64,
+            variations,
             compare: None,
             reference: None,
             parked,
@@ -201,7 +203,7 @@ impl Book {
             matches!((files::destination_key(p), files::destination_key(path)), (Ok(a),Ok(b)) if a == b))
     }
     pub(super) fn jobs(&self) -> Vec<(u64, Params)> {
-        self.shots
+        self.variations
             .iter()
             .map(|s| (s.key, s.data.params.clone()))
             .collect()
@@ -213,7 +215,7 @@ impl Book {
             patterns: self.patterns.clone(),
             timeline: self.timeline.clone(),
             params: p.clone(),
-            snapshots: self.shots.iter().map(|s| s.data.clone()).collect(),
+            variations: self.variations.iter().map(|s| s.data.clone()).collect(),
         }
     }
     pub(super) fn dirty(&self, p: &Params) -> bool {
@@ -223,7 +225,7 @@ impl Book {
         match &self.saved {
             None => {
                 self.pattern_locks != self.initial_patterns.locks
-                    || !self.shots.is_empty()
+                    || !self.variations.is_empty()
                     || self.timeline != self.initial_timeline
                     || self.initial.as_deref().is_some_and(|initial| {
                         initial != p
@@ -237,7 +239,10 @@ impl Book {
                     || self.patterns != s.patterns
                     || self.timeline != s.timeline
                     || s.params != *p
-                    || !s.snapshots.iter().eq(self.shots.iter().map(|s| &s.data))
+                    || !s
+                        .variations
+                        .iter()
+                        .eq(self.variations.iter().map(|s| &s.data))
             }
         }
     }
@@ -248,19 +253,53 @@ struct Recovery {
     saved: Option<Session>,
     draft: Session,
 }
+type Drafts = HashMap<PathBuf, Vec<Recovery>>;
+
+fn read_recovery(raw: Option<String>) -> (Drafts, Option<String>) {
+    let Some(raw) = raw else {
+        return (Drafts::new(), None);
+    };
+    if let Ok(drafts) = serde_json::from_str(&raw) {
+        return (drafts, None);
+    }
+
+    // Isolate failures even when several drafts share the same source.
+    let Ok(entries) = serde_json::from_str::<HashMap<PathBuf, serde_json::Value>>(&raw) else {
+        return (Drafts::new(), Some(raw));
+    };
+    let mut drafts = Drafts::new();
+    let mut rejected = false;
+    for (path, entry) in entries {
+        let items = match entry {
+            serde_json::Value::Array(items) => items,
+            single => vec![single],
+        };
+        let count = items.len();
+        let valid: Vec<_> = items
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect();
+        rejected |= valid.len() != count;
+        if !valid.is_empty() {
+            drafts.insert(path, valid);
+        }
+    }
+    (drafts, rejected.then_some(raw))
+}
+
 #[derive(Default)]
 pub(super) struct Studio {
     pub(super) pending_save: Option<(u64, SaveMode)>,
     pub(super) imports: std::collections::VecDeque<timeline::Import>,
     pub(super) poster_id: u64,
-    recovery: HashMap<PathBuf, Vec<Recovery>>,
+    recovery: Drafts,
+    unreadable_recovery: Option<String>,
 
     pub(super) player: timeline::Player,
     pub(super) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(target_os = "macos")]
     events: Option<Receiver<muda::MenuEvent>>,
     pub(super) recent: Vec<PathBuf>,
-    pub(super) show: bool,
     pub(super) switch: bool,
     closing: bool,
     #[cfg(target_os = "macos")]
@@ -270,24 +309,37 @@ pub(super) struct Studio {
 }
 impl Studio {
     pub(super) fn new(recent: Option<String>, recovery: Option<String>) -> Self {
+        let (recovery, unreadable_recovery) = read_recovery(recovery);
         Self {
-            recovery: recovery
-                .and_then(|s| {
-                    serde_json::from_str(&s).ok().or_else(|| {
-                        let old: HashMap<PathBuf, Recovery> = serde_json::from_str(&s).ok()?;
-                        Some(
-                            old.into_iter()
-                                .map(|(path, draft)| (path, vec![draft]))
-                                .collect(),
-                        )
-                    })
-                })
-                .unwrap_or_default(),
+            recovery,
+            unreadable_recovery,
             recent: recent
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default(),
             ..Default::default()
         }
+    }
+    pub(super) fn recovery_warning(&self) -> &'static str {
+        if self.unreadable_recovery.is_some() {
+            "Some recovery data could not be read. The original will be kept in preferences."
+        } else {
+            ""
+        }
+    }
+
+    pub(super) fn preserve_recovery(&mut self, storage: &mut dyn eframe::Storage) {
+        let Some(raw) = self.unreadable_recovery.take() else {
+            return;
+        };
+        let mut key = String::from("recovery_unreadable");
+        for n in 2.. {
+            match storage.get_string(&key) {
+                None => break,
+                Some(previous) if previous == raw => return,
+                Some(_) => key = format!("recovery_unreadable_{n}"),
+            }
+        }
+        storage.set_string(&key, raw);
     }
     fn take_draft(&mut self, book: &Book) -> Option<Recovery> {
         let path = book.recovery_path()?;
@@ -297,7 +349,7 @@ impl Studio {
                 return false;
             }
             if let Some(saved) = &mut r.saved {
-                sync_session_colours(saved);
+                prepare_session(saved);
             }
             book.saved == r.saved && r.draft.timeline.validate().is_ok()
         })?;
@@ -333,29 +385,29 @@ impl App {
         {
             return;
         }
-        sync_session_colours(&mut r.draft);
+        prepare_session(&mut r.draft);
         book.pattern_locks = r.draft.pattern_locks;
         book.pattern_choices = r.draft.pattern_choices;
         book.patterns = r.draft.patterns;
         book.timeline = r.draft.timeline;
         book.parked = Some(Editor::new(r.draft.params.sanitised()));
-        book.shots = r
+        book.variations = r
             .draft
-            .snapshots
+            .variations
             .into_iter()
             .enumerate()
             .map(|(key, mut data)| {
                 data.params = data.params.sanitised();
-                Shot {
+                VariationEntry {
                     key: key as u64,
                     thumb: None,
                     data,
                 }
             })
             .collect();
-        book.next = book.shots.len() as u64;
+        book.next = book.variations.len() as u64;
     }
-    pub(super) fn accept_snapshot(
+    pub(super) fn accept_variation(
         &mut self,
         ctx: &egui::Context,
         id: u64,
@@ -364,7 +416,7 @@ impl App {
         img: egui::ColorImage,
     ) {
         if let Some(book) = self.store.book_mut(id) {
-            book.accept_snapshot(ctx, key, large, img);
+            book.accept_variation(ctx, key, large, img);
         }
     }
 
@@ -457,7 +509,7 @@ impl App {
             if let Some(p) = rfd::FileDialog::new()
                 .add_filter("Project", &["halfgrain"])
                 .pick_file()
-                && let Some(src) = image_dialog().pick_file()
+                && let Some(src) = open_dialog().pick_file()
             {
                 self.worker.load(vec![p], Some(src));
             }
@@ -586,7 +638,7 @@ impl App {
 fn discard() -> bool {
     rfd::MessageDialog::new()
         .set_title("Halfgrain")
-        .set_description("Discard unsaved settings, timeline changes and snapshots?")
+        .set_description("Discard unsaved settings, timeline changes and variations?")
         .set_buttons(rfd::MessageButtons::YesNo)
         .show()
         == rfd::MessageDialogResult::Yes
@@ -597,7 +649,7 @@ mod tests {
     use super::*;
 
     fn fixture_revision() -> Revision {
-        Revision::read(std::path::Path::new("tests/fixtures/v1-embedded.halfgrain"))
+        Revision::read(std::path::Path::new("tests/fixtures/v2-embedded.halfgrain"))
             .unwrap()
             .unwrap()
     }
@@ -613,6 +665,20 @@ mod tests {
             CloseDecision::Confirm.max(CloseDecision::Busy),
             CloseDecision::Busy
         );
+    }
+
+    #[test]
+    fn recovery_warns_only_when_it_cannot_read_a_draft() {
+        let valid = r#"{"photo.png":{"crc":7,"draft":{}}}"#;
+        let studio = Studio::new(None, Some(valid.into()));
+        assert_eq!(studio.recovery[std::path::Path::new("photo.png")][0].crc, 7);
+        assert!(studio.recovery_warning().is_empty());
+
+        let invalid = r#"{"photo.png":[{"crc":7,"draft":{"snapshots":[]}}]}"#;
+        let studio = Studio::new(None, Some(invalid.into()));
+        assert!(studio.recovery.is_empty());
+        assert_eq!(studio.unreadable_recovery.as_deref(), Some(invalid));
+        assert!(!studio.recovery_warning().is_empty());
     }
 
     #[test]
@@ -719,18 +785,10 @@ mod tests {
     }
 
     #[test]
-    fn late_snapshots_and_in_flight_work_respect_document_lifecycle() {
+    fn late_variations_and_in_flight_work_respect_document_lifecycle() {
         let ctx = egui::Context::default();
         let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), vec![]);
-        let wait = |app: &mut App, ready: fn(&App) -> bool| {
-            let start = std::time::Instant::now();
-            while !ready(app) {
-                app.receive(&ctx);
-                assert!(start.elapsed().as_secs() < 20, "{}", app.status);
-                std::thread::sleep(std::time::Duration::from_millis(3));
-            }
-        };
-        wait(&mut app, |a| !a.store.docs().is_empty());
+        app.wait_for(&ctx, "opening the sample image", |a| a.doc().is_some());
         assert!(!app.store.docs()[0].book.dirty(&app.store.active.params));
         assert!(app.can_close(0));
         app.store.editing().unwrap().0.book.saving =
@@ -757,51 +815,47 @@ mod tests {
                 .close_decision(&app.store.active.params),
             CloseDecision::Confirm
         );
-        let key = app.store.docs()[0].book.shots[0].key;
+        let key = app.store.docs()[0].book.variations[0].key;
         let image = || egui::ColorImage::filled([2, 2], Color32::BLACK);
-        app.accept_snapshot(&ctx, id, key, true, image());
+        app.accept_variation(&ctx, id, key, true, image());
         assert!(app.store.docs()[0].book.reference.is_none());
         app.store.editing().unwrap().0.book.compare = Some(key);
-        app.accept_snapshot(&ctx, id, key, true, image());
+        app.accept_variation(&ctx, id, key, true, image());
         assert!(app.store.docs()[0].book.reference.is_some());
         app.worker.open_bytes("other".into(), SAMPLE.into());
-        wait(&mut app, |a| a.store.docs().len() == 2);
+        app.wait_for(&ctx, "opening the second image", |a| {
+            a.store.docs().len() == 2
+        });
         app.select(1);
-        app.store.book_mut(id).unwrap().shots[0].thumb = None;
-        app.accept_snapshot(&ctx, id, key, false, image());
-        assert!(app.store.docs()[0].book.shots[0].thumb.is_some());
+        app.store.book_mut(id).unwrap().variations[0].thumb = None;
+        app.accept_variation(&ctx, id, key, false, image());
+        assert!(app.store.docs()[0].book.variations[0].thumb.is_some());
         app.capture(app.store.active.params.clone());
-        app.accept_snapshot(&ctx, id, key, false, image());
-        assert!(app.store.docs()[1].book.shots[0].thumb.is_none());
+        app.accept_variation(&ctx, id, key, false, image());
+        assert!(app.store.docs()[1].book.variations[0].thumb.is_none());
         app.select(0);
-        app.snapshot_action(key, ShotAction::Delete);
-        app.accept_snapshot(&ctx, id, key, true, image());
+        app.delete_variation(key);
+        app.accept_variation(&ctx, id, key, true, image());
         assert!(app.store.docs()[0].book.reference.is_none());
         app.close(0);
-        app.accept_snapshot(&ctx, id, key, false, image());
-        assert!(app.store.docs()[0].book.shots[0].thumb.is_none());
+        app.accept_variation(&ctx, id, key, false, image());
+        assert!(app.store.docs()[0].book.variations[0].thumb.is_none());
     }
 
     #[test]
     fn edited_and_disabled_ink_locks_survive_reopening() {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let wait = |app: &mut App| {
-            let start = std::time::Instant::now();
-            while app.doc().is_none() || app.rendering || app.preview.is_none() {
-                app.receive(&ctx);
-                assert!(start.elapsed().as_secs() < 20, "{}", app.status);
-                std::thread::sleep(std::time::Duration::from_millis(4));
-            }
-        };
+        let preview_ready =
+            |a: &App| a.doc().is_some() && !a.preview.pending() && a.preview.frame().is_some();
         for automatic in [true, false] {
             let mut app = App::new(&cc, vec![]);
-            wait(&mut app);
+            app.wait_for(&ctx, "rendering the original preview", preview_ready);
             app.choose_palette(
                 (!automatic).then(|| vec![Swatch::new([12; 3]), Swatch::new([240; 3])]),
             );
             app.refresh();
-            wait(&mut app);
+            app.wait_for(&ctx, "rendering the indexed preview", preview_ready);
             let p = &app.store.active.params;
             let inks = p.palette.as_ref().or(app.extracted.as_ref()).unwrap();
             let (first, second) = (inks[0].source, inks[1].source);
@@ -824,12 +878,12 @@ mod tests {
             let (_, project, _) = app.store.prepare_save(&path).unwrap();
             project.save(&path, false, false).unwrap();
             let mut reopened = App::new(&cc, vec![path.clone()]);
-            wait(&mut reopened);
+            reopened.wait_for(&ctx, "rendering the reopened project", preview_ready);
             std::fs::remove_file(path).unwrap();
             let book = &reopened.doc().unwrap().book;
             let p = &reopened.store.active.params;
             assert!(!book.dirty(p));
-            assert_eq!(book.shots[0].data.params.locked, [first, second]);
+            assert_eq!(book.variations[0].data.params.locked, [first, second]);
             assert_eq!(p.locked, [first, second]);
             assert_eq!(p.palette.is_none(), automatic);
             let inks = p.palette.as_ref().or(reopened.extracted.as_ref()).unwrap();
@@ -855,15 +909,7 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, vec![]);
-        let wait = |app: &mut App| {
-            let start = std::time::Instant::now();
-            while app.doc().is_none() {
-                app.receive(&ctx);
-                assert!(start.elapsed().as_secs() < 20);
-                std::thread::sleep(std::time::Duration::from_millis(4));
-            }
-        };
-        wait(&mut app);
+        app.wait_for(&ctx, "opening the sample image", |a| a.doc().is_some());
         app.select_pattern(Wave);
         let (doc, editor) = app.store.editing().unwrap();
         doc.book.pattern_locks.insert(Parameter::Angle, 23.);
@@ -878,7 +924,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("hg-locks-{}.halfgrain", std::process::id()));
         project.save(&path, false, false).unwrap();
         let mut reopened = App::new(&cc, vec![path.clone()]);
-        wait(&mut reopened);
+        reopened.wait_for(&ctx, "opening the project with hidden locks", |a| {
+            a.doc().is_some()
+        });
         std::fs::remove_file(path).unwrap();
         let book = &reopened.doc().unwrap().book;
         assert!(!book.dirty(&reopened.store.active.params));
@@ -896,15 +944,8 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, vec![]);
-        let start = std::time::Instant::now();
-        let wait = |app: &mut App| {
-            while app.store.docs().is_empty() || app.store.docs()[0].book.saving.is_some() {
-                app.receive(&ctx);
-                assert!(start.elapsed().as_secs() < 20);
-                std::thread::sleep(std::time::Duration::from_millis(4));
-            }
-        };
-        wait(&mut app);
+        app.wait_for(&ctx, "opening the sample image", |a| a.doc().is_some());
+        let save_finished = |a: &App| a.doc().unwrap().book.saving.is_none();
         let path =
             std::env::temp_dir().join(format!("hg-ui-save-{}.halfgrain", std::process::id()));
         app.store.editing().unwrap().0.book.path = Some(path.clone());
@@ -912,18 +953,18 @@ mod tests {
         app.capture(app.store.active.params.clone());
         app.save_project(SaveMode::Current);
         app.store.active.params.invert = false;
-        wait(&mut app);
+        app.wait_for(&ctx, "completing the project save", save_finished);
         assert!(app.store.docs()[0].book.dirty(&app.store.active.params));
         let saved = Project::open(&path, None).unwrap();
         assert!(saved.session.params.invert);
-        assert!(saved.session.snapshots[0].params.invert);
+        assert!(saved.session.variations[0].params.invert);
         app.save_project(SaveMode::Current);
-        wait(&mut app);
+        app.wait_for(&ctx, "completing the project save", save_finished);
         assert!(!app.store.docs()[0].book.dirty(&app.store.active.params));
         std::fs::write(&path, b"newer external edits").unwrap();
         app.store.active.params.invert = true;
         app.save_project(SaveMode::Current);
-        wait(&mut app);
+        app.wait_for(&ctx, "completing the project save", save_finished);
         assert!(app.status.contains("Save As"), "{}", app.status);
         assert!(app.store.docs()[0].book.dirty(&app.store.active.params));
         assert_eq!(std::fs::read(&path).unwrap(), b"newer external edits");
@@ -932,15 +973,16 @@ mod tests {
         app.request_close(&ctx);
         assert!(!app.studio.closing);
         app.exporting = false;
-        let key = app.store.docs()[0].book.shots[0].key;
-        app.snapshot_action(key, ShotAction::Restore);
+        let key = app.store.docs()[0].book.variations[0].key;
+        let copy = app.store.docs()[0].book.variations[0].data.clone();
+        app.apply_look(copy.params.clone());
         assert!(app.store.active.params.invert);
-        app.snapshot_action(key, ShotAction::Duplicate);
-        assert_eq!(app.store.docs()[0].book.shots.len(), 2);
-        app.snapshot_action(key, ShotAction::Compare);
+        app.add_variation(&copy.name, copy.params);
+        assert_eq!(app.store.docs()[0].book.variations.len(), 2);
+        app.compare_variation(key);
         assert_eq!(app.store.docs()[0].book.compare, Some(key));
-        app.snapshot_action(key, ShotAction::Delete);
-        assert_eq!(app.store.docs()[0].book.shots.len(), 1);
+        app.delete_variation(key);
+        assert_eq!(app.store.docs()[0].book.variations.len(), 1);
         assert!(app.store.docs()[0].book.compare.is_none());
         #[cfg(target_os = "macos")]
         {
@@ -957,9 +999,9 @@ mod tests {
             app.menu_command(&ctx, "invert");
             assert!(!app.store.active.params.invert);
             app.menu_command(&ctx, "capture");
-            assert_eq!(app.store.docs()[0].book.shots.len(), 2);
-            app.menu_command(&ctx, "shots");
-            assert!(!app.studio.show);
+            assert_eq!(app.store.docs()[0].book.variations.len(), 2);
+            app.menu_command(&ctx, "library");
+            assert!(app.workspace.styles.take().is_some());
             app.menu_command(&ctx, "export");
             assert!(app.export_open);
         }

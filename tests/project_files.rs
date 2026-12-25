@@ -1,13 +1,13 @@
 use halfgrain::{
     engine::RenderRequest,
     files,
-    params::{Algorithm, Output},
-    project::{Project, Revision},
+    params::{Algorithm, Output, ScreenMap},
+    project::{PatternSettings, Project, Revision, Variation},
 };
 use std::{fs, path::Path};
 
-const EMBEDDED: &str = "tests/fixtures/v1-embedded.halfgrain";
-const LINKED: &str = "tests/fixtures/v1-linked.halfgrain";
+const EMBEDDED: &str = "tests/fixtures/v2-embedded.halfgrain";
+const LINKED: &str = "tests/fixtures/v2-linked.halfgrain";
 
 fn sandbox(name: &str, test: impl FnOnce(&Path)) {
     let dir = std::env::temp_dir().join(format!("halfgrain-{name}-{}", std::process::id()));
@@ -17,8 +17,8 @@ fn sandbox(name: &str, test: impl FnOnce(&Path)) {
 }
 
 #[test]
-fn version_one_preserves_treatments_and_pixels() {
-    sandbox("compat", |dir| {
+fn linked_and_embedded_projects_preserve_treatments_and_pixels() {
+    sandbox("projects", |dir| {
         let original = Project::open(Path::new(EMBEDDED), None).unwrap();
         let media = dir.join("moved.png");
         fs::write(&media, &original.source.bytes).unwrap();
@@ -28,18 +28,18 @@ fn version_one_preserves_treatments_and_pixels() {
         assert_eq!(linked.source.bytes, original.source.bytes);
         let s = &original.session;
         assert_eq!(original.source.name, "Étude.png");
-        assert_eq!(s.snapshots[0].name, "Genève");
+        assert_eq!(s.variations[0].name, "Genève");
         assert_eq!(s.params.effects[0].id, 7);
         assert_eq!(s.params.palette.as_ref().unwrap().len(), 3);
         let mut restored = s.params.clone();
         s.patterns[&Algorithm::ThresholdMap].restore(&mut restored);
-        assert_eq!(restored.screen, s.snapshots[0].params.screen);
+        assert_eq!(restored.screen, s.variations[0].params.screen);
         assert!(restored.screen.is_some());
         let picture = files::open_bytes(&original.source.bytes).unwrap();
         for (params, expected) in [
-            (&s.params, 168795658),
-            (&s.snapshots[0].params, 3614963445),
-            (&s.timeline.sample(&s.params, 5), 1814870240),
+            (&s.params, 1_929_952_824),
+            (&s.variations[0].params, 3_614_963_445),
+            (&s.timeline.sample(&s.params, 5), 638_799_415),
         ] {
             let frame = RenderRequest::production(&picture.source, params, Output::Source)
                 .render()
@@ -58,6 +58,53 @@ fn version_one_preserves_treatments_and_pixels() {
             assert_eq!(reopened.source.bytes, original.source.bytes);
             assert_eq!(reopened.source.path, project.source.path);
         }
+    });
+}
+
+#[test]
+fn full_size_custom_screen_variations_and_transition_keys_survive_save() {
+    sandbox("screen-variations", |dir| {
+        let screen = dir.join("screen.png");
+        image::GrayImage::from_fn(256, 256, |x, y| image::Luma([(x + 3 * y) as u8]))
+            .save(&screen)
+            .unwrap();
+        let mut project = Project {
+            source: Project::open(Path::new(EMBEDDED), None).unwrap().source,
+            session: Default::default(),
+        };
+        let s = &mut project.session;
+        s.params.algorithm = Algorithm::ThresholdMap;
+        s.params.screen = Some(ScreenMap::read(&screen).unwrap());
+        for pixel in 2..=8 {
+            s.params.pixel = f64::from(pixel);
+            s.variations.push(Variation {
+                name: format!("Screen {pixel}"),
+                created: 0,
+                params: s.params.clone(),
+            });
+        }
+        s.patterns
+            .insert(s.params.algorithm, PatternSettings::capture(&s.params));
+        s.timeline.frames = 72;
+        for (frame, look) in [0, 12, 24, 36, 47, 59, 71].into_iter().zip(&s.variations) {
+            s.timeline.transitions.keys.insert(frame, look.clone());
+        }
+        s.variations[0].name = "Renamed after adding keys".into();
+
+        let path = dir.join("screens.halfgrain");
+        project.save(&path, false, false).unwrap();
+        let reopened = Project::open(&path, None).unwrap();
+        assert_eq!(reopened.session, project.session);
+
+        let before = fs::read(&path).unwrap();
+        let s = &mut project.session;
+        for frame in 0..s.timeline.frames {
+            let look = &s.variations[frame % s.variations.len()];
+            s.timeline.transitions.keys.insert(frame, look.clone());
+        }
+        let error = project.save(&path, false, true).unwrap_err();
+        assert!(error.to_string().contains("exceed 16 MB"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
     });
 }
 

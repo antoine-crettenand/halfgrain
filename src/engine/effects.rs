@@ -43,10 +43,6 @@ pub enum EffectKind {
     Phosphor,
     Erosion,
     Separation,
-    Blur,
-    Sharpen,
-    Median,
-    Noise,
     Sort,
     Slices,
     Split,
@@ -104,17 +100,13 @@ impl Field {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 14] = [
+    pub const ALL: [EffectKind; 10] = [
         EffectKind::Glow,
         EffectKind::Chromatic,
         EffectKind::Crt,
         EffectKind::Phosphor,
         EffectKind::Erosion,
         EffectKind::Separation,
-        EffectKind::Blur,
-        EffectKind::Sharpen,
-        EffectKind::Median,
-        EffectKind::Noise,
         EffectKind::Sort,
         EffectKind::Slices,
         EffectKind::Split,
@@ -129,10 +121,6 @@ impl EffectKind {
             Self::Phosphor => "Phosphor",
             Self::Erosion => "Pixel erosion",
             Self::Separation => "Ink separation",
-            Self::Blur => "Blur",
-            Self::Sharpen => "Sharpen",
-            Self::Median => "Median",
-            Self::Noise => "Gaussian noise",
             Self::Sort => "Pixel sort",
             Self::Slices => "Slice shift",
             Self::Split => "Channel shift",
@@ -147,13 +135,12 @@ impl EffectKind {
     pub fn has_seed(self) -> bool {
         matches!(
             self,
-            Self::Slices | Self::Split | Self::Blocks | Self::Noise | Self::Erosion
+            Self::Slices | Self::Split | Self::Blocks | Self::Erosion
         )
     }
 
     pub fn is_advanced(self, field: Field) -> bool {
         match self {
-            Self::Sharpen => field != Field::Amount,
             Self::Sort => field != Field::Size,
             _ => matches!(field, Field::Spread | Field::Angle),
         }
@@ -176,16 +163,6 @@ impl EffectKind {
             Self::Erosion => "Wear away isolated ink pixels first, leaving dense areas intact",
             Self::Separation => {
                 "Move a single ink by whole cells. The selected slot follows palette changes"
-            }
-            Self::Blur => {
-                "Softens the picture. Before dithering it calms detail; after it melts the dots"
-            }
-            Self::Median => {
-                "Remove isolated specks while keeping edges sharp. Try it before dithering"
-            }
-            Self::Noise => "Add fine monochrome grain. The pattern stays fixed across frames",
-            Self::Sharpen => {
-                "Crisper edges. Before dithering it sets how much detail the dots keep"
             }
             Self::Sort => {
                 "Runs of pixels within a tone range are sorted from dark to light. Keeps the inks"
@@ -306,58 +283,6 @@ impl EffectKind {
                 None,
                 control("Angle", 0., 360., 0., "°", "Direction of the ink offset"),
             ],
-            Self::Blur => [
-                control(
-                    "Strength",
-                    0.,
-                    100.,
-                    100.,
-                    "%",
-                    "Mix with the sharp picture",
-                ),
-                control("Radius", 0.25, 40., 2., "", "How far it smears"),
-                None,
-                None,
-            ],
-            Self::Median => [
-                control(
-                    "Strength",
-                    0.,
-                    100.,
-                    100.,
-                    "%",
-                    "Blend in the median of a 3 × 3 neighbourhood",
-                ),
-                None,
-                None,
-                None,
-            ],
-            Self::Noise => [
-                control(
-                    "Strength",
-                    0.,
-                    100.,
-                    5.,
-                    "%",
-                    "Standard deviation as a percentage of the full tonal range",
-                ),
-                None,
-                None,
-                None,
-            ],
-            Self::Sharpen => [
-                control("Strength", 0., 300., 80., "%", "How much edges are lifted"),
-                control("Radius", 0.25, 20., 1., "", "Size of the detail it lifts"),
-                control(
-                    "Threshold",
-                    0.,
-                    100.,
-                    0.,
-                    "%",
-                    "Ignore small differences to avoid sharpening noise",
-                ),
-                None,
-            ],
             Self::Sort => [
                 control(
                     "Range",
@@ -455,8 +380,6 @@ pub struct Effect {
     pub vertical: bool,
     pub seed: u32,
     pub ink: usize,
-    #[serde(default)]
-    pub grid_aligned: bool,
     pub id: u32,
 }
 
@@ -481,7 +404,6 @@ impl Effect {
             vertical: false,
             seed: 1,
             ink: 0,
-            grid_aligned: true,
             id: 0,
         }
     }
@@ -504,26 +426,6 @@ impl Effect {
         }
     }
 
-    pub fn controls(&self) -> [Option<Control>; 4] {
-        let mut controls = self.kind.controls();
-        if !self.grid_aligned
-            && let Some(c) = controls[1].as_mut()
-            && c.suffix == " px"
-        {
-            c.suffix = "";
-            c.hint = "Original project sizing. Add this effect again for grid pixels.";
-        }
-        if !self.grid_aligned
-            && matches!(
-                self.kind,
-                EffectKind::Crt | EffectKind::Slices | EffectKind::Split
-            )
-        {
-            controls[1].as_mut().unwrap().min = 0.5;
-        }
-        controls
-    }
-
     pub fn advanced_state(&self, fields: &[Option<Control>; 4]) -> Option<bool> {
         let mut available = self.kind.has_direction() || self.kind.has_seed();
         let mut modified = self.vertical
@@ -542,7 +444,7 @@ impl Effect {
 
     pub(crate) fn sanitise(&mut self) {
         self.before &= !self.kind.after_only();
-        for (f, c) in Field::ALL.into_iter().zip(self.controls()) {
+        for (f, c) in Field::ALL.into_iter().zip(self.kind.controls()) {
             let v = self.get_mut(f);
             *v = match c {
                 Some(c) if v.is_finite() => v.clamp(c.min, c.max),
@@ -567,13 +469,15 @@ pub(super) struct Layer<'a> {
     pub(super) planes: Vec<&'a mut [f32]>,
 }
 
-pub(super) fn apply(effects: &[Effect], before: bool, layer: &mut Layer) {
-    let long = layer.w.max(layer.h) as f64;
-    let scale = long / BASE_SIDE as f64;
-    for e in effects.iter().filter(|e| e.before == before && e.active()) {
-        let mut e = *e;
-        e.sanitise();
-        run(&e, scale, (1, 1), layer);
+pub(super) fn apply_before(p: &Adjustments, layer: &mut Layer) {
+    if p.median > 0. {
+        median(layer, (p.median / 100.) as f32);
+    }
+    if p.gaussian > 0. {
+        gaussian_noise(layer, p.gaussian / 100., p.grain_seed as u32);
+    }
+    for effect in p.effects.iter().filter(|e| e.active()) {
+        run(effect, (1, 1), layer);
     }
 }
 
@@ -601,14 +505,13 @@ pub(super) fn apply_packed(
             h,
             planes: vec![r, g, b, a],
         };
-        let scale = w.max(h) as f64 / BASE_SIDE as f64;
         for e in effects.iter().filter(|e| !e.before && e.active()) {
             match e.kind {
                 EffectKind::Erosion | EffectKind::Separation => {
                     grid::ink(e, &mut layer, pitch, p, frame.palette.as_deref())
                 }
                 EffectKind::Phosphor => grid::phosphor(e, &mut layer, memory.as_deref_mut()),
-                _ => run(e, scale, pitch, &mut layer),
+                _ => run(e, pitch, &mut layer),
             }
         }
     }
@@ -624,62 +527,9 @@ pub(super) fn apply_packed(
     });
 }
 
-fn run(e: &Effect, scale: f64, pitch: (usize, usize), l: &mut Layer) {
-    let pitch = if e.grid_aligned { pitch } else { (1, 1) };
+fn run(e: &Effect, pitch: (usize, usize), l: &mut Layer) {
     let amount = e.amount / 100.;
-    let px = |v: f64, min: f64| (v * scale).max(min);
     match e.kind {
-        EffectKind::Median => median(l, amount as f32),
-        EffectKind::Noise => {
-            let [r, g, b, ..] = &mut l.planes[..] else {
-                unreachable!()
-            };
-            r.par_iter_mut()
-                .zip(g.par_iter_mut())
-                .zip(b.par_iter_mut())
-                .enumerate()
-                .for_each(|(i, ((r, g), b))| {
-                    let (x, y) = (i % l.w, i / l.w);
-                    let radius = (-2. * (1. - rnd(e.seed, x, y)).ln()).sqrt();
-                    let angle = std::f64::consts::TAU * rnd(e.seed ^ 0xa511e9b3, x, y);
-                    let delta = (radius * angle.cos() * amount * 255.) as f32;
-                    for v in [r, g, b] {
-                        *v = (*v + delta).clamp(0., 255.);
-                    }
-                });
-        }
-        EffectKind::Blur | EffectKind::Sharpen => {
-            let r = px(e.size, 0.25);
-            let (rgb, other) = l.planes.split_at_mut(3);
-            let alpha = other
-                .first()
-                .map(|a| &a[..])
-                .filter(|a| a.iter().any(|v| *v != a[0]));
-            let weights = alpha.map(|a| blur_plane(a, l.w, l.h, r));
-            for plane in rgb {
-                let soft = match (alpha, &weights) {
-                    (Some(a), Some(weights)) => {
-                        let premultiplied: Vec<_> =
-                            plane.iter().zip(a).map(|(v, k)| v * k).collect();
-                        let mut blurred = blur_plane(&premultiplied, l.w, l.h, r);
-                        super::filters::unpremultiply(&mut blurred, weights);
-                        blurred
-                    }
-                    _ => blur_plane(plane, l.w, l.h, r),
-                };
-                if e.kind == EffectKind::Blur {
-                    mix(plane, &soft, amount as f32);
-                } else {
-                    let threshold = (e.spread * 255. / 100.) as f32;
-                    plane.par_iter_mut().zip(&soft).for_each(|(v, s)| {
-                        let detail = *v - s;
-                        if detail.abs() >= threshold {
-                            *v = (*v + detail * amount as f32).clamp(0., 255.);
-                        }
-                    });
-                }
-            }
-        }
         EffectKind::Glow => {
             let threshold = (e.spread / 100. * 255.) as f32;
             let span = (255. - threshold).max(1.);
@@ -699,7 +549,8 @@ fn run(e: &Effect, scale: f64, pitch: (usize, usize), l: &mut Layer) {
                     ((y - threshold) / span).clamp(0., 1.) * opacity
                 })
                 .collect();
-            let r = px(e.size, 0.5);
+            let scale = w.max(h) as f64 / BASE_SIDE as f64;
+            let r = (e.size * scale).max(0.5);
             let k = (amount * 1.6) as f32;
             for plane in l.planes.iter_mut().take(3) {
                 let lit: Vec<f32> = plane.iter().zip(&light).map(|(v, m)| v * m).collect();
@@ -711,21 +562,14 @@ fn run(e: &Effect, scale: f64, pitch: (usize, usize), l: &mut Layer) {
             }
         }
         EffectKind::Chromatic => {
-            let d = if e.grid_aligned {
-                e.size.round().max(1.)
-            } else {
-                e.size * scale
-            };
             if e.size == 0. {
                 return;
             }
+            let d = e.size.round().max(1.);
             let (dx, dy) = (
                 (e.angle.to_radians().cos() * d).round() as isize * pitch.0 as isize,
                 (e.angle.to_radians().sin() * d).round() as isize * pitch.1 as isize,
             );
-            if (dx, dy) == (0, 0) {
-                return;
-            }
             for (c, sign) in [(0, -1), (2, 1)] {
                 let shifted = shift(l.planes[c], l.w, l.h, sign * dx, sign * dy);
                 mix(l.planes[c], &shifted, amount as f32);
@@ -738,19 +582,9 @@ fn run(e: &Effect, scale: f64, pitch: (usize, usize), l: &mut Layer) {
             let w = l.w;
             for plane in l.planes.iter_mut().take(3) {
                 plane.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-                    let (hard, wave) = if e.grid_aligned {
-                        let phase = ((y / pitch.1) % period) as f32 / period as f32;
-                        (
-                            if phase == 0. { 1. } else { 0. },
-                            0.5 + 0.375 * (phase * std::f32::consts::TAU).cos(),
-                        )
-                    } else {
-                        let phase = ((y as f64 + 0.5) / px(e.size * 2., 2.)).fract() as f32;
-                        (
-                            if phase >= 0.5 { 1. } else { 0. },
-                            0.5 - 0.5 * (phase * std::f32::consts::TAU).cos(),
-                        )
-                    };
+                    let phase = ((y / pitch.1) % period) as f32 / period as f32;
+                    let hard = if phase == 0. { 1. } else { 0. };
+                    let wave = 0.5 + 0.375 * (phase * std::f32::consts::TAU).cos();
                     let k = 1. - dark * (hard + (wave - hard) * soft);
                     for v in row {
                         *v *= k;
@@ -762,9 +596,28 @@ fn run(e: &Effect, scale: f64, pitch: (usize, usize), l: &mut Layer) {
             unreachable!("post effects")
         }
         EffectKind::Sort => sort(e, l, pitch),
-        EffectKind::Slices | EffectKind::Split => slices(e, pitch, scale, l),
-        EffectKind::Blocks => blocks(e, pitch, scale, l),
+        EffectKind::Slices | EffectKind::Split => slices(e, pitch, l),
+        EffectKind::Blocks => blocks(e, pitch, l),
     }
+}
+
+fn gaussian_noise(l: &mut Layer, strength: f64, seed: u32) {
+    let [r, g, b, ..] = &mut l.planes[..] else {
+        unreachable!("image filters require RGB channels")
+    };
+    r.par_iter_mut()
+        .zip(g.par_iter_mut())
+        .zip(b.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, ((r, g), b))| {
+            let (x, y) = (i % l.w, i / l.w);
+            let radius = (-2. * (1. - rnd(seed, x, y)).ln()).sqrt();
+            let angle = std::f64::consts::TAU * rnd(seed ^ 0xa511e9b3, x, y);
+            let delta = (radius * angle.cos() * strength * 255.) as f32;
+            for v in [r, g, b] {
+                *v = (*v + delta).clamp(0., 255.);
+            }
+        });
 }
 
 fn median(l: &mut Layer, strength: f32) {
@@ -927,7 +780,7 @@ fn sort(e: &Effect, l: &mut Layer, pitch: (usize, usize)) {
     permute(l, &from);
 }
 
-fn slices(e: &Effect, pitch: (usize, usize), scale: f64, l: &mut Layer) {
+fn slices(e: &Effect, pitch: (usize, usize), l: &mut Layer) {
     let split = e.kind == EffectKind::Split;
     let (lines, length) = if e.vertical { (l.w, l.h) } else { (l.h, l.w) };
     let (unit, cross) = if e.vertical {
@@ -935,18 +788,13 @@ fn slices(e: &Effect, pitch: (usize, usize), scale: f64, l: &mut Layer) {
     } else {
         pitch
     };
-    let band = if e.grid_aligned {
-        e.size
-    } else {
-        (e.size * scale).max(1.)
-    };
     let reach = e.amount / 100. * length as f64 / unit as f64;
     let chance = e.spread / 100.;
     let mut column = Vec::new();
     let mut n = 0;
     let mut b = 0;
     while n < lines {
-        let height = ((band * (0.4 + 1.2 * rnd(e.seed, b, 1))).round() as usize).max(1) * cross;
+        let height = ((e.size * (0.4 + 1.2 * rnd(e.seed, b, 1))).round() as usize).max(1) * cross;
         if rnd(e.seed, b, 2) < chance {
             let offset = ((rnd(e.seed, b, 3) * 2. - 1.) * reach).round() as isize * unit as isize;
             let shift = offset.rem_euclid(length as isize) as usize;
@@ -974,12 +822,8 @@ fn slices(e: &Effect, pitch: (usize, usize), scale: f64, l: &mut Layer) {
     }
 }
 
-fn blocks(e: &Effect, pitch: (usize, usize), scale: f64, l: &mut Layer) {
-    let size = if e.grid_aligned {
-        e.size.round() as usize
-    } else {
-        ((e.size * scale).round() as usize).max(2)
-    };
+fn blocks(e: &Effect, pitch: (usize, usize), l: &mut Layer) {
+    let size = e.size.round() as usize;
     let (bw, bh) = (size * pitch.0, size * pitch.1);
     let (w, h) = (l.w, l.h);
     for by in 0..h.div_ceil(bh) {
@@ -993,25 +837,6 @@ fn blocks(e: &Effect, pitch: (usize, usize), scale: f64, l: &mut Layer) {
             }
             let (x0, y0) = (bx * bw, by * bh);
             let (x1, y1) = ((x0 + bw).min(w), (y0 + bh).min(h));
-            if !repeat && !e.grid_aligned {
-                let (rgb, alpha) = l.planes.split_at_mut(3);
-                for plane in rgb {
-                    let (mut sum, mut weight) = (0f32, 0f32);
-                    for y in y0..y1 {
-                        let start = y * w + x0;
-                        for (i, &v) in plane[start..y * w + x1].iter().enumerate() {
-                            let a = alpha.first().map_or(1., |v| v[start + i]);
-                            sum += v * a;
-                            weight += a;
-                        }
-                    }
-                    let mean = if weight > 0. { sum / weight } else { 0. };
-                    for y in y0..y1 {
-                        plane[y * w + x0..y * w + x1].fill(mean);
-                    }
-                }
-                continue;
-            }
             let sample = ((y0 + y1) / 2) * w + (x0 + x1) / 2;
             let offset = if bx > 0 { bw } else { bh * w };
             for plane in &mut l.planes {
@@ -1033,51 +858,51 @@ fn blocks(e: &Effect, pitch: (usize, usize), scale: f64, l: &mut Layer) {
 mod tests {
     use super::*;
 
-    fn render(effect: Effect, w: usize, src: &[f32], alpha: &mut [f32]) -> [Vec<f32>; 3] {
-        let mut rgb = [src.to_vec(), src.to_vec(), src.to_vec()];
-        let [r, g, b] = &mut rgb;
-        run(
-            &effect,
-            1.,
-            (1, 1),
-            &mut Layer {
-                w,
-                h: src.len() / w,
-                planes: vec![r, g, b, alpha],
-            },
-        );
-        rgb
+    fn filter(params: &Params, w: usize, src: &[u8], alpha: &[u8]) -> Adjusted {
+        let bytes: Vec<_> = src
+            .iter()
+            .zip(alpha)
+            .flat_map(|(&v, &a)| [v, v, v, a])
+            .collect();
+        let h = src.len() / w;
+        adjust(&Source::new(w, h, w, h, &bytes), &params.adjustments())
     }
 
     #[test]
     fn median_removes_isolated_specks_and_ignores_transparent_neighbours() {
-        let mut src = [40.; 25];
+        let mut src = [40; 25];
         for row in src.chunks_mut(5) {
-            row[3..].fill(210.);
+            row[3..].fill(210);
         }
-        let clean = src;
-        src[11] = 255.;
-        let mut alpha = [255.; 25];
-        let effect = Effect::new(EffectKind::Median);
-        assert_eq!(render(effect, 5, &src, &mut alpha)[0], clean);
-        alpha.fill(0.);
-        alpha[11] = 128.;
-        let original = alpha;
-        assert_eq!(render(effect, 5, &src, &mut alpha)[0][11], 255.);
-        assert_eq!(alpha, original);
+        let clean = src.map(f32::from);
+        src[11] = 255;
+        let mut alpha = [255; 25];
+        let params = Params {
+            median: 100.,
+            ..Default::default()
+        };
+        assert_eq!(filter(&params, 5, &src, &alpha).rgb[0], clean);
+        alpha.fill(0);
+        alpha[11] = 128;
+        let filtered = filter(&params, 5, &src, &alpha);
+        assert_eq!(filtered.rgb[0][11], 255.);
+        assert_eq!(filtered.alpha.unwrap(), alpha.map(|a| f32::from(a) / 255.));
     }
 
     #[test]
     fn gaussian_grain_is_neutral_repeatable_and_seeded() {
-        let mut effect = Effect::new(EffectKind::Noise);
-        let src = vec![128.; 256 * 256];
-        let mut alpha = vec![255.; src.len()];
-        let [r, g, b] = render(effect, 256, &src, &mut alpha);
+        let mut params = Params {
+            gaussian: 5.,
+            ..Default::default()
+        };
+        let src = vec![128; 256 * 256];
+        let alpha = vec![255; src.len()];
+        let [r, g, b] = filter(&params, 256, &src, &alpha).rgb;
         assert_eq!(r, g);
         assert_eq!(r, b);
-        assert!(r == render(effect, 256, &src, &mut alpha)[0]);
-        effect.seed += 1;
-        assert!(r != render(effect, 256, &src, &mut alpha)[0]);
+        assert!(r == filter(&params, 256, &src, &alpha).rgb[0]);
+        params.grain_seed += 1;
+        assert!(r != filter(&params, 256, &src, &alpha).rgb[0]);
         let mean = r.iter().sum::<f32>() / r.len() as f32;
         let variance = r.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / r.len() as f32;
         assert!((mean - 128.).abs() < 0.3);
@@ -1086,12 +911,16 @@ mod tests {
 
     #[test]
     fn sharpen_threshold_protects_low_contrast_detail() {
-        let mut effect = Effect::new(EffectKind::Sharpen);
-        let src = [80., 82., 80., 80., 80., 180., 180.];
-        let mut alpha = [255.; 7];
-        assert!(render(effect, 7, &src, &mut alpha)[0][1] > 82.);
-        effect.spread = 5.;
-        let [r, _, _] = render(effect, 7, &src, &mut alpha);
+        let mut params = Params {
+            sharpen: 80.,
+            linear_filters: false,
+            ..Default::default()
+        };
+        let src = [80, 82, 80, 80, 80, 180, 180];
+        let alpha = [255; 7];
+        assert!(filter(&params, 7, &src, &alpha).rgb[0][1] > 82.);
+        params.sharpen_threshold = 5.;
+        let [r, _, _] = filter(&params, 7, &src, &alpha).rgb;
         assert_eq!(r[1], 82.);
         assert!(r[4] < 80. && r[5] > 180.);
     }
