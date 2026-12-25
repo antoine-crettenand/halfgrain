@@ -60,6 +60,7 @@ fn projects_round_trip_and_detect_mismatches() {
             bytes: original.to_vec().into(),
         },
         session: Session {
+            pattern_locks: [(PatternParameter::Angle, 23.), (PatternParameter::Size, 8.)].into(),
             patterns: [(
                 Algorithm::MatrixRain,
                 PatternSettings::capture(&Params {
@@ -490,4 +491,43 @@ fn blur_does_not_import_hidden_colour() {
         assert_eq!(f.px[0], 0);
         assert_eq!(f.px[1], u32::MAX);
     }
+}
+
+#[test]
+fn animation_publication_preserves_a_destination_created_during_render() {
+    let dir = std::env::temp_dir().join(format!("hg-late-export-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let src = Source::new(8, 8, 8, 8, &[55, 55, 55, 255].repeat(64));
+    for format in [Format::Gif, Format::Webp, Format::Frames] {
+        let timeline = halfgrain::motion::Timeline {
+            format,
+            frames: 3,
+            ..Default::default()
+        };
+        let path = format.destination(&dir.join("output"));
+        let conflict = if format == Format::Frames {
+            path.join("000002.png")
+        } else {
+            path.clone()
+        };
+        let result = timeline.export_until(
+            &src,
+            &Params::default(),
+            &path,
+            |frame| {
+                if frame == 2 {
+                    fs::write(&conflict, b"other writer").unwrap();
+                }
+            },
+            || false,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&conflict).unwrap(), b"other writer");
+        fs::remove_file(conflict).unwrap();
+        if format == Format::Frames {
+            fs::remove_dir(path).unwrap();
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+    fs::remove_dir(dir).unwrap();
 }

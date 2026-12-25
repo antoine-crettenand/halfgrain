@@ -43,6 +43,7 @@ pub(super) enum Event {
         id: u64,
         error: String,
     },
+    StyleTile(Weak<()>, String, ColorImage),
     Tile {
         token: Weak<()>,
         id: u64,
@@ -92,8 +93,13 @@ fn decode(stream: &mut Option<Stream>, job: &mut PreviewJob) -> Result<Option<Vi
     });
     if !reuse {
         *stream = None;
-        let reader =
-            motion::VideoReader::open(&req.path, size, req.fps, req.frame, req.end - req.frame)?;
+        let reader = motion::VideoReader::open_preview(
+            &req.path,
+            size,
+            req.fps,
+            req.frame,
+            req.end - req.frame,
+        )?;
         *stream = Some(Stream {
             request: req.clone(),
             size,
@@ -133,6 +139,14 @@ fn probe(path: PathBuf, target: Option<u64>) -> Result<Event> {
     )))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct PlaybackFrame {
+    pub document: u64,
+    pub start: usize,
+    pub frame: usize,
+    pub smoothing: f64,
+}
+
 pub(super) struct PreviewJob {
     pub(super) adjusted: bool,
     pub(super) video: Option<VideoRequest>,
@@ -142,28 +156,36 @@ pub(super) struct PreviewJob {
     pub(super) params: Params,
     pub(super) image_drag: Option<Arc<Params>>,
     pub(super) quality: Quality,
-    pub(super) steady: Option<(usize, f64)>,
+    pub(super) steady: Option<PlaybackFrame>,
 }
 
 #[derive(Default)]
 struct Playback {
     memory: engine::Memory,
-    last: Option<(usize, Quality)>,
+    next: Option<(PlaybackFrame, Quality)>,
 }
 
 impl Playback {
     fn follow(&mut self, job: &PreviewJob) -> Option<(f64, &mut engine::Memory)> {
-        let Some((frame, amount)) = job.steady.filter(|(_, a)| *a > 0.) else {
-            self.last = None;
+        let Some(current) = job
+            .steady
+            .filter(|f| f.smoothing > 0. || job.params.effects.iter().any(|e| e.persistent()))
+        else {
+            self.next = None;
             self.memory.clear();
             return None;
         };
-        let follows = frame > 0 && self.last == Some((frame - 1, job.quality));
-        if !follows {
+        if current.frame == current.start || self.next != Some((current, job.quality)) {
             self.memory.clear();
         }
-        self.last = Some((frame, job.quality));
-        Some((amount, &mut self.memory))
+        self.next = Some((
+            PlaybackFrame {
+                frame: current.frame + 1,
+                ..current
+            },
+            job.quality,
+        ));
+        Some((current.smoothing, &mut self.memory))
     }
 }
 
@@ -318,14 +340,15 @@ impl Worker {
                         .extension()
                         .is_some_and(|x| x.eq_ignore_ascii_case("halfgrain"))
                     {
-                        let (project, revision) =
-                            Project::open_with_revision(&path, relink.as_deref())?;
+                        let opened = Project::open_document(&path, relink.as_deref())?;
+                        let project = opened.project;
                         let picture = files::open_bytes(&project.source.bytes)?;
-                        return Ok(opened(
+                        let mut book = super::projects::Book::new(
                             project.source,
-                            picture,
-                            Some((path.clone(), project.session, revision)),
-                        ));
+                            Some((path.clone(), project.session, opened.revision)),
+                        );
+                        book.relinked = opened.relinked;
+                        return Ok(open_book(book, picture));
                     }
                     if path.extension().is_some_and(|ext| {
                         super::VIDEO_TYPES
@@ -336,14 +359,16 @@ impl Worker {
                     }
                     let bytes = std::fs::read(&path)?;
                     let picture = files::open_bytes(&bytes)?;
-                    Ok(opened(
-                        SourceFile {
-                            name: files::stem(&path),
-                            path: Some(path.clone()),
-                            bytes: bytes.into(),
-                        },
+                    Ok(open_book(
+                        super::projects::Book::new(
+                            SourceFile {
+                                name: files::stem(&path),
+                                path: Some(path.clone()),
+                                bytes: bytes.into(),
+                            },
+                            None,
+                        ),
                         picture,
-                        None,
                     ))
                 };
                 send(read().unwrap_or_else(|e| Event::Message(format!("{}: {e}", path.display()))));
@@ -373,19 +398,16 @@ impl Worker {
                 let clip = timeline.clip.as_ref().unwrap();
                 let bytes = motion::poster(clip, false)?;
                 let picture = files::open_bytes(&bytes)?;
-                let mut event = opened(
+                let mut book = super::projects::Book::new(
                     SourceFile {
                         name: files::stem(&clip.path),
                         path: None,
                         bytes: bytes.into(),
                     },
-                    picture,
                     None,
                 );
-                if let Event::Opened(OpenedDocument { book, .. }) = &mut event {
-                    book.timeline = timeline;
-                }
-                Ok(event)
+                book.timeline = timeline;
+                Ok(open_book(book, picture))
             };
             send(read().unwrap_or_else(|e| Event::Message(e.to_string())));
         });
@@ -393,14 +415,16 @@ impl Worker {
     pub(super) fn open_bytes(&self, name: String, bytes: Arc<[u8]>) {
         self.spawn(move |send| {
             send(match files::open_bytes(&bytes) {
-                Ok(p) => opened(
-                    SourceFile {
-                        name,
-                        path: None,
-                        bytes,
-                    },
+                Ok(p) => open_book(
+                    super::projects::Book::new(
+                        SourceFile {
+                            name,
+                            path: None,
+                            bytes,
+                        },
+                        None,
+                    ),
                     p,
-                    None,
                 ),
                 Err(e) => Event::Message(format!("Could not open {name}: {e}")),
             })
@@ -435,13 +459,30 @@ impl Worker {
         })
     }
     pub(super) fn tiles(&self, id: u64, source: Arc<Source>, token: Weak<()>, jobs: Vec<Params>) {
+        let jobs = jobs.into_iter().map(|p| (p.algorithm, p)).collect();
+        self.render_tiles(source, token, jobs, move |token, algorithm, image| {
+            Event::Tile {
+                token,
+                id,
+                algorithm,
+                image,
+            }
+        });
+    }
+
+    pub(super) fn render_tiles<K: Send + 'static>(
+        &self,
+        source: Arc<Source>,
+        token: Weak<()>,
+        jobs: Vec<(K, Params)>,
+        event: impl Fn(Weak<()>, K, ColorImage) -> Event + Send + 'static,
+    ) {
         self.spawn(move |send| {
             let mut cache = RenderContext::default();
-            for p in jobs {
+            for (key, p) in jobs {
                 if token.strong_count() == 0 {
                     break;
                 }
-                let algorithm = p.algorithm;
                 let Ok(r) = cache.render(RenderRequest::preview(
                     &source,
                     &p,
@@ -450,12 +491,11 @@ impl Worker {
                 )) else {
                     continue;
                 };
-                send(Event::Tile {
-                    token: token.clone(),
-                    id,
-                    algorithm,
-                    image: to_image(&r.px, r.width, r.height),
-                });
+                send(event(
+                    token.clone(),
+                    key,
+                    to_image(&r.px, r.width, r.height),
+                ));
             }
         });
     }
@@ -524,14 +564,13 @@ impl Worker {
     }
 }
 
-fn opened(
-    file: SourceFile,
+fn open_book(
+    book: super::projects::Book,
     Picture {
         source,
         proxy,
         view,
     }: Picture,
-    project: Option<(PathBuf, Session, Revision)>,
 ) -> Event {
     const SIDE: u32 = 84;
     let (w, h) = view.dimensions();
@@ -541,8 +580,8 @@ fn opened(
     let small = image::imageops::resize(&square, SIDE, SIDE, image::imageops::FilterType::Triangle);
     let n = SIDE as usize;
     Event::Opened(OpenedDocument {
-        name: file.name.clone(),
-        book: Box::new(super::projects::Book::new(file, project)),
+        name: book.source.name.clone(),
+        book: Box::new(book),
         view: ColorImage::from_rgba_unmultiplied([w as usize, h as usize], view.as_raw()),
         icon: ColorImage::from_rgba_unmultiplied([n, n], small.as_raw()),
         thumb: Arc::new(Source::new(n, n, n, n, small.as_raw())),
@@ -554,6 +593,61 @@ fn opened(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phosphor_starts_clean_at_trim_and_persists_inside_the_range() {
+        use engine::effects::{Effect, EffectKind};
+        let timeline = motion::Timeline {
+            start_frame: 12,
+            ..Default::default()
+        };
+        let mut playback = Playback::default();
+        let mut show = |document, frame, level| {
+            let source = Arc::new(Source::new(
+                8,
+                8,
+                8,
+                8,
+                &[level, level, level, 255].repeat(64),
+            ));
+            let job = PreviewJob {
+                source: source.clone(),
+                proxy: source.clone(),
+                quality: Quality::Full,
+                steady: Some(PlaybackFrame {
+                    document,
+                    frame,
+                    start: timeline.start_frame,
+                    smoothing: 0.,
+                }),
+                adjusted: false,
+                video: None,
+                id: frame as u64,
+                image_drag: None,
+                params: Params {
+                    effects: vec![Effect {
+                        angle: 50.,
+                        ..Effect::new(EffectKind::Phosphor)
+                    }],
+                    ..Default::default()
+                },
+            };
+            let (amount, memory) = playback.follow(&job).unwrap();
+            RenderRequest::preview(&source, &job.params, job.quality, 512)
+                .temporal(amount, memory)
+                .render()
+                .unwrap()
+                .px[9]
+                & 255
+        };
+        let first = timeline.start_frame;
+        assert_eq!(show(1, first, 0), 0);
+        assert_eq!(show(1, first - 1, 255), 255);
+        assert_eq!(show(1, first, 0), 0);
+        assert_eq!(show(1, first + 1, 255), 255);
+        assert_eq!(show(1, first + 2, 0), 128);
+        assert_eq!(show(2, first + 3, 0), 0);
+    }
 
     #[test]
     fn worker_exports_the_batch_and_returns_the_requested_sequence_inks() {

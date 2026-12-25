@@ -10,7 +10,7 @@ pub(super) fn animate(
     extracted: Option<&Vec<Swatch>>,
     status: &mut String,
 ) {
-    ui.menu_button("Animate", |ui| {
+    ui.menu_button((Icon::Animate.atom(), "Animate"), |ui| {
         ui.set_max_height(420.);
         egui::ScrollArea::vertical().show(ui, |ui| {
             let mut choices: Vec<Property> = Property::BASIC.to_vec();
@@ -92,7 +92,10 @@ pub(super) fn keys(
         return;
     }
     if ui
-        .add_enabled(!player.preview, egui::Button::new("Set key"))
+        .add_enabled(
+            !player.preview,
+            egui::Button::new((Icon::SetKey.atom(), "Set key")),
+        )
         .on_hover_text("Record every animated setting at this frame")
         .on_disabled_hover_text("Choose Edit live, change the settings, then set a key")
         .clicked()
@@ -105,7 +108,10 @@ pub(super) fn keys(
         .any(|t| t.keys.contains_key(&player.frame))
         || timeline.palette.keys.contains_key(&player.frame);
     if ui
-        .add_enabled(here, egui::Button::new("Remove key"))
+        .add_enabled(
+            here,
+            egui::Button::new((Icon::RemoveKey.atom(), "Remove key")),
+        )
         .on_hover_text("Remove the keys at this frame")
         .clicked()
     {
@@ -151,25 +157,26 @@ fn track_row(
     index: Option<usize>,
     params: &Params,
 ) -> bool {
-    let numeric = index.map(|i| &timeline.tracks[i]);
     let palette = &timeline.palette;
-    let (label, mut ease, mut repeat, remove_hint, hint) = match numeric {
+    let (label, mut ease, mut repeat, remove_hint, hint) = match index.map(|i| &timeline.tracks[i])
+    {
         Some(t) => (
             t.property.label(params),
             t.ease,
             t.repeat,
             "Remove this track",
-            "Click a key to go to it",
+            "Click to seek · Drag a key to move it",
         ),
         None => (
             "Palette".into(),
             palette.ease,
             palette.repeat,
             "Stop animating the palette",
-            "Click a key to go to it. Set key records the current inks.",
+            "Click to seek · Drag a key to move it. Set key records the current inks.",
         ),
     };
-    let previous = (ease, repeat);
+    let mut recolour = palette.recolour;
+    let previous = (ease, repeat, recolour);
     let remove = ui
         .horizontal(|ui| {
             let button = ui
@@ -180,25 +187,41 @@ fn track_row(
                         .truncate()
                         .frame_when_inactive(false),
                 )
-                .on_hover_text(format!("{label} · {} · {}", ease.label(), repeat.label()));
+                .on_hover_text(format!(
+                    "{label} · {} · {}",
+                    ease.label(),
+                    if timeline.looping() { "Seamless loop" } else { repeat.label() }
+                ));
             let remove = popup(&button, 242., |ui| {
                 ui.strong(&label);
                 ui.separator();
+                if index.is_none() {
+                    ui.weak("Palette mode");
+                    segments(ui, &mut recolour, &[(false, "Recalculate"), (true, "Recolour")]);
+                    if recolour {
+                        ui.weak("Colours follow the first key’s ink order. Missing inks keep their original colour.");
+                    }
+                    ui.separator();
+                }
                 ui.weak("Interpolation");
                 for e in Ease::ALL {
                     ui.selectable_value(&mut ease, e, e.label());
                 }
                 ui.add_space(3.);
-                ui.weak("Repeat");
-                segments(
-                    ui,
-                    &mut repeat,
-                    &[
-                        (Repeat::Once, "Once"),
-                        (Repeat::Loop, "Loop"),
-                        (Repeat::PingPong, "Ping-pong"),
-                    ],
-                );
+                if timeline.looping() {
+                    ui.weak("Seamless loop controls repeat.");
+                } else {
+                    ui.weak("Repeat");
+                    segments(
+                        ui,
+                        &mut repeat,
+                        &[
+                            (Repeat::Once, "Once"),
+                            (Repeat::Loop, "Loop"),
+                            (Repeat::PingPong, "Ping-pong"),
+                        ],
+                    );
+                }
                 ui.separator();
                 if ui.button(remove_hint).clicked() {
                     ui.close();
@@ -207,17 +230,17 @@ fn track_row(
                 false
             })
             .unwrap_or(false);
-            key_strip(ui, player, range, timeline, numeric, hint);
+            key_strip(ui, player, range, timeline, index, hint);
             remove
         })
         .inner;
-    if (ease, repeat) != previous {
+    if (ease, repeat, recolour) != previous {
         let t = timeline.to_mut();
         if let Some(i) = index {
             let track = &mut t.tracks[i];
             (track.ease, track.repeat) = (ease, repeat);
         } else {
-            (t.palette.ease, t.palette.repeat) = (ease, repeat);
+            (t.palette.ease, t.palette.repeat, t.palette.recolour) = (ease, repeat, recolour);
         }
     }
     remove
@@ -227,51 +250,48 @@ fn key_strip(
     ui: &mut Ui,
     player: &mut Player,
     range: egui::emath::Rangef,
-    timeline: &Timeline,
-    numeric: Option<&Track>,
+    timeline: &mut Cow<'_, Timeline>,
+    index: Option<usize>,
     hint: &str,
 ) {
-    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::click());
+    let (row, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::click_and_drag());
     let painter = ui.painter();
     let y = row.center().y;
+    let strip = drag::Strip {
+        range,
+        last: timeline.frames - 1,
+        y,
+        lane: index.map_or(drag::Lane::Palette, drag::Lane::Number),
+    };
+    let hit = match index {
+        Some(i) => strip.hit(&response, timeline.tracks[i].keys.keys().copied()),
+        None => strip.hit(&response, timeline.palette.keys.keys().copied()),
+    };
+    let moving = strip.interact(ui, &response, hit, player, timeline);
     painter.line_segment(
         [pos2(range.min, y), pos2(range.max, y)],
         ui.visuals().widgets.noninteractive.bg_stroke,
     );
-    let at = |f: usize| egui::lerp(range, f as f32 / (timeline.frames - 1) as f32);
     painter.vline(
-        at(player.frame),
+        strip.x(player.frame),
         row.y_range(),
         Stroke::new(1., ui.visuals().selection.bg_fill),
     );
-    let mut closest = None;
-    let mut distance = 8.;
-    let pointer = response
-        .interact_pointer_pos()
-        .filter(|_| response.clicked());
-    let mut mark = |f: usize, inks: Option<&[Swatch]>| {
-        if let Some(pos) = pointer {
-            let delta = (at(f) - pos.x).abs();
-            if delta < distance {
-                closest = Some(f);
-                distance = delta;
-            }
-        }
-        paint_key(ui, pos2(at(f), y), inks, f == player.frame);
+    let mark = |f: usize, inks: Option<&[Swatch]>| {
+        let target = moving
+            .filter(|&(from, _)| from == f)
+            .map_or(f, |(_, to)| to);
+        paint_key(ui, pos2(strip.x(target), y), inks, f == player.frame);
     };
-    if let Some(track) = numeric {
-        for &f in track.keys.keys() {
+    if let Some(i) = index {
+        for &f in timeline.tracks[i].keys.keys() {
             mark(f, None);
         }
     } else {
         for (&f, inks) in &timeline.palette.keys {
             mark(f, Some(inks));
         }
-    }
-    if let Some(pos) = pointer {
-        let frame =
-            egui::remap_clamp(pos.x, range, 0.0..=(timeline.frames - 1) as f32).round() as usize;
-        player.seek(closest.unwrap_or(frame));
     }
     response.on_hover_text(hint);
 }
@@ -292,8 +312,8 @@ fn paint_key(ui: &Ui, center: Pos2, inks: Option<&[Swatch]>, selected: bool) {
         if selected {
             ui.painter().rect_stroke(
                 egui::Rect::from_center_size(center, vec2(10., 14.)),
-                1.,
-                egui::Stroke::new(1.5, ui.visuals().selection.bg_fill),
+                design::ARTWORK,
+                design::accent(ui.visuals()),
                 egui::StrokeKind::Outside,
             );
         }

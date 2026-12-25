@@ -50,6 +50,25 @@ impl MotionKind {
             Self::Beam => "A bright scan line sweeps down, like a tube screen refreshing",
         }
     }
+    pub fn preview(self, time: f64) -> [u8; 48 * 48] {
+        let t = Temporal {
+            kind: self,
+            scale: 34.,
+            amount: 40.,
+            ..Temporal::default()
+        };
+        let field = Wobble::field(t, time, 48, 48);
+        std::array::from_fn(|i| {
+            let (x, y) = (i % 48, i / 48);
+            let tone = 0.22 + x as f64 / 86. + field.at(x, y);
+            if tone > bayer8(x as i64, y as i64) {
+                219
+            } else {
+                35
+            }
+        })
+    }
+
     pub fn has_angle(self) -> bool {
         self == Self::Drift
     }
@@ -110,16 +129,20 @@ impl Wobble {
         if !t.active() || w == 0 || h == 0 {
             return None;
         }
+        Some(Self::field(t, p.time, w, h))
+    }
+
+    fn field(t: Temporal, time: f64, w: usize, h: usize) -> Self {
         let long = w.max(h) as f64;
-        Some(Self {
+        Self {
             t,
-            phase: p.time * t.speed,
+            phase: time * t.speed,
             wavelength: (t.scale / 100. * long).max(1.),
             w: w as f64,
             h: h as f64,
             cos: t.angle.to_radians().cos(),
             sin: t.angle.to_radians().sin(),
-        })
+        }
     }
 
     pub(super) fn at(&self, x: usize, y: usize) -> f64 {
@@ -171,6 +194,19 @@ fn bayer8(x: i64, y: i64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_previews_animate_except_off() {
+        for kind in MotionKind::ALL {
+            let initial = kind.preview(0.);
+            assert!(initial.contains(&35) && initial.contains(&219));
+            assert_eq!(
+                initial == kind.preview(0.5),
+                kind == MotionKind::Off,
+                "{kind:?}"
+            );
+        }
+    }
 
     #[test]
     fn motion_fields_are_repeatable_and_move_with_time() {

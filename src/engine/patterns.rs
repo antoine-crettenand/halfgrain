@@ -350,6 +350,8 @@ const TIE_LEVELS: usize = 256;
 const BINS: usize = SPOT_LEVELS * TIE_LEVELS;
 pub(super) struct Ranks {
     prefix: Vec<u32>,
+    levels: Vec<u16>,
+    width: usize,
     inverse: f64,
 }
 
@@ -445,8 +447,12 @@ impl Field<'_> {
         ((x as f64 + 0.75) * self.step, (y as f64 + 0.75) * self.step)
     }
 
-    fn key(&self, x: usize, y: usize, k: usize) -> (usize, f64) {
+    fn key(x: usize, y: usize, k: usize, level: usize) -> (usize, f64) {
         let tie = BLUE.d[((y + 23 * k) % 64) * 64 + (x + 37 * k) % 64] * TIE_LEVELS as f64;
+        (level * TIE_LEVELS + tie as usize, tie.fract())
+    }
+
+    fn spot_level(&self, x: usize, y: usize, k: usize) -> usize {
         let (xi, yi) = (x, y);
         let (x, y) = self.spot_point(x, y);
         let shape = self.shape;
@@ -468,8 +474,7 @@ impl Field<'_> {
             let rank = BLUE.d[(y / g) as usize % 64 * 64 + (x / g) as usize % 64];
             value = (value + grain * 1.6 * rank) / (1. + grain * 1.6);
         }
-        let level = (value * (SPOT_LEVELS - 1) as f64).round() as usize;
-        (level * TIE_LEVELS + tie as usize, tie.fract())
+        (value * (SPOT_LEVELS - 1) as f64).round() as usize
     }
 
     fn toner(&self, x: f64, y: f64, plate: usize) -> f64 {
@@ -491,56 +496,96 @@ impl Field<'_> {
             || matches!(self.algo.group(), Group::Engraving | Group::Experimental)
     }
 
-    pub(super) fn calibrate(&mut self, w: usize, h: usize, channels: usize) {
+    fn histogram(
+        &self,
+        w: usize,
+        rows: std::ops::Range<usize>,
+        k: usize,
+        mut output: Option<&mut [u16]>,
+    ) -> Vec<u32> {
+        let start = rows.start;
+        let mut counts = vec![0u32; BINS + 1];
+        for y in rows {
+            for x in 0..w {
+                let level = self.spot_level(x, y, k);
+                if let Some(buffer) = &mut output {
+                    buffer[(y - start) * w + x] = level as u16;
+                }
+                counts[Self::key(x, y, k, level).0 + 1] += 1;
+            }
+        }
+        counts
+    }
+
+    fn count_levels(&self, w: usize, h: usize, k: usize, levels: &mut [u16]) -> Vec<u32> {
         use rayon::prelude::*;
+        if w * h < 65_536 {
+            return self.histogram(w, 0..h, k, None);
+        }
+        let batch = match w * h {
+            ..=1_048_576 => 65_536usize,
+            1_048_577..=4_194_304 => 131_072,
+            _ => 262_144,
+        };
+        let rows = batch
+            .div_ceil(w)
+            .max(h.div_ceil(rayon::current_num_threads() * 2));
+        let merge = |mut a: Vec<u32>, b: Vec<u32>| {
+            for (v, n) in a.iter_mut().zip(b) {
+                *v += n;
+            }
+            a
+        };
+        if !levels.is_empty() {
+            levels
+                .par_chunks_mut(rows * w)
+                .enumerate()
+                .map(|(i, chunk)| {
+                    self.histogram(w, i * rows..((i + 1) * rows).min(h), k, Some(chunk))
+                })
+                .reduce_with(merge)
+        } else {
+            (0..h.div_ceil(rows))
+                .into_par_iter()
+                .map(|i| self.histogram(w, i * rows..((i + 1) * rows).min(h), k, None))
+                .reduce_with(merge)
+        }
+        .unwrap()
+    }
+
+    pub(super) fn calibrate(&mut self, w: usize, h: usize, channels: usize) {
         if !self.is_ranked() {
             return;
         }
         for k in 0..channels {
-            let histogram = |rows: std::ops::Range<usize>| {
-                let mut counts = vec![0u32; BINS + 1];
-                for y in rows {
-                    for x in 0..w {
-                        counts[self.key(x, y, k).0 + 1] += 1;
-                    }
-                }
-                counts
-            };
-            let mut prefix = if w * h < 65536 {
-                histogram(0..h)
-            } else {
-                let batch = match w * h {
-                    ..=1_048_576 => 65_536usize,
-                    1_048_577..=4_194_304 => 131_072,
-                    _ => 262_144,
-                };
-                let rows = batch
-                    .div_ceil(w)
-                    .max(h.div_ceil(rayon::current_num_threads() * 2));
-                (0..h.div_ceil(rows))
-                    .into_par_iter()
-                    .map(|i| histogram(i * rows..((i + 1) * rows).min(h)))
-                    .reduce_with(|mut a, b| {
-                        for (v, n) in a.iter_mut().zip(b) {
-                            *v += n;
-                        }
-                        a
-                    })
-                    .unwrap()
-            };
+            // Reuse the exact quantised spot levels during rasterisation. Bound the
+            // scratch space to 8 MiB and keep large exports on the streaming path.
+            let cache = self.screen.is_some()
+                && channels == 1
+                && self.shape.rotate_tile < 0.5
+                && (65_536..=4_194_304).contains(&(w * h));
+            let mut levels = if cache { vec![0u16; w * h] } else { Vec::new() };
+            let mut prefix = self.count_levels(w, h, k, &mut levels);
             for i in 1..=BINS {
                 prefix[i] += prefix[i - 1];
             }
             self.ranks.push(Ranks {
                 prefix,
+                levels,
+                width: w,
                 inverse: 1. / (w * h) as f64,
             });
         }
     }
 
     pub(super) fn ranked(&self, x: usize, y: usize, k: usize) -> f64 {
-        let (bin, tie) = self.key(x, y, k);
         let ranks = &self.ranks[k];
+        let level = if ranks.levels.is_empty() {
+            self.spot_level(x, y, k)
+        } else {
+            usize::from(ranks.levels[y * ranks.width + x])
+        };
+        let (bin, tie) = Self::key(x, y, k, level);
         let first = ranks.prefix[bin];
         let count = ranks.prefix[bin + 1] - first;
         let tie = if count == 1 { 0.5 } else { tie };

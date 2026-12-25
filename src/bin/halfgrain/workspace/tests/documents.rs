@@ -4,7 +4,7 @@ use super::*;
 fn export_format_and_custom_size_controls() {
     let mut desk = Desk::new();
     desk.app.export_open = true;
-    desk.app.params.output = Output::Auto;
+    desk.app.store.active.params.output = Output::Auto;
     let modal = |desk: &mut Desk| {
         desk.draw(vec![]);
         desk.draw(vec![])
@@ -44,14 +44,14 @@ fn export_format_and_custom_size_controls() {
     desk.type_into(pos, &(w * 2).to_string());
     desk.key(Key::Enter);
     assert_eq!(
-        desk.app.params.output,
+        desk.app.store.active.params.output,
         Output::Custom {
             width: w * 2,
             height: h * 2
         }
     );
     click(&mut desk, "Keep ratio");
-    desk.app.params.output = Output::Custom {
+    desk.app.store.active.params.output = Output::Custom {
         width: 20000,
         height: 20000,
     };
@@ -59,10 +59,10 @@ fn export_format_and_custom_size_controls() {
     assert!(
         bad.iter().any(|(s, _)| s.contains("200 MP")),
         "{bad:?} {:?}",
-        desk.app.params.output
+        desk.app.store.active.params.output
     );
     click(&mut desk, "Auto");
-    assert_eq!(desk.app.params.output, Output::Auto);
+    assert_eq!(desk.app.store.active.params.output, Output::Auto);
     click(&mut desk, "Close");
     assert!(!desk.app.export_open);
 }
@@ -73,17 +73,25 @@ fn recovery_preserves_each_document_for_the_same_source() {
     let path = std::env::current_dir().unwrap().join("assets/sample.jpg");
     d.app.worker.open(vec![path.clone(), path.clone()]);
     let start = std::time::Instant::now();
-    while d.app.docs.len() != 2 {
+    while d.app.store.docs().len() != 2 {
         d.app.receive(&d.ctx);
         assert!(start.elapsed().as_secs() < 10);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    for (i, doc) in d.app.docs.iter_mut().enumerate() {
+    for i in 0..2 {
+        d.app.select(i);
+        let (doc, _) = d.app.store.editing().unwrap();
+        assert!(doc.book.pattern_locks.is_empty());
+        doc.book
+            .pattern_locks
+            .insert(crate::patterns::Parameter::Angle, 20. + i as f64);
         doc.book.timeline.frames = 100 + i;
     }
     let data: serde_json::Value = serde_json::from_str(&d.app.recovery_data().unwrap()).unwrap();
     let drafts = data[path.to_str().unwrap()].as_array().unwrap();
     assert_eq!(drafts.len(), 2);
+    assert_eq!(drafts[0]["draft"]["pattern_locks"]["Angle"], 20.);
+    assert_eq!(drafts[1]["draft"]["pattern_locks"]["Angle"], 21.);
     assert_eq!(drafts[0]["draft"]["timeline"]["frames"], 100);
     assert_eq!(drafts[1]["draft"]["timeline"]["frames"], 101);
 }
@@ -102,20 +110,20 @@ fn unsaved_source_keeps_its_batch_draft_and_save_reservation() {
         },
         None,
     );
-    book.initialise(&app.params);
-    assert!(!book.dirty(&app.params));
-    app.docs[0].book = book;
-    app.params.invert = !app.params.invert;
-    assert!(app.docs[0].book.dirty(&app.params));
+    book.initialise(&app.store.active.params);
+    assert!(!book.dirty(&app.store.active.params));
+    app.store.editing().unwrap().0.book = book;
+    app.store.active.params.invert = !app.store.active.params.invert;
+    assert!(app.store.docs()[0].book.dirty(&app.store.active.params));
     let draft: serde_json::Value = serde_json::from_str(&app.recovery_data().unwrap()).unwrap();
     assert_eq!(
         draft[path.to_str().unwrap()][0]["draft"]["params"]["invert"],
-        app.params.invert
+        app.store.active.params.invert
     );
-    app.docs[0].book.saving = Some(target.clone());
-    assert!(app.docs[0].book.owns(&target));
-    app.docs[0].book.saving = None;
-    assert!(!app.docs[0].book.owns(&target));
+    app.store.editing().unwrap().0.book.saving = Some(target.clone().into());
+    assert!(app.store.docs()[0].book.owns(&target));
+    app.store.editing().unwrap().0.book.saving = None;
+    assert!(!app.store.docs()[0].book.owns(&target));
 }
 
 #[test]
@@ -129,10 +137,10 @@ fn closing_another_picture_leaves_the_current_one_alone() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     };
-    desk.app.sample = false;
+    desk.app.store.active.params.invert = !desk.app.store.active.params.invert;
     for n in [2, 3] {
         desk.app.worker.open_bytes(format!("{n}"), SAMPLE.into());
-        wait(&mut desk, &|app| app.docs.len() == n);
+        wait(&mut desk, &|app| app.store.docs().len() == n);
     }
     let loaded = |app: &App| {
         app.tiles
@@ -146,7 +154,7 @@ fn closing_another_picture_leaves_the_current_one_alone() {
     let patterns = desk.app.tiles.len();
     let view = Some((2., vec2(-300., -200.)));
     desk.app.view = view;
-    let (revision, id) = (desk.app.revision, desk.app.docs[1].id);
+    let (revision, id) = (desk.app.revision, desk.app.store.docs()[1].id);
     for i in [2, 0] {
         desk.app.close(i);
         assert_eq!(desk.app.doc().unwrap().id, id);
@@ -172,7 +180,7 @@ fn file_menu_toggles_tooltips_without_editing_the_document() {
     desk.click_left("Show tooltips");
     assert!(desk.app.show_tooltips);
     assert_eq!(desk.ctx.global_style().interaction.tooltip_delay, delay);
-    assert!(desk.app.undo.is_empty());
+    assert!(desk.app.store.active.undo.is_empty());
 }
 
 #[test]
@@ -196,26 +204,26 @@ fn worker_messages_respect_revisions_and_finish_pending_operations() {
     let app = &mut desk.app;
     let (tx, rx) = std::sync::mpsc::channel();
     app.events = rx;
-    let id = app.docs[0].id;
-    app.docs[0].book.saving = Some("photo.halfgrain".into());
+    let id = app.store.docs()[0].id;
+    app.store.editing().unwrap().0.book.saving = Some(PathBuf::from("photo.halfgrain").into());
     tx.send(worker::Event::SaveFailed(id, "write failed".into()))
         .unwrap();
     app.receive(&desk.ctx);
-    assert!(app.docs[0].book.saving.is_none());
+    assert!(app.store.docs()[0].book.saving.is_none());
     assert_eq!(app.status, "write failed");
     app.selected = vec![0];
-    app.params.palette = None;
+    app.store.active.params.palette = None;
     let palette = vec![Swatch::new([12, 14, 32])];
     tx.send(worker::Event::Palette(app.revision + 1, palette.clone()))
         .unwrap();
     app.receive(&desk.ctx);
     assert_eq!(app.selected, [0]);
-    assert!(app.params.palette.is_none());
+    assert!(app.store.active.params.palette.is_none());
     tx.send(worker::Event::Palette(app.revision, palette.clone()))
         .unwrap();
     app.receive(&desk.ctx);
     assert!(app.selected.is_empty());
-    assert_eq!(app.params.palette, Some(palette));
+    assert_eq!(app.store.active.params.palette, Some(palette));
     app.exporting = true;
     app.studio.cancel = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     tx.send(worker::Event::Message("Rendering".into())).unwrap();
@@ -225,4 +233,62 @@ fn worker_messages_respect_revisions_and_finish_pending_operations() {
     assert_eq!(app.status, "Complete");
     assert!(!app.exporting);
     assert!(app.studio.cancel.is_none());
+}
+
+#[test]
+fn snapshot_strip_captures_compares_and_restores() {
+    let mut desk = Desk::new();
+    desk.app.studio.show = true;
+    let click = |desk: &mut Desk, text: &str| {
+        let pos = desk
+            .draw(vec![])
+            .into_iter()
+            .find(|(s, _)| s == text)
+            .unwrap()
+            .1
+            .center();
+        desk.press(pos, true);
+        desk.press(pos, false);
+        desk.draw(vec![]);
+    };
+    desk.draw(vec![]);
+    let original = desk.app.store.active.params.clone();
+    click(&mut desk, "+ Capture");
+    let shot = &desk.app.doc().unwrap().book.shots[0];
+    let key = shot.key;
+    let name = shot.data.name.clone();
+    desk.app.store.active.params.invert = !original.invert;
+    let thumb = desk
+        .draw(vec![])
+        .into_iter()
+        .find(|(s, _)| s == &name)
+        .unwrap()
+        .1
+        .left_center()
+        + vec2(20., -35.);
+    for pressed in [true, false] {
+        desk.draw(vec![
+            Event::ModifiersChanged(Modifiers::SHIFT),
+            Event::PointerMoved(thumb),
+            Event::PointerButton {
+                pos: thumb,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::SHIFT,
+            },
+        ]);
+    }
+    desk.draw(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(desk.app.doc().unwrap().book.compare, Some(key));
+    assert!(desk.app.workspace.mode == Preview::Split);
+    assert_ne!(desk.app.store.active.params.invert, original.invert);
+    click(&mut desk, "End comparison");
+    assert!(desk.app.doc().unwrap().book.compare.is_none());
+    assert!(desk.app.doc().unwrap().book.reference.is_none());
+    assert!(desk.app.workspace.mode == Preview::Dithered);
+    desk.press(thumb, true);
+    desk.press(thumb, false);
+    assert_eq!(desk.app.store.active.params, original);
+    click(&mut desk, "Hide");
+    assert!(!desk.app.studio.show);
 }

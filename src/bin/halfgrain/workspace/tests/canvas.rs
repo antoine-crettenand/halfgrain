@@ -66,9 +66,9 @@ fn compare_drag_and_canvas_shortcuts() {
 #[test]
 fn a_failed_preview_explains_itself_only_while_it_fails() {
     let mut desk = Desk::new();
-    desk.app.params.algorithm = Algorithm::Dots45;
-    let fine = desk.app.params.output;
-    desk.app.params.output = Output::Custom {
+    desk.app.store.active.params.algorithm = Algorithm::Dots45;
+    let fine = desk.app.store.active.params.output;
+    desk.app.store.active.params.output = Output::Custom {
         width: 20_000,
         height: 20_000,
     };
@@ -84,7 +84,7 @@ fn a_failed_preview_explains_itself_only_while_it_fails() {
         assert!(start.elapsed().as_secs() < 20);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    desk.app.params.output = fine;
+    desk.app.store.active.params.output = fine;
     desk.app.refresh();
     desk.settle();
     assert!(!complains(&mut desk));
@@ -134,8 +134,8 @@ fn slow_drags_use_a_draft_until_release() {
 #[test]
 fn quality_keeps_the_canvas_and_automatic_inks() {
     let mut desk = Desk::new();
-    desk.app.params.mode = Mode::Indexed;
-    desk.app.params.algorithm = Algorithm::Dots45;
+    desk.app.store.active.params.mode = Mode::Indexed;
+    desk.app.store.active.params.algorithm = Algorithm::Dots45;
     desk.app.refresh();
     desk.settle();
     let inks = desk.app.extracted.clone();
@@ -147,7 +147,7 @@ fn quality_keeps_the_canvas_and_automatic_inks() {
         assert_eq!(desk.app.extracted, inks, "{q:?}");
         assert_eq!(desk.app.preview.as_ref().unwrap().1, cover);
     }
-    assert!(desk.app.undo.is_empty());
+    assert!(desk.app.store.active.undo.is_empty());
 }
 
 #[test]

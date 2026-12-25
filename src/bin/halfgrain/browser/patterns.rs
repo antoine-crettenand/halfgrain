@@ -8,7 +8,7 @@ impl App {
             return;
         };
         let (id, thumb) = (doc.id, doc.thumb.clone());
-        let current = self.params.algorithm;
+        let current = self.store.active.params.algorithm;
         let items: Vec<_> = TILES
             .iter()
             .map(|tile| tile.selected(current, doc.book.pattern_choices.get(&tile.key()).copied()))
@@ -21,7 +21,7 @@ impl App {
         let list = widgets::panel_scroll()
             .id_salt("pattern grid")
             .show(ui, |ui| {
-                let gap = 12.;
+                let gap = design::GRID_GAP;
                 let columns = if ui.available_width() >= 312. { 3 } else { 2 };
                 let mut remaining = items.as_slice();
                 for section in TILES.chunk_by(|a, b| a.section == b.section) {
@@ -35,7 +35,7 @@ impl App {
                     if !heading(ui, name, name, items.len(), true, selected) {
                         continue;
                     }
-                    ui.add_space(2.);
+                    ui.add_space(design::SEGMENT_GAP);
                     let side = ((ui.available_width() + gap) / columns as f32 - gap).floor();
                     for row in items.chunks(columns) {
                         rows.push(row);

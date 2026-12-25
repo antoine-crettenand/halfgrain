@@ -160,7 +160,9 @@ pub(super) fn filter_channel(src: &Source, p: &Params, channel: usize, rows: usi
             let soft = smooth(&c, sharp_sigma);
             let k = (p.sharpen / 100. * 2.5) as f32;
             for (v, s) in c.iter_mut().zip(soft) {
-                *v += (*v - s) * k;
+                if (*v - s).abs() >= (p.sharpen_threshold * 2.55) as f32 {
+                    *v += (*v - s) * k;
+                }
             }
         }
         let core = &c[(y - top) * w..(end - top) * w];

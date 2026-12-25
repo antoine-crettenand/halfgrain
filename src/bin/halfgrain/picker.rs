@@ -2,7 +2,7 @@ use super::*;
 use egui::ecolor::{hsv_from_rgb, rgb_from_hsv};
 use halfgrain::params::{Rgb, parse_hex};
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 enum View {
     #[default]
     Spectrum,
@@ -38,16 +38,19 @@ pub(super) fn button(ui: &mut Ui, colour: &mut Rgb) -> egui::Response {
 pub(super) fn editor(ui: &mut Ui, colour: &mut Rgb, sampling: Option<&mut bool>) {
     ui.horizontal(|ui| {
         let (chip, _) = ui.allocate_exact_size(vec2(26., 22.), Sense::hover());
-        ui.painter().rect_filled(chip, 3., paint(*colour));
-        ui.painter()
-            .rect_stroke(chip, 3., ui.visuals().window_stroke, StrokeKind::Inside);
+        ui.painter().rect_filled(chip, design::CHIP, paint(*colour));
+        ui.painter().rect_stroke(
+            chip,
+            design::CHIP,
+            ui.visuals().window_stroke,
+            StrokeKind::Inside,
+        );
         ui.label("Ink colour");
         hex_field(ui, colour);
         if let Some(active) = sampling {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(widgets::segment(
-                        ui,
                         *active,
                         if *active { "Cancel" } else { "Sample" },
                     ))
@@ -60,7 +63,7 @@ pub(super) fn editor(ui: &mut Ui, colour: &mut Rgb, sampling: Option<&mut bool>)
         }
     });
     let id = egui::Id::unique("colour picker view");
-    let mut view = ui.data(|d| d.get_temp::<View>(id)).unwrap_or_default();
+    let mut view = ui.data_mut(|d| *d.get_persisted_mut_or_default::<View>(id));
     segments(
         ui,
         &mut view,
@@ -70,7 +73,7 @@ pub(super) fn editor(ui: &mut Ui, colour: &mut Rgb, sampling: Option<&mut bool>)
             (View::Swatches, "Swatches"),
         ],
     );
-    ui.data_mut(|d| d.insert_temp(id, view));
+    ui.data_mut(|d| d.insert_persisted(id, view));
     ui.push_id(view as u8, |ui| match view {
         View::Spectrum => spectrum(ui, colour),
         View::Channels => channels(ui, colour),
@@ -247,12 +250,12 @@ fn swatches(ui: &mut Ui, colour: &mut Rgb) {
     for (i, &ink) in sheet.iter().enumerate() {
         let origin = rect.min + size * vec2((i % 10) as f32, (i / 10) as f32);
         let chip = Rect::from_min_size(origin, size).shrink(1.);
-        ui.painter().rect_filled(chip, 2., paint(ink));
+        ui.painter().rect_filled(chip, design::CHIP, paint(ink));
         if hover.is_some_and(|p| chip.contains(p)) {
             ui.painter().rect_stroke(
                 chip.expand(0.5),
-                2.,
-                Stroke::new(1., ui.visuals().strong_text_color()),
+                design::CHIP,
+                Stroke::new(design::BORDER, ui.visuals().weak_text_color()),
                 StrokeKind::Inside,
             );
         }
@@ -294,7 +297,7 @@ pub(super) fn sample(ui: &Ui, canvas: &egui::Response, area: Rect, source: &Sour
         tag.left_center() + vec2(27., 0.),
         egui::Align2::LEFT_CENTER,
         format!("#{}", hex(colour).to_uppercase()),
-        egui::FontId::monospace(12.),
+        egui::FontId::monospace(design::SMALL),
         Color32::WHITE,
     );
     canvas.clicked().then_some(colour)

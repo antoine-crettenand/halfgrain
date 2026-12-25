@@ -233,7 +233,7 @@ pub(crate) fn adjust(src: &Source, p: &Params) -> Adjusted {
         y,
         alpha: src.alpha.clone(),
     };
-    if p.effects.iter().any(|e| e.before && e.active()) {
+    if p.median > 0. || p.gaussian > 0. || p.effects.iter().any(|e| e.before && e.active()) {
         let [r, g, b] = &mut adj.rgb;
         let mut layer = effects::Layer {
             w,
@@ -242,6 +242,20 @@ pub(crate) fn adjust(src: &Source, p: &Params) -> Adjusted {
         };
         if let Some(a) = &mut adj.alpha {
             layer.planes.push(a);
+        }
+        for (kind, amount) in [
+            (effects::EffectKind::Median, p.median),
+            (effects::EffectKind::Noise, p.gaussian),
+        ] {
+            if amount > 0. {
+                let filter = effects::Effect {
+                    before: true,
+                    amount,
+                    seed: p.grain_seed as u32,
+                    ..effects::Effect::new(kind)
+                };
+                effects::apply(&[filter], true, &mut layer);
+            }
         }
         effects::apply(&p.effects, true, &mut layer);
         let [r, g, b] = &adj.rgb;
@@ -342,10 +356,39 @@ enum System {
         match_to: Vec<[f64; 3]>,
         print: Vec<u32>,
         lut: PaletteMatcher,
+        slot_luma: Option<Vec<f64>>,
     },
 }
 
 impl System {
+    // Resolve overlaps by the first key's brightness, even when two inks print identically.
+    fn diffusion_slots(&mut self, p: &Params) -> Option<Vec<u32>> {
+        if p.algorithm != Algorithm::GridDiffusion && p.shape.mod_weight <= 0. {
+            return None;
+        }
+        let Self::Palette {
+            print, slot_luma, ..
+        } = self
+        else {
+            return None;
+        };
+        let reference = p.recolour_reference.as_ref()?;
+        let inks = p.palette.as_ref()?;
+        if reference.len() != inks.len() {
+            return None;
+        }
+        let all_off = inks.iter().all(|s| s.off);
+        let mut luma = vec![0.];
+        for (ink, &[r, g, b]) in inks.iter().zip(reference) {
+            if all_off || !ink.off {
+                luma.push(lum(r.into(), g.into(), b.into()));
+            }
+        }
+        *slot_luma = Some(luma);
+        let ids = (1..=print.len() as u32).collect();
+        Some(std::mem::replace(print, ids))
+    }
+
     fn lighten(&self, a: u32, b: u32, add: bool) -> u32 {
         match self {
             Self::Tonal { colours, .. } => {
@@ -370,6 +413,16 @@ impl System {
                         a[k].max(b[k])
                     })
                 }))
+            }
+            Self::Palette {
+                slot_luma: Some(luma),
+                ..
+            } => {
+                if luma[b as usize] > luma[a as usize] {
+                    b
+                } else {
+                    a
+                }
             }
             Self::Palette { .. } => {
                 if pack_lum(b) > pack_lum(a) {
@@ -502,6 +555,7 @@ fn palette_system(swatches: &[Swatch], shaped: bool) -> (System, u32) {
         match_to,
         print,
         lut,
+        slot_luma: None,
     };
     (sys, darkest)
 }
@@ -627,7 +681,7 @@ fn dither(
 ) -> Rendered {
     let (mut grid, step) = (plan.grid, plan.step);
     let (target, cells) = (plan.export.size, p.draws_cells());
-    let (sys, paper, palette) = system(adj, p, plan.export.draws_shapes(p));
+    let (mut sys, paper, palette) = system(adj, p, plan.export.draws_shapes(p));
     let reduced;
     let adj = if !cells && (target.0 < adj.w || target.1 < adj.h) {
         reduced = reduce(adj, target);
@@ -661,7 +715,16 @@ fn dither(
         .then(|| soft_tone(adj, p, span.0, period));
 
     let px = if let Some(k) = kernel(p.algorithm) {
-        diffusion::render(adj, p, &sys, k, soft.as_ref(), grid, previous)
+        let colours = sys.diffusion_slots(p);
+        let mut px = diffusion::render(adj, p, &sys, k, soft.as_ref(), grid, previous);
+        if let Some(colours) = colours {
+            for slot in &mut px {
+                if *slot != 0 {
+                    *slot = colours[*slot as usize - 1];
+                }
+            }
+        }
+        px
     } else {
         let screen = halftone(p.algorithm);
         let base = screen.map_or(0.0, |s| s.1);
@@ -736,6 +799,7 @@ struct Cells {
 
 #[derive(Default)]
 pub struct Memory {
+    trails: Vec<effects::Trail>,
     picture: Option<Arc<Adjusted>>,
     cells: Option<Cells>,
 }

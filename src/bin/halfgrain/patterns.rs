@@ -2,44 +2,10 @@ use super::*;
 use halfgrain::project::PatternSettings;
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Parameter {
-    Size,
-    Pixel,
-    Angle,
-    Depth,
-    Bleed,
-}
-
-impl Parameter {
-    pub(super) fn applies(self, a: Algorithm) -> bool {
-        match self {
-            Self::Size => a.is_fine() && a != Algorithm::BeamModulation,
-            Self::Pixel => true,
-            Self::Angle => a.has_angle(),
-            Self::Depth => matches!(a.group(), Group::Modulation | Group::Beam),
-            Self::Bleed => {
-                !matches!(a, Algorithm::LineWarp | Algorithm::BeamModulation)
-                    && !matches!(a.group(), Group::Glyph | Group::Screens)
-            }
-        }
-    }
-
-    pub(super) fn value(self, p: &mut Params) -> &mut f64 {
-        match self {
-            Self::Size => &mut p.size,
-            Self::Pixel if p.algorithm.is_fine() => &mut p.pixel,
-            Self::Pixel => &mut p.size,
-            Self::Angle => &mut p.angle,
-            Self::Depth => &mut p.depth,
-            Self::Bleed => &mut p.bleed,
-        }
-    }
-}
+pub(super) use halfgrain::project::PatternParameter as Parameter;
 
 #[derive(Default)]
 pub(super) struct Editing {
-    pub locks: HashMap<Parameter, f64>,
     source: Option<u64>,
     token: Arc<()>,
     requested: HashSet<Algorithm>,
@@ -73,17 +39,19 @@ fn settings_key(a: Algorithm) -> Algorithm {
 
 impl App {
     fn settings_for(&self, a: Algorithm) -> Params {
-        let from = &self.params;
+        let from = &self.store.active.params;
         let mut p = from.clone();
         p.algorithm = a;
-        let locks = &self.patterns.locks;
+        let empty = HashMap::new();
+        let locks = self.doc().map_or(&empty, |doc| &doc.book.pattern_locks);
         let key = settings_key(a);
         let mut previous = from.algorithm;
+        let mut sanitise = !locks.is_empty();
         if key != settings_key(previous) {
             if let Some(saved) = self.doc().and_then(|d| d.book.patterns.get(&key)) {
                 saved.restore(&mut p);
                 previous = saved.variant;
-                p = p.sanitised();
+                sanitise = true;
             } else {
                 PatternSettings::capture(&defaults(a)).restore(&mut p);
             }
@@ -92,6 +60,9 @@ impl App {
             if key.applies(a) {
                 *key.value(&mut p) = value;
             }
+        }
+        if sanitise {
+            p = p.sanitised();
         }
         if a != previous
             && a.is_dot_shape()
@@ -109,28 +80,28 @@ impl App {
     }
 
     pub(super) fn select_pattern(&mut self, a: Algorithm) {
-        if a == self.params.algorithm {
+        if a == self.store.active.params.algorithm {
             return;
         }
         self.remember_pattern();
-        for (&key, value) in &mut self.patterns.locks {
-            if key == Parameter::Depth
-                && self.params.algorithm == Algorithm::Contour
-                && *value < 0.
-                && self.params.depth == 0.
-            {
-                continue;
-            }
-            if key.applies(self.params.algorithm) {
-                *value = *key.value(&mut self.params);
-            }
-        }
-        self.params = self.settings_for(a);
+        self.store.active.params = self.settings_for(a);
     }
 
     pub(super) fn remember_pattern(&mut self) {
-        if let Some(d) = self.docs.get_mut(self.current) {
-            let a = self.params.algorithm;
+        if let Some((d, editor)) = self.store.editing() {
+            for (&key, value) in &mut d.book.pattern_locks {
+                if key == Parameter::Depth
+                    && editor.params.algorithm == Algorithm::Contour
+                    && *value < 0.
+                    && editor.params.depth == 0.
+                {
+                    continue;
+                }
+                if key.applies(editor.params.algorithm) {
+                    *value = *key.value(&mut editor.params);
+                }
+            }
+            let a = editor.params.algorithm;
             let tile = catalogue::tile_for(a).key();
             if tile == a {
                 d.book.pattern_choices.remove(&tile);
@@ -138,7 +109,7 @@ impl App {
                 d.book.pattern_choices.insert(tile, a);
             }
             let key = settings_key(a);
-            let settings = PatternSettings::capture(&self.params);
+            let settings = PatternSettings::capture(&editor.params);
             if settings == PatternSettings::capture(&defaults(key)) {
                 d.book.patterns.remove(&key);
             } else {

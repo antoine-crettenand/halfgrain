@@ -158,7 +158,7 @@ impl Import {
     fn preview(&self, ui: &mut Ui, height: f32) {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let pen = ui.painter();
-        pen.rect_filled(rect, 4., Color32::BLACK);
+        pen.rect_filled(rect, design::CONTROL, Color32::BLACK);
         if let Some(tex) = &self.texture {
             let size = tex.resolution_vec2();
             let scale = (rect.width() / size.x).min(rect.height() / size.y);
@@ -170,12 +170,12 @@ impl Import {
             );
         }
         let badge = Rect::from_min_size(rect.left_bottom() + vec2(8., -29.), vec2(104., 21.));
-        pen.rect_filled(badge, 3., Color32::from_black_alpha(180));
+        pen.rect_filled(badge, design::CHIP, Color32::from_black_alpha(180));
         pen.text(
             badge.center(),
             egui::Align2::CENTER_CENTER,
             format!("Frame {}", self.desired + 1),
-            egui::FontId::monospace(11.5),
+            egui::FontId::monospace(design::SMALL),
             Color32::WHITE,
         );
         if self.loading.is_some() || self.requested != Some(self.desired) {
@@ -258,7 +258,7 @@ impl Import {
         let start = x(self.clip.first);
         let end = x(self.clip.end);
         let band = rect.shrink2(vec2(0., 4.));
-        pen.rect_filled(band, 3., ui.visuals().extreme_bg_color);
+        pen.rect_filled(band, design::CHIP, ui.visuals().extreme_bg_color);
         let selection = Rect::from_x_y_ranges(start..=end, band.y_range());
         pen.rect_filled(selection, 0., accent.gamma_multiply(0.22));
         for i in 1..40 {
@@ -273,7 +273,7 @@ impl Import {
         pen.rect_stroke(selection, 0., Stroke::new(1., accent), StrokeKind::Inside);
         for at in [start - 6., end + 6.] {
             let handle = Rect::from_center_size(pos2(at, rect.center().y), vec2(12., 30.));
-            pen.rect_filled(handle, 3., accent);
+            pen.rect_filled(handle, design::CHIP, accent);
             pen.vline(
                 at,
                 handle.top() + 9.0..=handle.bottom() - 9.,
@@ -328,20 +328,20 @@ impl App {
         let mut cancel = false;
         let target = state
             .target
-            .and_then(|id| self.docs.iter().find(|d| d.id == id));
+            .and_then(|id| self.store.docs().iter().find(|d| d.id == id));
         let trimming = target
             .and_then(|d| d.book.timeline.clip.as_ref())
             .is_some_and(|c| c.path == state.clip.path);
         let last_key = target.and_then(|d| d.book.timeline.last_key());
         let frame = egui::Frame::window(&ctx.global_style())
-            .inner_margin(14)
-            .corner_radius(10)
+            .inner_margin(design::DIALOG_PADDING)
+            .corner_radius(design::DIALOG)
             .fill(ctx.global_style().visuals.panel_fill);
         let modal = egui::Modal::new(egui::Id::unique("video trim"))
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(520.);
-                ui.spacing_mut().item_spacing.y = 8.;
+                ui.spacing_mut().item_spacing.y = design::DIALOG_GAP;
                 state.header(ui, trimming);
                 state.preview(ui, (ctx.content_rect().height() - 250.).clamp(106., 292.5));
                 inspector::parameter_frame(ui).show(ui, |ui| state.trim_controls(ui));
@@ -356,7 +356,7 @@ impl App {
                 if let Some(message) = &state.error {
                     ui.colored_label(ui.visuals().error_fg_color, message);
                 }
-                ui.horizontal(|ui| {
+                design::action_row(ui, |ui| {
                     let fps = state.clip.fps;
                     ui.strong(format!("{:.3} s", n as f64 / fps as f64));
                     ui.weak(format!("·  {n} frames  ·  {fps} fps"));
@@ -369,9 +369,14 @@ impl App {
                                 .strong(),
                         )
                         .fill(accent.bg_fill)
-                        .min_size(vec2(80., 26.));
+                        .min_size(vec2(96., design::ACTION_HEIGHT));
                         accept = ui.add_enabled(!conflict, button).clicked();
-                        cancel = ui.button("Cancel").clicked();
+                        cancel = ui
+                            .add_sized(
+                                [72., design::ACTION_HEIGHT],
+                                egui::Button::new("Cancel").frame_when_inactive(false),
+                            )
+                            .clicked();
                     });
                 });
             });
@@ -381,17 +386,21 @@ impl App {
             let frames = clip.end - clip.first;
             let fps = clip.fps;
             if let Some(id) = import.target {
-                let Some(i) = self.docs.iter().position(|d| d.id == id) else {
+                let Some(i) = self.store.docs().iter().position(|d| d.id == id) else {
                     return;
                 };
                 self.select(i);
-                let book = &mut self.docs[i].book;
+                let Some((doc, editor)) = self.store.editing() else {
+                    return;
+                };
+                let book = &mut doc.book;
                 let t = &mut book.timeline;
                 book.history
                     .record(history::Edit::Timeline(Box::new(t.clone())));
-                self.redo.clear();
+                editor.redo.clear();
                 t.clip = Some(clip);
                 t.frames = frames;
+                t.start_frame = 0;
                 t.fps = fps;
                 self.studio.player = Player {
                     open: true,
@@ -450,7 +459,7 @@ pub(super) fn controls(
 ) {
     if let Some(clip) = &timeline.clip {
         if ui
-            .button("Trim…")
+            .button((Icon::Trim.atom(), "Trim…"))
             .on_hover_text(clip.path.display().to_string())
             .clicked()
         {
@@ -461,7 +470,7 @@ pub(super) fn controls(
             ui.monospace(timecode(clip.first + player.frame, clip.fps));
         }
     } else if ui
-        .button("Video input…")
+        .button((Icon::Video.atom(), "Video input…"))
         .on_hover_text("Fit a video range to the current canvas")
         .clicked()
         && let Some(path) = rfd::FileDialog::new()

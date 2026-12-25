@@ -9,26 +9,37 @@ pub(super) enum Preview {
     Dithered,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Hash, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) enum Tab {
     #[default]
     Patterns,
     Palettes,
+    Motion,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct Workspace {
+    pub(super) timeline_open: bool,
+    #[serde(skip)]
     pub(super) feedback: history::Feedback,
+    #[serde(skip)]
     pub(super) mode: Preview,
     pub(super) tab: Tab,
-    pub(super) styles_open: bool,
+    #[serde(skip)]
+    pub(super) styles: Option<styles::Styles>,
     pub(super) hide_left: bool,
     pub(super) hide_right: bool,
     previous_panels: Option<(bool, bool)>,
+    #[serde(skip)]
     pub(super) fit_insets: Vec2,
+    #[serde(skip)]
     pub(super) zoom: f32,
+    #[serde(skip)]
     pub(super) unit: f32,
+    #[serde(skip)]
     pub(super) zoom_by: Option<f32>,
+    #[serde(skip)]
     pub(super) split: Option<f32>,
 }
 
@@ -42,22 +53,56 @@ impl Workspace {
 
 impl App {
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.export_open || ctx.text_edit_focused() {
+        if self.commands_blocked() || ctx.text_edit_focused() {
             return;
         }
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        for (modifiers, key, command) in [
+            (shift, Key::S, Command::Save(SaveMode::Embedded)),
+            (
+                shift,
+                Key::Z,
+                Command::Edit(EditAction::History(Step::Forward)),
+            ),
+            (Modifiers::COMMAND, Key::S, Command::Save(SaveMode::Current)),
+            (
+                Modifiers::COMMAND,
+                Key::K,
+                Command::Edit(EditAction::Capture),
+            ),
+            (Modifiers::COMMAND, Key::O, Command::Open),
+            (Modifiers::COMMAND, Key::E, Command::Export),
+            (
+                Modifiers::COMMAND,
+                Key::Num0,
+                Command::View(ViewAction::Fit),
+            ),
+            (
+                Modifiers::COMMAND,
+                Key::Num1,
+                Command::View(ViewAction::ActualSize),
+            ),
+            (
+                Modifiers::COMMAND,
+                Key::Y,
+                Command::Edit(EditAction::History(Step::Forward)),
+            ),
+            (
+                Modifiers::COMMAND,
+                Key::Z,
+                Command::Edit(EditAction::History(Step::Back)),
+            ),
+        ] {
+            if ctx.input_mut(|i| i.consume_key(modifiers, key)) {
+                self.dispatch(ctx, command);
+                return;
+            }
+        }
+        self.canvas_shortcuts(ctx);
+    }
+
+    fn canvas_shortcuts(&mut self, ctx: &egui::Context) {
         let cmd = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
-        if cmd(Key::O) {
-            self.open_images();
-        }
-        if cmd(Key::E) && self.doc().is_some() {
-            self.export_open = true;
-        }
-        if cmd(Key::Num0) {
-            self.fit_canvas();
-        }
-        if cmd(Key::Num1) {
-            self.actual_size(ctx);
-        }
         if cmd(Key::Plus) || cmd(Key::Equals) {
             *self.workspace.zoom_by.get_or_insert(1.) *= 1.25;
         }
@@ -73,13 +118,6 @@ impl App {
                 (w.hide_left, w.hide_right) = (true, true);
             }
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
-            || cmd(Key::Y)
-        {
-            self.history = Some(Step::Forward);
-        } else if cmd(Key::Z) {
-            self.history = Some(Step::Back);
-        }
     }
 
     pub(super) fn open_images(&self) {
@@ -92,7 +130,7 @@ impl App {
         self.workspace.fit_insets = Vec2::ZERO;
     }
 
-    fn actual_size(&mut self, ctx: &egui::Context) {
+    pub(super) fn actual_size(&mut self, ctx: &egui::Context) {
         let unit = self.workspace.unit;
         let unit = if unit > 0. { unit } else { 1. };
         self.view = Some((1. / ctx.pixels_per_point() / unit, Vec2::INFINITY));
@@ -103,11 +141,13 @@ impl App {
             self.workspace.previous_panels = None;
         }
         let width = if ui.available_width() < 900. {
-            264.
+            198.
         } else {
-            308.
+            231.
         };
-        let wing = (ui.available_width() - width - 12.) / 2.;
+        let wing = (ui.available_width() - width - 2. * design::GAP) / 2.;
+        ui.spacing_mut().interact_size.y = design::CONTROL_HEIGHT;
+        ui.spacing_mut().button_padding.x = design::GAP;
         ui.horizontal(|ui| {
             ui.set_height(28.);
             ui.allocate_ui_with_layout(
@@ -115,8 +155,18 @@ impl App {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_min_width(wing);
+                    ui.spacing_mut().item_spacing.x = design::BUTTON_GAP;
                     panel_button(ui, &mut self.workspace.hide_left, true);
                     self.project_menu(ui);
+                    if ui
+                        .add(
+                            egui::Button::new((Icon::Styles.atom(), "Styles"))
+                                .frame_when_inactive(false),
+                        )
+                        .clicked()
+                    {
+                        self.workspace.styles = Some(styles::Styles::new(self));
+                    }
                     ui.separator();
                     self.history_buttons(ui);
                     if ui.ctx().content_rect().width() >= 1050. {
@@ -125,7 +175,7 @@ impl App {
                 },
             );
             ui.allocate_ui_with_layout(
-                vec2(width, 26.),
+                vec2(width, design::CONTROL_HEIGHT),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     segments(
@@ -133,7 +183,6 @@ impl App {
                         &mut self.workspace.mode,
                         &[
                             (Preview::Original, "Original"),
-                            (Preview::Adjusted, "Adjusted"),
                             (Preview::Split, "Split"),
                             (Preview::Dithered, "Dithered"),
                         ],
@@ -141,36 +190,31 @@ impl App {
                 },
             )
             .response
-            .on_hover_text("Adjusted shows Image settings and effects before dithering. Hold O for the original. Drag the split line to compare.");
+            .on_hover_text("Hold O for the original. Drag the split line to compare.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
-                ui.spacing_mut().button_padding.x = 6.;
+                ui.spacing_mut().item_spacing.x = design::BUTTON_GAP;
                 panel_button(ui, &mut self.workspace.hide_right, false);
-                let export = egui::Button::new(
-                    egui::RichText::new("Export…")
-                        .color(ui.visuals().selection.stroke.color)
-                        .strong(),
-                )
-                .fill(ui.visuals().selection.bg_fill)
-                .min_size(vec2(76., 26.));
+                let export = widgets::export_button(ui, "Export…");
                 if ui
                     .add_enabled(self.doc().is_some(), export)
                     .on_hover_text("Export  ⌘E")
                     .clicked()
                 {
-                    self.export_open = true;
+                    self.dispatch(ui.ctx(), Command::Export);
                 }
                 ui.separator();
                 if ui
-                    .add(widgets::segment(ui, self.view.is_none(), "Fit"))
+                    .add(widgets::segment(
+                        self.view.is_none(),
+                        (Icon::Fit.atom(), "Fit"),
+                    ))
                     .on_hover_text("Fit to canvas  ⌘0")
                     .clicked()
                 {
-                    self.fit_canvas();
+                    self.dispatch(ui.ctx(), Command::View(ViewAction::Fit));
                 }
                 if ui
                     .add(widgets::segment(
-                        ui,
                         self.view.is_some()
                             && (self.workspace.zoom * ui.ctx().pixels_per_point() - 1.).abs()
                                 < 0.001,
@@ -179,7 +223,7 @@ impl App {
                     .on_hover_text("Actual pixels  ⌘1")
                     .clicked()
                 {
-                    self.actual_size(ui.ctx());
+                    self.dispatch(ui.ctx(), Command::View(ViewAction::ActualSize));
                 }
             });
         });
@@ -188,7 +232,29 @@ impl App {
     pub(super) fn footer(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.set_height(18.);
+            let open = self.studio.player.open;
+            let toggle = egui::Button::selectable(
+                open,
+                (
+                    Icon::Timeline.atom(),
+                    egui::RichText::new("Timeline").small(),
+                ),
+            )
+            .small()
+            .min_size(vec2(64., 18.));
+            if ui
+                .add_enabled(self.doc().is_some(), toggle)
+                .on_hover_text(if open {
+                    "Hide timeline"
+                } else {
+                    "Show timeline"
+                })
+                .clicked()
+            {
+                self.dispatch(ui.ctx(), Command::View(ViewAction::Timeline));
+            }
             if let Some(d) = self.doc() {
+                ui.separator();
                 ui.add_sized(
                     [ui.available_width().min(120.), 18.],
                     egui::Label::new(egui::RichText::new(&d.name).small()).truncate(),
@@ -198,15 +264,16 @@ impl App {
                 ui.small(format!("{} × {} px", d.source.size().0, d.source.size().1))
                     .on_hover_text("Source dimensions");
                 ui.separator();
+                let (rect, _) = ui.allocate_exact_size(vec2(14., 14.), Sense::hover());
+                Icon::Zoom.paint(ui.painter(), rect.center(), ui.visuals().weak_text_color());
                 ui.small(format!(
                     "{:.0}%",
                     self.workspace.zoom * ui.ctx().pixels_per_point() * 100.
                 ));
             }
             if ui.ctx().content_rect().width() < 1050. {
-                ui.allocate_ui(vec2(ui.available_width().min(250.), 18.), |ui| {
-                    self.workspace.feedback.show(ui)
-                });
+                let width = (ui.available_width() - 275.).clamp(0., 250.);
+                ui.allocate_ui(vec2(width, 18.), |ui| self.workspace.feedback.show(ui));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.preview_status(ui);
@@ -244,7 +311,7 @@ impl App {
         let mut quality = self.quality;
         ui.spacing_mut().button_padding.y = 0.;
         ui.spacing_mut().interact_size.y = 16.;
-        ui.menu_button(label.small(), |ui| {
+        ui.menu_button((Icon::Preview.atom(), label.small()), |ui| {
                     for q in Quality::ALL {
                         let detail = match q.side() {
                             Some(side) => format!("{}  ·  {side} px", q.label()),
@@ -264,48 +331,16 @@ impl App {
                 .on_hover_text("Preview detail. Exports always use the full source.");
         self.set_quality(quality);
     }
-
-    pub(super) fn styles_ui(&mut self, ui: &mut Ui) {
-        if browser::heading(ui, "style presets", "Presets", 4, true, false) {
-            for (name, algorithm, size) in [
-                ("Fine diffusion", Algorithm::FloydSteinberg, 1.),
-                ("Newsprint", Algorithm::Dots45, 5.),
-                ("Etching", Algorithm::Lines45, 3.),
-                ("Ordered grain", Algorithm::Bayer8, 2.),
-            ] {
-                if ui
-                    .add_sized([ui.available_width(), 24.], egui::Button::new(name))
-                    .on_hover_text("Apply to the current image with default ink and tone settings")
-                    .clicked()
-                {
-                    let mut p = Params {
-                        algorithm,
-                        size,
-                        ..Default::default()
-                    };
-                    p.output = self.params.output;
-                    self.apply(p);
-                }
-            }
-        }
-        if browser::heading(
-            ui,
-            "saved styles",
-            "Saved styles",
-            self.saved_settings.len(),
-            true,
-            false,
-        ) {
-            self.user_settings(ui);
-        }
-    }
 }
 
 fn panel_button(ui: &mut Ui, hidden: &mut bool, left: bool) {
     let side = if left { "library" } else { "inspector" };
     let action = if *hidden { "Show" } else { "Hide" };
     let r = ui
-        .add_sized([28., 26.], egui::Button::new("").frame_when_inactive(false))
+        .add_sized(
+            [design::PANEL_BUTTON_WIDTH, design::CONTROL_HEIGHT],
+            egui::Button::new("").frame_when_inactive(false),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(format!("{action} {side}\nHide or restore panels  ⌘\\"));
     r.widget_info(|| {

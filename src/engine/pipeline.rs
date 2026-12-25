@@ -132,7 +132,19 @@ impl RenderContext {
         let mut job = request.prepare(&mut self.cache, adjusted)?;
         let mut frame = job.clean_frame(&mut self.cache);
         if job.finishing {
-            self.finish(&mut frame, &job.params);
+            let layout = job.export.unwrap();
+            let step = |pitch: f64, actual: usize, target: usize| {
+                if job.params.draws_cells() {
+                    (pitch * actual as f64 / target as f64).round().max(1.) as usize
+                } else {
+                    1
+                }
+            };
+            let pitch = (
+                step(layout.pitch.0, frame.width, layout.size.0),
+                step(layout.pitch.1, frame.height, layout.size.1),
+            );
+            self.finish(&mut frame, &job.params, pitch, job.history.map(|(_, m)| m));
         }
         if let Some((_, max_side)) = job.preview {
             frame.fit_texture(max_side);
@@ -140,7 +152,13 @@ impl RenderContext {
         Ok(frame)
     }
 
-    fn finish(&mut self, frame: &mut RenderedFrame, p: &Params) {
+    fn finish(
+        &mut self,
+        frame: &mut RenderedFrame,
+        p: &Params,
+        pitch: (usize, usize),
+        memory: Option<&mut Memory>,
+    ) {
         if p.print.enabled {
             print::composite(
                 p,
@@ -150,13 +168,7 @@ impl RenderContext {
                 frame.cover,
             );
         }
-        effects::apply_packed(
-            &p.effects,
-            &mut frame.px,
-            frame.width,
-            frame.height,
-            &mut self.planes,
-        );
+        effects::apply_packed(p, frame, pitch, &mut self.planes, memory);
     }
 }
 
@@ -206,7 +218,14 @@ impl<'a> RenderRequest<'a> {
         } else {
             Some(layout(original, &p, output)?)
         };
-        let history = history.filter(|(amount, _)| *amount > 0.);
+        let mut history = history;
+        if let Some((_, m)) = &mut history {
+            m.trails.retain(|t| {
+                !clean && !adjusted && p.effects.iter().any(|e| e.id == t.id && e.persistent())
+            });
+        }
+        let history =
+            history.filter(|(amount, _)| *amount > 0. || p.effects.iter().any(|e| e.persistent()));
         let finishing = !adjusted
             && !clean
             && (p.print.enabled || p.effects.iter().any(|e| !e.before && e.active()));
@@ -260,7 +279,11 @@ impl PreparedRender<'_> {
     fn rasterise(&mut self, cache: &mut PreviewCache) -> RenderedFrame {
         let p = &mut self.params;
         let preview = self.preview;
-        let mut history = self.history.take();
+        let mut history = self
+            .history
+            .as_mut()
+            .filter(|(a, _)| *a > 0.)
+            .map(|(a, m)| (*a, &mut **m));
         let picture;
         let (src, adj) = match self.target {
             Target::Production(src) => (src, Arc::new(adjust(src, p))),

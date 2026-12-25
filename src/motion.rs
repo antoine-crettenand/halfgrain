@@ -4,7 +4,7 @@ use crate::{
     engine::effects::Field,
     engine::{self, Source},
     files::Result,
-    params::{Mode, Output, Params, Swatch},
+    params::{Algorithm, Mode, Output, Params, Swatch},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +13,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
 };
-pub use video::movie_export_available;
+pub use video::{lossless_mp4_available, movie_export_available};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,40 +225,85 @@ impl Track {
     }
 
     pub fn value(&self, frame: usize) -> Option<f64> {
-        let (a, b, t) = segment(&self.keys, self.ease, self.repeat, frame)?;
+        self.sample(frame, None)
+    }
+
+    fn sample(&self, frame: usize, period: Option<(usize, usize)>) -> Option<f64> {
+        let (a, b, t) = segment(&self.keys, self.ease, self.repeat, frame, period)?;
         Some(a * (1. - t) + b * t)
     }
 }
 
-fn segment<T>(
+impl Repeat {
+    fn frame(self, frame: usize, first: usize, last: usize) -> usize {
+        if frame <= last || first == last {
+            return frame.clamp(first, last);
+        }
+        let span = last - first;
+        let elapsed = frame - first;
+        match self {
+            Self::Once => last,
+            Self::Loop => first + elapsed % span,
+            Self::PingPong => {
+                let phase = elapsed % (2 * span);
+                first + phase.min(2 * span - phase)
+            }
+        }
+    }
+}
+
+fn loop_segment<T: PartialEq>(
+    keys: &BTreeMap<usize, T>,
+    ease: Ease,
+    frame: usize,
+    (start, end): (usize, usize),
+) -> Option<(&T, &T, f64)> {
+    let mut active = keys.range(start..end);
+    let (&head, initial) = active.next()?;
+    let Some((&last, closing)) = active.next_back() else {
+        return Some((initial, initial, 0.));
+    };
+    // A matching closing key sits one tick beyond the last rendered frame.
+    if head == start && last + 1 == end && initial == closing {
+        let (&i, a) = active.next_back().unwrap_or((&head, initial));
+        return (frame >= i).then(|| {
+            (
+                a,
+                closing,
+                ease.apply((frame - i) as f64 / (end - i) as f64),
+            )
+        });
+    }
+    if (head..=last).contains(&frame) {
+        return None;
+    }
+    let n = end - start;
+    let elapsed = (frame + n - last) % n;
+    Some((
+        closing,
+        initial,
+        ease.apply(elapsed as f64 / (n + head - last) as f64),
+    ))
+}
+
+fn segment<T: PartialEq>(
     keys: &BTreeMap<usize, T>,
     ease: Ease,
     repeat: Repeat,
     frame: usize,
+    period: Option<(usize, usize)>,
 ) -> Option<(&T, &T, f64)> {
-    let (&first, v0) = keys.first_key_value()?;
-    let (&last, v1) = keys.last_key_value()?;
-    if frame <= first {
-        return Some((v0, v0, 0.));
+    if let Some(period) = period
+        && let Some(segment) = loop_segment(keys, ease, frame, period)
+    {
+        return Some(segment);
     }
-    let span = last - first;
-    let frame = match repeat {
-        _ if frame <= last => frame,
-        Repeat::Once => return Some((v1, v1, 0.)),
-        _ if span == 0 => return Some((v1, v1, 0.)),
-        Repeat::Loop => first + (frame - first) % span,
-        Repeat::PingPong => {
-            let m = (frame - first) % (2 * span);
-            first + if m <= span { m } else { 2 * span - m }
-        }
-    };
+    let frame = repeat.frame(frame, *keys.first_key_value()?.0, *keys.last_key_value()?.0);
     let (&i, a) = keys.range(..=frame).next_back()?;
-    let Some((&j, b)) = keys.range(frame..).next() else {
-        return Some((a, a, 0.));
-    };
-    if i == j {
+    if frame == i {
         return Some((a, a, 0.));
     }
+    let (&j, b) = keys.range(frame..).next()?;
     Some((a, b, ease.apply((frame - i) as f64 / (j - i) as f64)))
 }
 
@@ -268,11 +313,24 @@ pub struct PaletteTrack {
     pub ease: Ease,
     pub repeat: Repeat,
     pub keys: BTreeMap<usize, Vec<Swatch>>,
+    pub recolour: bool,
 }
 
 impl PaletteTrack {
     pub fn value(&self, frame: usize) -> Option<Vec<Swatch>> {
-        let (a, b, t) = segment(&self.keys, self.ease, self.repeat, frame)?;
+        self.sample(frame, None)
+    }
+
+    fn sample(&self, frame: usize, period: Option<(usize, usize)>) -> Option<Vec<Swatch>> {
+        let (a, b, t) = segment(&self.keys, self.ease, self.repeat, frame, period)?;
+        if self.recolour {
+            let mut inks = self.keys.first_key_value()?.1.clone();
+            for (i, ink) in inks.iter_mut().enumerate() {
+                let colour = |key: &[Swatch]| key.get(i).map_or(ink.print, |s| s.print);
+                ink.print = engine::mix_oklab(colour(a), colour(b), t);
+            }
+            return Some(inks);
+        }
         let near = if t < 0.5 { a } else { b };
         Some(
             near.iter()
@@ -318,10 +376,8 @@ impl Format {
     }
     pub fn hint(self) -> &'static str {
         match self {
-            Format::Mp4 => {
-                "H.264 tuned to keep fine dots. Plays everywhere. Odd sizes gain one pixel."
-            }
-            Format::ProRes => "ProRes 4444 in a .mov: exact colour and transparency, large files",
+            Format::Mp4 => "H.264 · Auto enlarges native pixels 2× or 4× when space allows.",
+            Format::ProRes => "ProRes 4444 · High colour fidelity and transparency. Large files.",
             Format::Gif => "Animated GIF, up to 100 fps",
             Format::Webp => "Lossless animated WebP",
             Format::Frames => "A new folder of numbered, lossless PNGs",
@@ -357,24 +413,36 @@ impl Format {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mp4Quality {
+    #[default]
+    Compatible,
+    Lossless,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Timeline {
     pub clip: Option<Clip>,
     pub frames: usize,
+    pub start_frame: usize,
     pub fps: usize,
     pub animate_seed: bool,
+    pub seamless: bool,
     pub smoothing: f64,
     pub format: Format,
+    pub mp4_quality: Mp4Quality,
     pub tracks: Vec<Track>,
     pub palette: PaletteTrack,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaletteKey<'a> {
     params: Params,
+    start_frame: usize,
     frames: usize,
     fps: usize,
     animate_seed: bool,
+    seamless: bool,
     clip: Option<Clip>,
     tracks: std::borrow::Cow<'a, [Track]>,
 }
@@ -383,9 +451,11 @@ impl PaletteKey<'_> {
         PaletteKey {
             tracks: std::borrow::Cow::Owned(self.tracks.into_owned()),
             params: self.params,
+            start_frame: self.start_frame,
             frames: self.frames,
             fps: self.fps,
             animate_seed: self.animate_seed,
+            seamless: self.seamless,
             clip: self.clip,
         }
     }
@@ -419,10 +489,13 @@ impl Default for Timeline {
         Self {
             clip: None,
             frames: 72,
+            start_frame: 0,
             fps: 24,
             animate_seed: false,
+            seamless: false,
             smoothing: 0.,
             format: Format::Mp4,
+            mp4_quality: Mp4Quality::Compatible,
             tracks: Vec::new(),
             palette: PaletteTrack::default(),
         }
@@ -432,9 +505,33 @@ impl Default for Timeline {
 pub struct FrameRaster {
     size: (usize, usize),
     output: Output,
+    movie_scale: usize,
+}
+
+fn auto_movie_scale((w, h): (usize, usize)) -> usize {
+    let long = w.max(h);
+    let short = w.min(h);
+    if long <= 480 && short <= 270 {
+        4
+    } else if long <= 1920 && short <= 1080 {
+        2
+    } else {
+        1
+    }
 }
 
 impl FrameRaster {
+    pub fn movie_scale(self) -> usize {
+        self.movie_scale
+    }
+
+    pub fn movie_size(self) -> (usize, usize) {
+        (
+            self.size.0 * self.movie_scale,
+            self.size.1 * self.movie_scale,
+        )
+    }
+
     pub fn output(self, src: &Source, p: &Params) -> Output {
         if engine::layout(src, p, self.output).is_ok_and(|plan| plan.size == self.size) {
             self.output
@@ -446,11 +543,29 @@ impl FrameRaster {
 }
 
 impl Timeline {
+    pub fn output_frames(&self) -> usize {
+        self.frames.saturating_sub(self.start_frame)
+    }
+
+    pub fn lossless_mp4(&self) -> bool {
+        self.format == Format::Mp4 && self.mp4_quality == Mp4Quality::Lossless
+    }
+
     pub fn raster(&self, src: &Source, base: &Params) -> Result<FrameRaster> {
-        let first = self.sample(base, 0);
+        let first = self.sample(base, self.start_frame);
         let output = base.output.resolved(&first);
         let size = engine::layout(src, &first, output)?.size;
-        Ok(FrameRaster { size, output })
+        let movie_scale = match (self.format, base.output, output) {
+            (Format::Mp4 | Format::ProRes, Output::Auto, Output::Native(1)) => {
+                auto_movie_scale(size)
+            }
+            _ => 1,
+        };
+        Ok(FrameRaster {
+            size,
+            output,
+            movie_scale,
+        })
     }
 
     pub fn next_effect_id(&self, effects: &[engine::effects::Effect]) -> u32 {
@@ -469,6 +584,7 @@ impl Timeline {
 
     pub fn validate(&self) -> Result<()> {
         if !(2..=36000).contains(&self.frames)
+            || self.start_frame >= self.frames
             || !(1..=120).contains(&self.fps)
             || self.last_key().is_some_and(|k| k >= self.frames)
             || !(0.0..=100.0).contains(&self.smoothing)
@@ -486,20 +602,65 @@ impl Timeline {
         }
         Ok(())
     }
+    pub fn looping(&self) -> bool {
+        self.seamless && self.clip.is_none()
+    }
+
+    pub fn recolouring(&self, mode: Mode) -> bool {
+        mode == Mode::Indexed && self.palette.recolour && !self.palette.keys.is_empty()
+    }
+
+    pub fn smoothing_amount(&self, mode: Mode) -> f64 {
+        if self.looping() || self.recolouring(mode) {
+            0.
+        } else {
+            self.smoothing / 100.
+        }
+    }
+
     pub fn sample(&self, base: &Params, frame: usize) -> Params {
+        let n = self.output_frames().max(1);
+        let period =
+            (self.looping() && frame >= self.start_frame && self.start_frame < self.frames)
+                .then_some((self.start_frame, self.frames));
+        let frame = period.map_or(frame, |(start, _)| start + (frame - start) % n);
         let mut p = base.clone();
         p.time = frame as f64 / self.fps.max(1) as f64;
+        if period.is_some() && p.temporal.kind != engine::temporal::MotionKind::Off {
+            let speed = p.temporal.speed;
+            if speed != 0. {
+                let cycles = (speed.abs() * n as f64 / self.fps.max(1) as f64)
+                    .round()
+                    .max(1.);
+                p.time = ((frame - self.start_frame) as f64 * cycles % n as f64)
+                    / n as f64
+                    / speed.abs();
+            }
+        }
         for track in &self.tracks {
-            if let Some(v) = track.value(frame) {
+            if let Some(v) = track.sample(frame, period) {
                 track.property.set(&mut p, v);
             }
         }
         if p.mode == Mode::Indexed
-            && let Some(inks) = self.palette.value(frame)
+            && let Some(inks) = self.palette.sample(frame, period)
         {
+            if self.palette.recolour
+                && matches!(
+                    p.algorithm,
+                    Algorithm::GridDiffusion | Algorithm::Vertical | Algorithm::Horizontal
+                )
+            {
+                p.recolour_reference = self
+                    .palette
+                    .keys
+                    .values()
+                    .next()
+                    .map(|inks| inks.iter().take(256).map(|s| s.print).collect());
+            }
             p.palette = Some(inks);
         }
-        if self.animate_seed {
+        if self.animate_seed && period.is_none() {
             for e in &mut p.effects {
                 e.seed = e.seed.wrapping_add(frame as u32) % 10_000;
             }
@@ -541,9 +702,11 @@ impl Timeline {
                 ink_edits: base.ink_edits.clone(),
                 ..base.adjust_key()
             },
+            start_frame: self.start_frame,
             frames: self.frames,
             fps: self.fps,
             animate_seed: self.animate_seed,
+            seamless: self.seamless,
             clip: self.clip.clone(),
             tracks: std::borrow::Cow::Borrowed(&self.tracks),
         })
@@ -559,14 +722,16 @@ impl Timeline {
             return Ok(None);
         }
         let video = self.clip.as_ref().map(|c| c.path.as_path());
-        let n = PALETTE_FRAMES.min(self.frames).max(1);
+        let count = self.output_frames();
+        let n = PALETTE_FRAMES.min(count).max(1);
         let picks: Vec<usize> = (0..n)
             .map(|i| {
-                if n == 1 {
-                    0
-                } else {
-                    (i * (self.frames - 1) + (n - 1) / 2) / (n - 1)
-                }
+                self.start_frame
+                    + if n == 1 {
+                        0
+                    } else {
+                        (i * (count - 1) + (n - 1) / 2) / (n - 1)
+                    }
             })
             .collect();
         let first = self.clip.as_ref().map_or(0, |c| c.start(self.fps));
@@ -611,6 +776,27 @@ impl VideoReader {
         first: usize,
         count: usize,
     ) -> Result<Self> {
+        Self::start(path, size, fps, first, count, video::Input::Frames)
+    }
+
+    pub fn open_preview(
+        path: &Path,
+        size: (usize, usize),
+        fps: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<Self> {
+        Self::start(path, size, fps, first, count, video::Input::Preview)
+    }
+
+    fn start(
+        path: &Path,
+        size: (usize, usize),
+        fps: usize,
+        first: usize,
+        count: usize,
+        input: video::Input,
+    ) -> Result<Self> {
         let (width, height) = size;
         if !path.is_file() {
             return Err("Video file missing. Reattach it in Timeline.".into());
@@ -623,7 +809,7 @@ impl VideoReader {
         {
             return Err("Invalid video dimensions or timing".into());
         }
-        let mut cmd = video::input(path, fps, first, Some(size), count, false)?;
+        let mut cmd = video::input(path, fps, first, Some(size), count, input)?;
         let child = cmd
             .stdout(Stdio::piped())
             .spawn()
@@ -718,8 +904,13 @@ fn video_input(
     first: usize,
     size: Option<(usize, usize)>,
     count: usize,
+    input: video::Input,
 ) -> Command {
     let mut cmd = ffmpeg();
+    if matches!(input, video::Input::Preview) {
+        // Frame threading queues decoded pictures before the first one can be displayed.
+        cmd.args(["-threads:v", "2"]);
+    }
     let seek = (first / fps).saturating_sub(1);
     if seek > 0 {
         cmd.args(["-ss", &seek.to_string()]);
@@ -754,7 +945,7 @@ pub fn poster(clip: &Clip, thumbnail: bool) -> Result<Vec<u8>> {
         clip.first,
         thumbnail.then_some((640, 360)),
         1,
-        true,
+        video::Input::Poster,
     )?;
     let output = cmd
         .output()

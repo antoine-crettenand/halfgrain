@@ -5,7 +5,7 @@ fn colour_mode_menu_places_indexed_spread_before_the_palette() {
     let mut desk = Desk::new();
     desk.open_controls("Tonal");
     desk.open_controls("Indexed");
-    assert_eq!(desk.app.params.mode, Mode::Indexed);
+    assert_eq!(desk.app.store.active.params.mode, Mode::Indexed);
     let labels = desk.draw(vec![]);
     let row = |name: &str| {
         labels
@@ -20,7 +20,7 @@ fn colour_mode_menu_places_indexed_spread_before_the_palette() {
     assert!(row("Spread").left() > row("Mode").left());
     desk.open_controls("Indexed");
     desk.open_controls("Tonal");
-    assert_eq!(desk.app.params.mode, Mode::Tonal);
+    assert_eq!(desk.app.store.active.params.mode, Mode::Tonal);
     assert!(!desk.draw(vec![]).iter().any(|(s, _)| s == "Spread"));
 }
 
@@ -49,7 +49,7 @@ fn rgb_and_cmyk_show_only_their_own_colour_controls() {
         assert!(at.x < 1380.);
         desk.press(at, true);
         desk.press(at, false);
-        assert_eq!(desk.app.params.levels, level);
+        assert_eq!(desk.app.store.active.params.levels, level);
     }
     for mode in [Mode::Rgb, Mode::Cmyk] {
         if mode == Mode::Cmyk {
@@ -64,15 +64,15 @@ fn rgb_and_cmyk_show_only_their_own_colour_controls() {
         assert_eq!(has("Transparent"), mode == Mode::Cmyk);
     }
     desk.open_controls("Transparent");
-    assert!(desk.app.params.knockout);
-    assert_eq!(desk.app.params.levels, 6);
+    assert!(desk.app.store.active.params.knockout);
+    assert_eq!(desk.app.store.active.params.levels, 6);
 }
 
 #[test]
 fn tonal_ink_count_keeps_colours_and_background_aligned() {
     let mut desk = Desk::new();
-    desk.app.params.midtones = [70, 90, 120];
-    let initial = desk.app.params.clone();
+    desk.app.store.active.params.midtones = [70, 90, 120];
+    let initial = desk.app.store.active.params.clone();
     for n in [3, 2, 1] {
         let labels = desk.draw(vec![]);
         let y = labels
@@ -110,11 +110,11 @@ fn tonal_ink_count_keeps_colours_and_background_aligned() {
                 < 2.
         );
         assert!(background.right() < transparent.left() && transparent.right() < 1380.);
-        assert_eq!(desk.app.params.inks, n);
-        assert_eq!(desk.app.params.midtones, initial.midtones);
+        assert_eq!(desk.app.store.active.params.inks, n);
+        assert_eq!(desk.app.store.active.params.midtones, initial.midtones);
     }
     desk.open_controls("Transparent");
-    assert_ne!(desk.app.params.knockout, initial.knockout);
+    assert_ne!(desk.app.store.active.params.knockout, initial.knockout);
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn palette_saving_lives_in_the_library_and_keeps_the_source() {
     assert!(desk.app.selected.is_empty());
     for name in ["Charcoal", "Sampled"] {
         desk.settle();
-        let before = desk.app.params.clone();
+        let before = desk.app.store.active.params.clone();
         let inks = before
             .palette
             .as_ref()
@@ -140,19 +140,20 @@ fn palette_saving_lives_in_the_library_and_keeps_the_source() {
         );
         assert!(!labels.iter().any(|(s, r)| r.left() > 1000.
             && matches!(s.as_str(), "Palette name" | "Save" | "Match" | "From file…")));
+        desk.click_left("+");
         desk.type_in_library("Palette name", name);
         desk.click_left("Save");
         assert_eq!(desk.app.palettes.saved[name], inks);
-        assert_eq!(desk.app.params, before);
-        desk.click_left("Extract from current image");
+        assert_eq!(desk.app.store.active.params, before);
+        desk.click_left("Current image");
     }
 }
 
 #[test]
 fn palette_grid_preserves_adjustments() {
     let mut desk = Desk::new();
-    desk.app.params.size = 6.;
-    let before = desk.app.params.clone();
+    desk.app.store.active.params.size = 6.;
+    let before = desk.app.store.active.params.clone();
     desk.click_left("Palettes");
     let divider = pos2(244., 340.);
     desk.draw(vec![Event::PointerMoved(divider)]);
@@ -169,15 +170,18 @@ fn palette_grid_preserves_adjustments() {
     let left = desk.left_text("Lava lamp");
     let right = desk.left_text("Neon kana");
     assert!(left.x < right.x && (left.y - right.y).abs() < 2.);
-    assert_eq!(desk.app.params, before);
+    assert_eq!(desk.app.store.active.params, before);
     desk.click_left("Lava lamp");
-    assert_eq!(desk.app.params.mode, Mode::Indexed);
-    assert_eq!(desk.app.params.palette.as_ref().unwrap().len(), 4);
-    assert_eq!(desk.app.params.size, 6.);
-    assert_eq!(desk.app.undo.len(), 1);
-    assert_eq!(desk.app.undo[0].value, before);
-    desk.click_left("Extract from current image");
-    assert!(desk.app.params.palette.is_none());
+    assert_eq!(desk.app.store.active.params.mode, Mode::Indexed);
+    assert_eq!(
+        desk.app.store.active.params.palette.as_ref().unwrap().len(),
+        4
+    );
+    assert_eq!(desk.app.store.active.params.size, 6.);
+    assert_eq!(desk.app.store.active.undo.len(), 1);
+    assert_eq!(desk.app.store.active.undo[0].value, before);
+    desk.click_left("Current image");
+    assert!(desk.app.store.active.params.palette.is_none());
 }
 
 #[test]
@@ -204,11 +208,11 @@ fn picker_popup_edits_tonal_ink_and_dismisses_outside() {
     desk.press(at, true);
     desk.press(at, false);
     desk.draw(vec![]);
-    let before = desk.app.params.background;
+    let before = desk.app.store.active.params.background;
     let chip = at + vec2(0., 34.);
     desk.press(chip, true);
     desk.press(chip, false);
-    assert_ne!(desk.app.params.background, before);
+    assert_ne!(desk.app.store.active.params.background, before);
     let outside = desk.ctx.content_rect().center();
     desk.press(outside, true);
     desk.press(outside, false);
@@ -226,12 +230,12 @@ fn picker_samples_the_original_and_cancels_without_an_edit() {
     let source = desk.app.doc().unwrap().source.clone();
     let (w, h) = source.raster_size();
     let expected = source.rgb_at(w / 2, h / 2).map(|v| v.round() as u8);
-    let before = desk.app.undo.len();
+    let before = desk.app.store.active.undo.len();
     desk.open_controls("Sample");
     assert_eq!(desk.app.palettes.sampling, Some(0));
     desk.key(Key::Escape);
     assert!(desk.app.palettes.sampling.is_none());
-    assert_eq!(desk.app.undo.len(), before);
+    assert_eq!(desk.app.store.active.undo.len(), before);
     desk.app.view = Some((1.5, Vec2::INFINITY));
     desk.draw(vec![]);
     let at = desk.image_rect.unwrap().center();
@@ -239,10 +243,13 @@ fn picker_samples_the_original_and_cancels_without_an_edit() {
     desk.press(at, true);
     desk.press(at, false);
     assert!(desk.app.palettes.sampling.is_none());
-    assert_eq!(desk.app.params.palette.as_ref().unwrap()[0].print, expected);
-    assert_eq!(desk.app.undo.len(), before + 1);
+    assert_eq!(
+        desk.app.store.active.params.palette.as_ref().unwrap()[0].print,
+        expected
+    );
+    assert_eq!(desk.app.store.active.undo.len(), before + 1);
     desk.app.step_history(Step::Back);
-    assert_eq!(desk.app.params.palette, Some(inks));
+    assert_eq!(desk.app.store.active.params.palette, Some(inks));
 }
 
 #[test]
@@ -266,7 +273,7 @@ fn picker_edits_the_selected_ink_in_all_three_views() {
         desk.press(at, false);
         desk.draw(vec![]);
     };
-    let current = |desk: &Desk| desk.app.params.palette.as_ref().unwrap()[0].print;
+    let current = |desk: &Desk| desk.app.store.active.params.palette.as_ref().unwrap()[0].print;
     let rgb = tab(&mut desk, "RGB");
     click(&mut desk, rgb + vec2(0., 60.));
     let [red, green, blue] = current(&desk);
@@ -282,7 +289,7 @@ fn picker_edits_the_selected_ink_in_all_three_views() {
     click(&mut desk, swatches + vec2(0., 28.));
     assert_ne!(current(&desk), changed);
     assert_eq!(
-        desk.app.params.palette.as_ref().unwrap()[1],
+        desk.app.store.active.params.palette.as_ref().unwrap()[1],
         Swatch::new([0; 3])
     );
 }
@@ -319,7 +326,7 @@ fn swatch_shortcuts_remove_merge_and_undo() {
     };
     click(&mut desk, pos, Primary, Modifiers::NONE);
     assert_eq!(desk.app.selected, [0]);
-    assert!(desk.app.params.locked.is_empty());
+    assert!(desk.app.store.active.params.locked.is_empty());
     let labels = desk.draw(vec![]);
     assert!(labels.iter().any(|(s, _)| s == "Ink colour"));
     assert!(
@@ -328,28 +335,37 @@ fn swatch_shortcuts_remove_merge_and_undo() {
             .any(|(s, _)| matches!(s.as_str(), "Match" | "Print" | "Remove"))
     );
     click(&mut desk, pos, Primary, Modifiers::ALT);
-    assert_eq!(desk.app.params.locked, [[0; 3]]);
+    assert_eq!(desk.app.store.active.params.locked, [[0; 3]]);
     click(&mut desk, pos, Secondary, Modifiers::NONE);
-    assert!(desk.app.params.palette.as_ref().unwrap()[0].off);
+    assert!(desk.app.store.active.params.palette.as_ref().unwrap()[0].off);
     click(&mut desk, pos + vec2(33., 0.), Secondary, Modifiers::NONE);
-    assert!(!desk.app.params.palette.as_ref().unwrap()[1].off);
+    assert!(!desk.app.store.active.params.palette.as_ref().unwrap()[1].off);
     click(&mut desk, pos, Secondary, Modifiers::NONE);
-    assert_eq!(desk.app.params.palette.as_ref(), Some(&inks));
+    assert_eq!(desk.app.store.active.params.palette.as_ref(), Some(&inks));
     click(&mut desk, pos, Primary, Modifiers::ALT);
-    assert!(desk.app.params.locked.is_empty());
+    assert!(desk.app.store.active.params.locked.is_empty());
     click(&mut desk, pos, Secondary, Modifiers::ALT);
     assert!(desk.app.selected.is_empty());
-    assert_eq!(desk.app.params.palette.as_deref(), Some(&inks[1..]));
+    assert_eq!(
+        desk.app.store.active.params.palette.as_deref(),
+        Some(&inks[1..])
+    );
     click(&mut desk, pos, Secondary, Modifiers::ALT);
-    assert_eq!(desk.app.params.palette.as_deref(), Some(&inks[1..]));
+    assert_eq!(
+        desk.app.store.active.params.palette.as_deref(),
+        Some(&inks[1..])
+    );
     desk.app.step_history(Step::Back);
-    assert_eq!(desk.app.params.palette.as_ref(), Some(&inks));
+    assert_eq!(desk.app.store.active.params.palette.as_ref(), Some(&inks));
     desk.settle();
     click(&mut desk, pos, Primary, Modifiers::SHIFT);
     click(&mut desk, pos + vec2(33., 0.), Primary, Modifiers::COMMAND);
-    assert_eq!(desk.app.params.palette.as_ref().unwrap()[0].merged, Some(1));
+    assert_eq!(
+        desk.app.store.active.params.palette.as_ref().unwrap()[0].merged,
+        Some(1)
+    );
     desk.app.step_history(Step::Back);
-    assert_eq!(desk.app.params.palette, Some(inks));
+    assert_eq!(desk.app.store.active.params.palette, Some(inks));
 }
 
 #[test]
@@ -379,7 +395,7 @@ fn toggling_an_automatic_ink_keeps_the_colours_slider() {
             ]);
         }
         desk.settle();
-        assert!(desk.app.params.palette.is_none());
+        assert!(desk.app.store.active.params.palette.is_none());
         assert_eq!(desk.app.extracted.as_ref().unwrap()[0].off, off);
         assert!(
             desk.draw(vec![])
@@ -387,33 +403,36 @@ fn toggling_an_automatic_ink_keeps_the_colours_slider() {
                 .any(|(s, r)| s == "Colours" && *r == label)
         );
     }
-    let before = desk.app.params.colours;
+    let before = desk.app.store.active.params.colours;
     let (slider, _) = desk.row("Colours");
     desk.press(slider, true);
     desk.press(slider, false);
     desk.settle();
-    assert_ne!(desk.app.params.colours, before);
+    assert_ne!(desk.app.store.active.params.colours, before);
     assert_eq!(
         desk.app.extracted.as_ref().unwrap().len(),
-        desk.app.params.colours
+        desk.app.store.active.params.colours
     );
 }
 
 #[test]
 fn locking_an_automatic_colour_keeps_the_palette() {
     let mut desk = Desk::new();
-    desk.app.params.mode = Mode::Indexed;
+    desk.app.store.active.params.mode = Mode::Indexed;
     desk.app.refresh();
     desk.settle();
     let before = desk.app.extracted.clone().unwrap();
     desk.app.toggle_lock(before[4].source);
     desk.app.refresh();
-    assert_eq!(desk.app.params.locked, [before[4].source]);
-    assert!(desk.app.params.palette.is_none(), "still automatic");
+    assert_eq!(desk.app.store.active.params.locked, [before[4].source]);
+    assert!(
+        desk.app.store.active.params.palette.is_none(),
+        "still automatic"
+    );
     desk.settle();
     assert_eq!(desk.app.extracted.as_ref(), Some(&before));
     for n in [2, 5, 20] {
-        desk.app.params.colours = n;
+        desk.app.store.active.params.colours = n;
         desk.app.refresh();
         desk.settle();
         let now = desk.app.extracted.clone().unwrap();
@@ -448,7 +467,7 @@ fn automatic_ink_picker_keeps_slider_and_original_matches() {
     expected[2].print = desk.app.extracted.as_ref().unwrap()[2].print;
     assert_ne!(expected[2].print, before[2].print);
     assert_eq!(desk.app.extracted.as_ref(), Some(&expected));
-    assert!(desk.app.params.palette.is_none());
+    assert!(desk.app.store.active.params.palette.is_none());
     let labels = desk.draw(vec![]);
     for name in ["Current image", "Colours"] {
         assert!(labels.iter().any(|(s, _)| s == name));
@@ -465,15 +484,15 @@ fn automatic_ink_picker_keeps_slider_and_original_matches() {
     desk.settle();
     expected[1].print = [28, 88, 163];
     assert_eq!(desk.app.extracted.as_ref(), Some(&expected));
-    assert!(desk.app.params.palette.is_none());
-    let original_count = desk.app.params.colours;
-    desk.app.params.colours = original_count - 1;
+    assert!(desk.app.store.active.params.palette.is_none());
+    let original_count = desk.app.store.active.params.colours;
+    desk.app.store.active.params.colours = original_count - 1;
     desk.app.refresh();
     desk.settle();
     let reduced = desk.app.extracted.as_ref().unwrap();
     assert_eq!(reduced.len(), original_count - 1);
     assert!(reduced.iter().any(|ink| ink.print != ink.source));
-    desk.app.params.colours = original_count;
+    desk.app.store.active.params.colours = original_count;
     desk.app.refresh();
     desk.settle();
     assert_eq!(desk.app.extracted.as_ref(), Some(&expected));
@@ -496,9 +515,89 @@ fn arrows_browse_palette_rows_and_leave_text_edits_alone() {
         (Key::ArrowUp, 0),
     ] {
         desk.key(key);
-        assert_eq!(desk.app.params.palette.as_ref(), Some(&group[index].1));
+        assert_eq!(
+            desk.app.store.active.params.palette.as_ref(),
+            Some(&group[index].1)
+        );
     }
+    desk.click_left("+");
     desk.type_in_library("Palette name", "Proof");
     desk.key(Key::ArrowRight);
-    assert_eq!(desk.app.params.palette.as_ref(), Some(&group[0].1));
+    assert_eq!(
+        desk.app.store.active.params.palette.as_ref(),
+        Some(&group[0].1)
+    );
+}
+
+#[test]
+fn saved_palette_arrows_cross_into_presets_and_removal_keeps_current_inks() {
+    let mut desk = Desk::new();
+    let inks = vec![Swatch::new([1; 3]), Swatch::new([192; 3])];
+    desk.app.palettes.saved.insert("Proof".into(), inks.clone());
+    desk.click_left("Palettes");
+    desk.app
+        .palettes
+        .saved
+        .insert("Study".into(), vec![Swatch::new([90; 3])]);
+    let proof = desk.left_text("Proof");
+    let study = desk.left_text("Study");
+    assert!(proof.x < study.x && (proof.y - study.y).abs() < 2.);
+    desk.click_left("Proof");
+    assert_eq!(desk.app.store.active.params.palette.as_ref(), Some(&inks));
+    desk.key(Key::ArrowDown);
+    assert_eq!(
+        desk.app.store.active.params.palette.as_ref(),
+        Some(&crate::palettes::collections()[0].palettes[0].1)
+    );
+    desk.key(Key::ArrowUp);
+    assert_eq!(desk.app.store.active.params.palette.as_ref(), Some(&inks));
+    for name in ["Study", "Proof"] {
+        let pos = desk.left_text(name);
+        for pressed in [true, false] {
+            desk.draw(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        desk.draw(vec![]);
+        let at = desk
+            .draw(vec![])
+            .into_iter()
+            .find(|(text, _)| text == "Remove palette")
+            .unwrap()
+            .1
+            .center();
+        desk.press(at, true);
+        desk.press(at, false);
+        assert!(!desk.app.palettes.saved.contains_key(name));
+        assert_eq!(desk.app.store.active.params.palette.as_ref(), Some(&inks));
+    }
+}
+
+#[test]
+fn palette_name_is_inline_and_keyboard_operable() {
+    let mut desk = Desk::new();
+    desk.click_left("Palettes");
+    desk.click_left("Lava lamp");
+    desk.key(Key::ArrowUp);
+    assert!(desk.app.store.active.params.palette.is_none());
+    desk.key(Key::ArrowDown);
+    let inks = desk.app.store.active.params.palette.clone().unwrap();
+    desk.click_left("My palettes");
+    desk.click_left("+");
+    desk.draw(vec![Event::Text("Draft".into())]);
+    assert_eq!(desk.app.palettes.name.as_deref(), Some("Draft"));
+    desk.key(Key::Escape);
+    assert!(desk.app.palettes.name.is_none());
+    assert!(desk.app.palettes.saved.is_empty());
+    desk.click_left("+");
+    desk.draw(vec![Event::Text("Proof".into())]);
+    desk.key(Key::Enter);
+    assert_eq!(desk.app.palettes.saved["Proof"], inks);
+    assert!(desk.app.palettes.name.is_none());
 }

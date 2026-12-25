@@ -127,3 +127,57 @@ fn saving_does_not_replace_a_symbolic_link() {
         assert_eq!(fs::read(&target).unwrap(), fs::read(EMBEDDED).unwrap());
     });
 }
+
+#[test]
+fn relink_marks_only_a_changed_source_path_and_rejects_changed_pixels() {
+    sandbox("relink", |dir| {
+        let source = Project::open(Path::new(EMBEDDED), None).unwrap().source;
+        let media = dir.join("original.png");
+        fs::write(&media, &source.bytes).unwrap();
+        let opened = Project::open_document(Path::new(LINKED), Some(&media)).unwrap();
+        assert!(opened.relinked);
+
+        let path = dir.join("saved.halfgrain");
+        opened.project.save(&path, true, false).unwrap();
+        assert!(!Project::open_document(&path, None).unwrap().relinked);
+        assert!(
+            !Project::open_document(&path, Some(&media))
+                .unwrap()
+                .relinked
+        );
+        let moved = dir.join("moved.png");
+        fs::rename(&media, &moved).unwrap();
+        let reopened = Project::open_document(&path, Some(&moved)).unwrap();
+        assert!(reopened.relinked);
+        assert_eq!(reopened.project.source.bytes, source.bytes);
+
+        let mut changed = source.bytes.to_vec();
+        changed[0] ^= 1;
+        fs::write(&moved, changed).unwrap();
+        assert!(Project::open_document(&path, Some(&moved)).is_err());
+        let copy = dir.join("copy.halfgrain");
+        assert!(reopened.project.save(&copy, true, false).is_err());
+        assert!(!copy.exists());
+    });
+}
+
+#[test]
+fn seamless_loop_preserves_inactive_settings_on_reopen() {
+    sandbox("loop", |dir| {
+        let mut project = Project::open(Path::new(EMBEDDED), None).unwrap();
+        let t = &mut project.session.timeline;
+        t.frames = 240;
+        t.start_frame = 12;
+        t.fps = 30;
+        t.animate_seed = true;
+        t.smoothing = 37.;
+        t.seamless = true;
+        t.palette.recolour = true;
+        t.mp4_quality = halfgrain::motion::Mp4Quality::Lossless;
+        let path = dir.join("loop.halfgrain");
+        project.save(&path, false, false).unwrap();
+        let reopened = Project::open(&path, None).unwrap();
+        assert!(reopened.session.timeline.looping());
+        assert_eq!(reopened.session.timeline, project.session.timeline);
+    });
+}

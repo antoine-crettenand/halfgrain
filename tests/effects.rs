@@ -163,3 +163,159 @@ fn animated_paper_uses_the_selected_seed_on_frame_zero() {
     assert_eq!(timeline.sample(&p, 0).print.seed, p.print.seed);
     assert_eq!(timeline.sample(&p, 1).print.seed, 0);
 }
+
+#[test]
+fn diffusion_effects_work_on_small_grids_and_scale_with_cells() {
+    let src = picture();
+    let mut p = Params {
+        size: 2.,
+        ..Default::default()
+    };
+    let render = |p: &Params, k| {
+        RenderRequest::production(&src, p, Output::Native(k))
+            .render()
+            .unwrap()
+    };
+    let clean = render(&p, 1);
+    let inks: HashSet<_> = clean.px.iter().copied().collect();
+    assert_eq!(inks.len(), 2);
+    use EffectKind::*;
+    for kind in [
+        Chromatic, Crt, Sort, Blocks, Slices, Erosion, Separation, Phosphor,
+    ] {
+        p.effects = vec![Effect::new(kind)];
+        let small = render(&p, 1);
+        assert!(small.px != clean.px, "{kind:?} was invisible");
+        if matches!(kind, Sort | Blocks | Slices | Erosion | Separation) {
+            assert!(
+                small.px.iter().all(|v| inks.contains(v)),
+                "{kind:?} changed the inks"
+            );
+        }
+        if kind != Phosphor {
+            let big = render(&p, 4);
+            assert!(
+                big.px
+                    .iter()
+                    .enumerate()
+                    .all(|(i, v)| *v
+                        == small.px[i / big.width / 4 * small.width + i % big.width / 4]),
+                "{kind:?} split enlarged cells"
+            );
+        }
+    }
+}
+
+#[test]
+fn scanlines_keep_contrast_at_minimum_spacing_and_maximum_softness() {
+    let src = Source::new(8, 8, 8, 8, &[255; 256]);
+    let p = Params {
+        effects: vec![Effect {
+            size: 2.,
+            spread: 100.,
+            ..Effect::new(EffectKind::Crt)
+        }],
+        ..Default::default()
+    };
+    let frame = RenderRequest::production(&src, &p, Output::Auto)
+        .render()
+        .unwrap();
+    assert_ne!(frame.px[0], frame.px[8]);
+    assert_eq!(frame.px[0], frame.px[16]);
+}
+
+#[test]
+fn phosphor_history_is_optional_and_independent_of_smoothing() {
+    let white = Source::new(8, 8, 8, 8, &[255; 256]);
+    let black = Source::new(8, 8, 8, 8, &[0, 0, 0, 255].repeat(64));
+    let p = Params {
+        effects: vec![Effect {
+            angle: 50.,
+            ..Effect::new(EffectKind::Phosphor)
+        }],
+        ..Default::default()
+    };
+    let mut memory = halfgrain::engine::Memory::default();
+    let render = |src: &Source, m: &mut halfgrain::engine::Memory| {
+        RenderRequest::production(src, &p, Output::Auto)
+            .temporal(0., m)
+            .render()
+            .unwrap()
+            .px[9]
+            & 255
+    };
+    assert_eq!(render(&white, &mut memory), 255);
+    assert_eq!(render(&black, &mut memory), 128);
+    assert_eq!(render(&black, &mut memory), 64);
+    memory.clear();
+    assert_eq!(render(&black, &mut memory), 0);
+}
+
+#[test]
+fn selected_ink_moves_one_cell_and_survives_serialisation() {
+    let palette = [[0, 0, 0], [255, 0, 0], [255, 255, 255]];
+    let pixels: Vec<_> = [2, 1, 2, 0, 2]
+        .into_iter()
+        .flat_map(|i| {
+            let [r, g, b] = palette[i];
+            [r, g, b, 255]
+        })
+        .collect();
+    let src = Source::new(5, 1, 5, 1, &pixels);
+    let p = Params {
+        palette: Some(palette.map(Swatch::new).to_vec()),
+        effects: vec![Effect {
+            amount: 1.,
+            ink: 2,
+            ..Effect::new(EffectKind::Separation)
+        }],
+        ..base()
+    };
+    let restored: Params = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    let frame = RenderRequest::production(&src, &restored, Output::Auto)
+        .render()
+        .unwrap();
+    let rgb: Vec<_> = frame
+        .px
+        .into_iter()
+        .map(halfgrain::engine::unpack)
+        .collect();
+    assert_eq!(rgb, [2, 2, 1, 0, 2].map(|i| palette[i]));
+}
+
+#[test]
+fn vertical_separation_and_erosion_leave_transparent_paper() {
+    let mut pixels = [255; 5 * 5 * 4];
+    pixels[48..51].fill(0);
+    let src = Source::new(5, 5, 5, 5, &pixels);
+    let render = |effects| {
+        let p = Params {
+            mode: Mode::Tonal,
+            knockout: true,
+            effects,
+            ..Default::default()
+        };
+        RenderRequest::production(&src, &p, Output::Source)
+            .render()
+            .unwrap()
+            .px
+    };
+    let original = render(vec![]);
+    assert_eq!(original[12] >> 24, 255);
+    assert_eq!(original.iter().filter(|&&px| px != 0).count(), 1);
+    for (angle, target) in [(90., 17), (270., 7)] {
+        let shifted = render(vec![Effect {
+            angle,
+            amount: 1.,
+            ..Effect::new(EffectKind::Separation)
+        }]);
+        let mut expected = original.clone();
+        expected.swap(12, target);
+        assert_eq!(shifted, expected);
+    }
+    let worn = render(vec![Effect {
+        amount: 100.,
+        ..Effect::new(EffectKind::Erosion)
+    }]);
+    assert_eq!(worn, [0; 25]);
+}

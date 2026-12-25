@@ -269,6 +269,10 @@ pub struct Params {
     pub out_low: f64,
     pub out_high: f64,
     pub sharpen: f64,
+    pub sharpen_threshold: f64,
+    pub median: f64,
+    pub gaussian: f64,
+    pub grain_seed: usize,
     pub radius: f64,
     pub noise: f64,
     pub blur: f64,
@@ -299,6 +303,8 @@ pub struct Params {
     pub effects: Vec<crate::engine::effects::Effect>,
     pub temporal: crate::engine::temporal::Temporal,
     pub time: f64,
+    #[serde(skip)]
+    pub recolour_reference: Option<Vec<Rgb>>,
 }
 
 impl Default for Params {
@@ -328,6 +334,10 @@ impl Default for Params {
             out_low: 0.0,
             out_high: 255.0,
             sharpen: 0.0,
+            sharpen_threshold: 0.,
+            median: 0.,
+            gaussian: 0.,
+            grain_seed: 1,
             radius: 20.0,
             noise: 0.0,
             blur: 0.0,
@@ -354,6 +364,7 @@ impl Default for Params {
             effects: Vec::new(),
             temporal: Default::default(),
             time: 0.,
+            recolour_reference: None,
         }
     }
 }
@@ -383,6 +394,10 @@ impl Params {
             out_low: self.out_low,
             out_high: self.out_high,
             sharpen: self.sharpen,
+            sharpen_threshold: self.sharpen_threshold,
+            median: self.median,
+            gaussian: self.gaussian,
+            grain_seed: self.grain_seed,
             radius: self.radius,
             noise: self.noise.min(0.0),
             blur: self.blur,
@@ -425,6 +440,9 @@ impl Params {
         for v in [
             &mut self.bleed,
             &mut self.sharpen,
+            &mut self.sharpen_threshold,
+            &mut self.median,
+            &mut self.gaussian,
             &mut self.radius,
             &mut self.blur,
             &mut self.highlights_amount,
@@ -436,6 +454,7 @@ impl Params {
         }
         let fix =
             |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        self.grain_seed = self.grain_seed.min(9999);
         pct(&mut self.alpha_threshold);
         self.size = fix(self.size, 1.0, 25.0, 1.0);
         self.pixel = fix(self.pixel, 1.0, 25.0, 1.0);

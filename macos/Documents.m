@@ -18,6 +18,10 @@ extern void halfgrain_open_document(const char *path);
 }
 @end
 
+void halfgrain_set_window_srgb(NSView *view) {
+    view.window.colorSpace = NSColorSpace.sRGBColorSpace;
+}
+
 void halfgrain_install_documents(void) {
     @autoreleasepool {
         [NSNotificationCenter.defaultCenter

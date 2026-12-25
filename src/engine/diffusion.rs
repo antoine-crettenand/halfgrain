@@ -84,6 +84,7 @@ fn nearest(
         match_to,
         print,
         lut,
+        ..
     } = sys
     {
         let c = [v[0], v[1], v[2]].map(|v| v.clamp(-60.0, 315.0));

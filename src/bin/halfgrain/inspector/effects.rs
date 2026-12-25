@@ -1,12 +1,11 @@
 use super::*;
-use halfgrain::engine::effects::{Effect, EffectKind, Field};
+use halfgrain::engine::effects::{Control, Effect, EffectKind, Field};
 use halfgrain::engine::print::{Print, STOCKS};
-use halfgrain::params::MAX_EFFECTS;
+use halfgrain::params::{MAX_EFFECTS, Rgb};
 
 enum Action {
     Move(usize, bool, usize),
     Remove(usize),
-    Clear,
 }
 
 struct DragEffect(Option<u64>, u32);
@@ -53,10 +52,9 @@ fn remove_button(ui: &mut Ui, title: &str) -> bool {
     let label = format!("Remove {title}");
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
     let centre = rect.center();
+    design::hover(ui, &r, rect);
     let colour = if r.hovered() || r.has_focus() || r.is_pointer_button_down_on() {
-        let style = ui.style().interact(&r);
-        ui.painter().circle_filled(centre, 9., style.bg_fill);
-        style.fg_stroke.color
+        ui.style().interact(&r).fg_stroke.color
     } else {
         ui.visuals().weak_text_color()
     };
@@ -71,7 +69,7 @@ fn remove_button(ui: &mut Ui, title: &str) -> bool {
 }
 
 fn header(ui: &mut Ui, id: egui::Id, title: &str, hint: &str, on: &mut bool) -> bool {
-    let mut open = ui.data_mut(|d| d.get_temp::<bool>(id).unwrap_or(true));
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, true));
     let changed = ui
         .checkbox(on, "")
         .on_hover_text(format!("Enable or bypass {title}"))
@@ -90,10 +88,10 @@ fn header(ui: &mut Ui, id: egui::Id, title: &str, hint: &str, on: &mut bool) -> 
         }
     }
     if r.clicked() || changed {
-        ui.data_mut(|d| d.insert_temp(id, open));
+        ui.data_mut(|d| d.insert_persisted(id, open));
     }
-    let show = *on && open && !egui::DragAndDrop::has_payload_of_type::<DragEffect>(ui.ctx());
-    widgets::paint_heading(ui, &r, title, "", show, false, false);
+    let show = *on && open;
+    widgets::paint_heading(ui, &r, title, "", show, widgets::Heading::Subsection);
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, show, title));
     r.on_hover_text(hint)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -112,38 +110,79 @@ fn advanced(ui: &mut Ui, modified: bool) -> bool {
     )
 }
 
-fn controls(ui: &mut Ui, e: &mut Effect) {
-    for (field, c) in Field::ALL.into_iter().zip(e.kind.controls()) {
-        let Some(c) = c else { continue };
-        if e.kind == EffectKind::Sharpen
-            && field == Field::Size
-            && !advanced(ui, e.size != c.default || e.spread != 0.)
-        {
-            break;
+fn ink_picker(ui: &mut Ui, e: &mut Effect, inks: &[Rgb]) {
+    let selected = e
+        .ink
+        .checked_sub(1)
+        .and_then(|i| inks.get(i))
+        .map(|&c| halfgrain::params::hex(c))
+        .unwrap_or_else(|| "Auto".into());
+    menu(ui, "Ink", &selected, |ui| {
+        ui.selectable_value(&mut e.ink, 0, "Auto");
+        for (i, &c) in inks.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(12., 12.), Sense::hover());
+                ui.painter()
+                    .rect_filled(r, design::CHIP, Color32::from_rgb(c[0], c[1], c[2]));
+                ui.selectable_value(
+                    &mut e.ink,
+                    i + 1,
+                    format!("{}  {}", i + 1, halfgrain::params::hex(c)),
+                );
+            });
         }
-        let step = if c.max - c.min > 50. { 1. } else { 0.25 };
-        widgets::slider_with_help(
-            ui,
-            (c.label, c.suffix),
-            Some(c.hint),
-            e.get_mut(field),
-            c.min..=c.max,
-            step,
-            c.default,
-        );
-    }
+    });
+}
 
+fn effect_slider(ui: &mut Ui, value: &mut f64, c: &Control) {
+    widgets::slider_with_help(
+        ui,
+        (c.label, c.suffix),
+        Some(c.hint),
+        value,
+        c.min..=c.max,
+        c.step(),
+        c.default,
+    );
+}
+
+fn controls(ui: &mut Ui, e: &mut Effect, inks: &[Rgb]) {
+    let kind = e.kind;
+    if kind == EffectKind::Separation && !inks.is_empty() {
+        ink_picker(ui, e, inks);
+    }
+    let fields = e.controls();
+    let draw = |ui: &mut Ui, e: &mut Effect, detail: bool| {
+        for (field, control) in Field::ALL.into_iter().zip(&fields) {
+            if let Some(c) = control
+                && kind.is_advanced(field) == detail
+            {
+                effect_slider(ui, e.get_mut(field), c);
+            }
+        }
+    };
+    draw(ui, e, false);
+    if let Some(modified) = e.advanced_state(&fields)
+        && advanced(ui, modified)
+    {
+        draw(ui, e, true);
+        extra_controls(ui, e);
+    }
+}
+
+fn extra_controls(ui: &mut Ui, e: &mut Effect) {
+    use EffectKind::*;
     if e.kind.has_direction() {
-        ui.horizontal(|ui| {
-            widgets::row_label(ui, "Direction", widgets::LABEL);
-            segments(ui, &mut e.vertical, &[(false, "Rows"), (true, "Columns")]);
+        field(ui, "Direction", |ui| {
+            segments(ui, &mut e.vertical, &[(false, "Rows"), (true, "Columns")])
         });
     }
-    if matches!(
-        e.kind,
-        EffectKind::Slices | EffectKind::Split | EffectKind::Blocks
-    ) || (e.kind == EffectKind::Noise && advanced(ui, e.seed != 1))
-    {
+    if matches!(e.kind, Slices | Split) {
+        field(ui, "Shift", |ui| {
+            segments(ui, &mut e.kind, &[(Slices, "All inks"), (Split, "Channel")])
+        });
+    }
+    if e.kind.has_seed() {
         let mut seed = e.seed as usize;
         int_slider(ui, "Seed", &mut seed, 0..=9999, 1);
         e.seed = seed as u32;
@@ -156,6 +195,7 @@ fn preview_eye(ui: &mut Ui, mode: &mut Preview) {
     r.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, true, active, "Preview before dithering")
     });
+    design::hover(ui, &r, rect);
     let colour = if active {
         ui.visuals().selection.bg_fill
     } else if r.hovered() || r.has_focus() {
@@ -198,7 +238,7 @@ fn divider(ui: &mut Ui, algorithm: Algorithm) {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         format!("DITHERING  ·  {}", algorithm.label()),
-        egui::FontId::proportional(11.5),
+        egui::FontId::proportional(design::SMALL),
         accent,
     );
     let line = egui::Stroke::new(1., accent.gamma_multiply(0.45));
@@ -210,153 +250,140 @@ fn divider(ui: &mut Ui, algorithm: Algorithm) {
     }
 }
 
-fn empty_slot(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
-    let rect = rect.shrink(1.);
-    let colour = ui.visuals().weak_text_color();
-    ui.painter().extend(egui::Shape::dashed_line(
-        &[
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom(),
-            rect.left_bottom(),
-            rect.left_top(),
-        ],
-        egui::Stroke::new(1., colour.gamma_multiply(0.6)),
-        4.,
-        4.,
-    ));
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "Drop an effect here",
-        egui::FontId::proportional(11.5),
-        colour,
-    );
-}
-
 impl App {
-    fn add_menu(
-        &mut self,
-        ui: &mut Ui,
-        before: bool,
-        paper_id: egui::Id,
-        action: &mut Option<Action>,
-    ) {
-        let timeline = self.docs.get(self.current).map(|d| &d.book.timeline);
-        let effects = &mut self.params.effects;
-        let paper = &mut self.params.print;
-        if !before && !paper.present() {
+    fn add_menu(&mut self, ui: &mut Ui, folds: egui::Id) {
+        let finish_add = |ui: &mut Ui| {
+            ui.data_mut(|d| d.insert_persisted(egui::Id::unique(("fold", "effects")), true));
+            ui.close();
+        };
+        let (timeline, params) = self.store.timeline_and_params();
+        let effects = &mut params.effects;
+        let paper = &mut params.print;
+        if !paper.present() {
             if ui
                 .button("Paper and ink")
                 .on_hover_text("Simulate a printed surface after dithering")
                 .clicked()
             {
                 paper.enabled = true;
-                ui.data_mut(|d| d.insert_temp(paper_id, true));
-                ui.close();
+                ui.data_mut(|d| d.insert_persisted(folds.with("paper"), true));
+                finish_add(ui);
             }
             ui.separator();
         }
         ui.add_enabled_ui(effects.len() < MAX_EFFECTS, |ui| {
-            for (title, glitch) in [("Look", false), ("Glitch", true)] {
-                ui.weak(title);
-                for kind in EffectKind::ALL
-                    .into_iter()
-                    .filter(|k| k.is_glitch() == glitch)
-                {
+            use EffectKind::*;
+            let distortion = &[Sort, Slices, Blocks];
+            let groups: &[(&str, &[EffectKind])] = &[
+                ("Light", &[Glow, Phosphor, Crt, Chromatic]),
+                ("Ink", &[Erosion, Separation]),
+                ("Distortion", distortion),
+            ];
+            let mut choices = |ui: &mut Ui, kinds: &[EffectKind], before: bool| {
+                for &kind in kinds {
                     if ui.button(kind.label()).on_hover_text(kind.hint()).clicked() {
                         let mut e = Effect::new(kind);
                         e.id = timeline
                             .unwrap_or(&halfgrain::motion::Timeline::default())
                             .next_effect_id(effects);
                         e.before = before;
+                        ui.data_mut(|d| d.insert_persisted(folds.with((e.id, e.kind)), true));
                         effects.push(e);
-                        ui.close();
+                        finish_add(ui);
                     }
                 }
+            };
+            for &(title, kinds) in groups {
+                ui.weak(title);
+                choices(ui, kinds, false);
             }
+            ui.separator();
+            ui.menu_button("Before dithering", |ui| choices(ui, distortion, true));
         })
         .response
         .on_disabled_hover_text(format!("Maximum of {MAX_EFFECTS} effects"));
         if !effects.is_empty() || paper.present() {
             ui.separator();
             if ui.button("Clear all effects").clicked() {
-                *action = Some(Action::Clear);
+                effects.clear();
+                *paper = Default::default();
                 ui.close();
             }
         }
     }
 
-    fn stage_heading(
-        &mut self,
-        ui: &mut Ui,
-        before: bool,
-        paper_id: egui::Id,
-        action: &mut Option<Action>,
-    ) {
-        ui.horizontal(|ui| {
-            ui.set_height(26.);
-            ui.weak(if before {
-                "Before dithering"
-            } else {
-                "After dithering"
-            });
-            if before {
-                preview_eye(ui, &mut self.workspace.mode);
-            }
+    pub(super) fn effect_controls(&mut self, ui: &mut Ui, detail: &str) {
+        let doc = self.doc().map(|d| d.id);
+        let project = self.doc().and_then(|d| {
+            d.book
+                .path
+                .as_deref()
+                .or_else(|| d.book.timeline.clip.as_ref().map(|c| c.path.as_path()))
+        });
+        let folds = egui::Id::unique(("effect expansion", project));
+        let header = ui.horizontal(|ui| {
+            ui.set_height(30.);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().button_padding.y = 1.;
-                let plus = egui::Button::new(egui::RichText::new("+").size(17.))
+                let plus = egui::Button::new(egui::RichText::new("+").heading())
+                    .min_size(vec2(24., 24.))
                     .frame_when_inactive(false);
                 egui::containers::menu::MenuButton::from_button(plus)
                     .ui(ui, |ui| {
                         ui.spacing_mut().button_padding.y = 4.;
-                        self.add_menu(ui, before, paper_id, action);
+                        self.add_menu(ui, folds);
                     })
                     .0
-                    .on_hover_text(if before {
-                        "Add an effect before dithering"
-                    } else {
-                        "Add an effect after dithering"
-                    });
-            });
+                    .on_hover_text("Add effect");
+                preview_eye(ui, &mut self.workspace.mode);
+                ui.add_space(INSET as f32);
+                disclosure(ui, "effects", "Effects", detail, Some(
+                    "Effects run in order before or after dithering. SVG and ink layers stay clean.",
+                ))
+            }).inner
         });
-    }
-
-    pub(super) fn effect_controls(&mut self, ui: &mut Ui) {
-        let doc = self.doc().map(|d| d.id);
-        let paper_id = ui.scope_id().with(("paper expanded", doc));
-        let dragging = egui::DragAndDrop::has_payload_of_type::<DragEffect>(ui.ctx());
+        if !header.inner {
+            return;
+        }
         let mut action = None;
+        let p = &self.store.active.params;
+        let inks = halfgrain::engine::effects::ink_choices(
+            p,
+            p.palette.as_deref().or(self.extracted.as_deref()),
+        );
+        let has_before = self.store.active.params.effects.iter().any(|e| e.before);
         let stages = [true, false].map(|before| {
-            if !before {
-                divider(ui, self.params.algorithm);
+            if !before && has_before {
+                divider(ui, self.store.active.params.algorithm);
             }
-            let top = ui.next_widget_position().y;
-            ui.push_id(("stage", before), |ui| {
-                self.stage_heading(ui, before, paper_id, &mut action)
-            });
-            if !before && self.params.print.present() {
-                ui.push_id(("print", doc), |ui| self.print_controls(ui, paper_id));
+            let top = if before {
+                header.response.rect.top()
+            } else {
+                ui.next_widget_position().y
+            };
+            if !before && self.store.active.params.print.present() {
+                ui.push_id(("print", doc), |ui| {
+                    self.print_controls(ui, folds.with("paper"))
+                });
             }
-            let effects = &mut self.params.effects;
+            let effects = &mut self.store.active.params.effects;
             let mut rows = Vec::new();
             for (i, e) in effects
                 .iter_mut()
                 .enumerate()
                 .filter(|(_, e)| e.before == before)
             {
-                let row = ui.push_id(("effect", doc, e.id, e.kind.label()), |ui| {
-                    effect_row(ui, doc, e)
+                let group = if e.kind == EffectKind::Split {
+                    EffectKind::Slices
+                } else {
+                    e.kind
+                };
+                let row = ui.push_id(("effect", doc, e.id, group), |ui| {
+                    effect_row(ui, doc, folds.with((e.id, e.kind)), e, &inks)
                 });
                 if row.inner {
                     action = Some(Action::Remove(i));
                 }
                 rows.push((i, row.response.rect));
-            }
-            if dragging && rows.is_empty() {
-                empty_slot(ui);
             }
             EffectStage {
                 before,
@@ -365,23 +392,19 @@ impl App {
                 rows,
             }
         });
-        let action = drop_action(ui, doc, &self.params.effects, &stages).or(action);
-        let effects = &mut self.params.effects;
+        let action = drop_action(ui, doc, &self.store.active.params.effects, &stages).or(action);
+        let effects = &mut self.store.active.params.effects;
         match action {
             Some(Action::Move(i, before, slot)) => move_effect(effects, i, before, slot),
             Some(Action::Remove(i)) => {
                 effects.remove(i);
-            }
-            Some(Action::Clear) => {
-                effects.clear();
-                self.params.print = Default::default();
             }
             None => {}
         }
     }
 
     fn print_controls(&mut self, ui: &mut Ui, id: egui::Id) {
-        let p = &mut self.params.print;
+        let p = &mut self.store.active.params.print;
         let open = ui
             .horizontal(|ui| {
                 let open = header(
@@ -404,17 +427,17 @@ impl App {
     }
 
     fn print_parameters(&mut self, ui: &mut Ui) {
-        let p = &mut self.params.print;
+        let p = &mut self.store.active.params.print;
         paper_controls(ui, p);
         slider(ui, "Ink density", &mut p.density, 0.0..=200., 1., 100.);
         slider(ui, "Dot gain", &mut p.gain, 0.0..=100., 1., 0.);
         slider(ui, "Softness", &mut p.softness, 0.0..=100., 1., 0.);
-        let cmyk = self.params.mode == Mode::Cmyk;
+        let cmyk = self.store.active.params.mode == Mode::Cmyk;
         if cmyk && disclosure(ui, "registration", "Registration", "CMYK", None) {
-            registration_controls(ui, p, self.params.knockout);
+            registration_controls(ui, p, self.store.active.params.knockout);
         }
         wear_controls(ui, p);
-        if needs_seed(p, cmyk && !self.params.knockout) {
+        if needs_seed(p, cmyk && !self.store.active.params.knockout) {
             int_slider(ui, "Seed", &mut p.seed, 0..=99999, 1);
         }
     }
@@ -506,18 +529,12 @@ impl EffectStage {
     }
 }
 
-fn effect_row(ui: &mut Ui, doc: Option<u64>, e: &mut Effect) -> bool {
+fn effect_row(ui: &mut Ui, doc: Option<u64>, fold: egui::Id, e: &mut Effect, inks: &[Rgb]) -> bool {
     let mut remove = false;
     let open = ui
         .horizontal(|ui| {
             grip(ui, doc, e);
-            let open = header(
-                ui,
-                ui.scope_id().with("expanded"),
-                e.kind.label(),
-                e.kind.hint(),
-                &mut e.on,
-            );
+            let open = header(ui, fold, e.kind.label(), e.kind.hint(), &mut e.on);
             if remove_button(ui, e.kind.label()) {
                 remove = true;
             }
@@ -525,7 +542,7 @@ fn effect_row(ui: &mut Ui, doc: Option<u64>, e: &mut Effect) -> bool {
         })
         .inner;
     if open {
-        parameter_frame(ui).show(ui, |ui| controls(ui, e));
+        parameter_frame(ui).show(ui, |ui| controls(ui, e, inks));
     }
 
     remove
@@ -538,13 +555,13 @@ fn drag_label(ui: &mut Ui, pos: Pos2, label: &str) {
     ));
     let text = pen.layout_no_wrap(
         label.to_owned(),
-        egui::FontId::proportional(13.),
+        egui::FontId::proportional(design::BODY),
         ui.visuals().selection.stroke.color,
     );
     let at = pos + vec2(14., 12.);
     pen.rect_filled(
         Rect::from_min_size(at, text.size()).expand2(vec2(6., 3.)),
-        4.,
+        design::CONTROL,
         ui.visuals().selection.bg_fill,
     );
     pen.galley(at, text, ui.visuals().selection.stroke.color);
@@ -570,8 +587,21 @@ fn drop_action(
     if !ui.clip_rect().contains(pos) || !ui.max_rect().x_range().contains(pos.x) {
         return None;
     }
-    drag_label(ui, pos, effects[from].kind.label());
+    let kind = effects[from].kind;
+    let label = if !kind.after_only() && stages[0].rows.is_empty() {
+        if pos.y <= stages[0].bottom + 5. {
+            "Before dithering"
+        } else {
+            "↑ Drag to the top to apply before dithering"
+        }
+    } else {
+        kind.label()
+    };
+    drag_label(ui, pos, label);
     for stage in stages {
+        if stage.before && effects[from].kind.after_only() {
+            continue;
+        }
         let Some((slot, y)) = stage.insertion(from, pos.y) else {
             continue;
         };

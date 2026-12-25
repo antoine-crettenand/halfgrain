@@ -4,21 +4,24 @@ use super::*;
 fn typed_numbers_wait_and_make_one_undo_step() {
     let mut desk = Desk::new();
     let (slider, number) = desk.row("Pixel size");
-    let before = desk.app.params.clone();
+    let before = desk.app.store.active.params.clone();
     let revision = desk.app.revision;
     desk.type_into(number, "12");
-    assert_eq!(desk.app.params, before, "typing must not change settings");
+    assert_eq!(
+        desk.app.store.active.params, before,
+        "typing must not change settings"
+    );
     assert_eq!(desk.app.revision, revision);
     desk.key(Key::Enter);
-    assert_eq!(desk.app.params.size, 12.);
+    assert_eq!(desk.app.store.active.params.size, 12.);
     assert_eq!(desk.app.revision, revision + 1);
-    assert_eq!(desk.app.undo.len(), 1);
-    assert_eq!(desk.app.undo[0].value, before);
+    assert_eq!(desk.app.store.active.undo.len(), 1);
+    assert_eq!(desk.app.store.active.undo[0].value, before);
 
     desk.type_into(number, "20");
     desk.key(Key::Escape);
-    assert_eq!(desk.app.params.size, 12., "Escape cancels");
-    assert_eq!(desk.app.undo.len(), 1);
+    assert_eq!(desk.app.store.active.params.size, 12., "Escape cancels");
+    assert_eq!(desk.app.store.active.undo.len(), 1);
 
     let (angle, _) = desk.row("Ink bleed");
     desk.type_into(number, "5");
@@ -26,28 +29,30 @@ fn typed_numbers_wait_and_make_one_undo_step() {
     desk.draw(vec![]);
     desk.press(angle, false);
     desk.draw(vec![]);
-    assert_eq!(desk.app.params.size, 5.);
-    assert!(desk.app.params.bleed > 0.);
-    assert_eq!(desk.app.undo.len(), 3);
+    assert_eq!(desk.app.store.active.params.size, 5.);
+    assert!(desk.app.store.active.params.bleed > 0.);
+    assert_eq!(desk.app.store.active.undo.len(), 3);
     desk.app.step_history(Step::Back);
-    assert!((desk.app.params.size == 12.) != (desk.app.params.bleed == 0.));
+    assert!(
+        (desk.app.store.active.params.size == 12.) != (desk.app.store.active.params.bleed == 0.)
+    );
 
-    desk.app.undo.clear();
+    desk.app.store.active.undo.clear();
     desk.press(slider, true);
-    let first = desk.app.params.size;
+    let first = desk.app.store.active.params.size;
     for x in [10., 20., 30.] {
         desk.draw(vec![Event::PointerMoved(slider + vec2(x, 0.))]);
         desk.draw(vec![]);
     }
-    assert!(desk.app.params.size > first);
+    assert!(desk.app.store.active.params.size > first);
     desk.press(slider + vec2(30., 0.), false);
-    assert_eq!(desk.app.undo.len(), 1);
+    assert_eq!(desk.app.store.active.undo.len(), 1);
 }
 
 #[test]
 fn sections_fold_without_touching_settings() {
     let mut desk = Desk::new();
-    let before = desk.app.params.clone();
+    let before = desk.app.store.active.params.clone();
     for (title, inside) in [
         ("Pattern", "Ink bleed"),
         ("Colour", "Background"),
@@ -61,26 +66,29 @@ fn sections_fold_without_touching_settings() {
                 .map(|t| t.1)
                 .max_by(|a, b| a.left().total_cmp(&b.left()))
                 .unwrap();
-            let triangle = pos2(at.left() - 10., at.center().y);
-            desk.press(triangle, true);
-            desk.press(triangle, false);
+            let x = if open {
+                desk.ctx.content_rect().right() - 6.
+            } else {
+                at.left() - 34.
+            };
+            let header = pos2(x, at.center().y);
+            desk.press(header, true);
+            desk.press(header, false);
             let texts = desk.draw(vec![]);
             assert_eq!(texts.iter().any(|t| t.0 == inside), open, "{title}");
             assert!(!texts.iter().any(|t| t.0 == "Solo" || t.0 == "Adjustments"));
         }
     }
-    assert_eq!(desk.app.params, before);
-    assert!(desk.app.undo.is_empty());
+    assert_eq!(desk.app.store.active.params, before);
+    assert!(desk.app.store.active.undo.is_empty());
 }
 
 #[test]
 fn styles_are_available_outside_the_sidebar() {
     let mut desk = Desk::new();
-    let labels = desk.draw(vec![]);
-    assert!(!labels.iter().any(|(s, _)| s == "Styles"));
+    assert!(desk.left_text("File").x < desk.left_text("Styles").x);
     assert!(desk.left_text("Patterns").x < desk.left_text("Palettes").x);
-    desk.click_left("File");
-    desk.click_left("Styles…");
+    desk.click_left("Styles");
     assert!(desk.draw(vec![]).iter().any(|(s, _)| s == "Saved styles"));
     assert_eq!(desk.app.workspace.tab, Tab::Patterns);
 }
@@ -88,8 +96,9 @@ fn styles_are_available_outside_the_sidebar() {
 #[test]
 fn side_panels_scroll_without_visible_bars() {
     let mut desk = Desk::new();
-    desk.app.params.mode = Mode::Rgb;
-    desk.app.params.sharpen = 20.;
+    desk.app.store.active.params.mode = Mode::Rgb;
+    desk.app.store.active.params.sharpen = 20.;
+    desk.app.store.active.params.print.enabled = true;
     let scroll = |desk: &mut Desk, pos| {
         desk.draw(vec![Event::PointerMoved(pos)]);
         desk.draw(vec![Event::MouseWheel {
@@ -136,13 +145,13 @@ fn inspector_sections_fold_independently() {
     let labels = desk.draw(vec![]);
     assert!(labels.iter().any(|t| t.0 == "Background"));
     assert!(!labels.iter().any(|t| t.0 == "Sharpen"));
-    assert!(desk.app.undo.is_empty());
+    assert!(desk.app.store.active.undo.is_empty());
 }
 
 #[test]
 fn image_drag_keeps_automatic_inks_until_release() {
     let mut desk = Desk::new();
-    desk.app.params.mode = Mode::Indexed;
+    desk.app.store.active.params.mode = Mode::Indexed;
     desk.app.refresh();
     desk.settle();
     let (at, _) = desk.row("Blur");
@@ -151,15 +160,15 @@ fn image_drag_keeps_automatic_inks_until_release() {
     for dx in [0., 2., 5.] {
         desk.draw(vec![Event::PointerMoved(at + vec2(dx, 0.))]);
         desk.settle();
-        assert!(desk.app.params.blur > 0.);
+        assert!(desk.app.store.active.params.blur > 0.);
         assert_eq!(desk.app.extracted.as_ref(), Some(&original));
     }
     desk.press(at + vec2(5., 0.), false);
     desk.settle();
-    assert!(desk.app.params.palette.is_none());
+    assert!(desk.app.store.active.params.palette.is_none());
     let expected = halfgrain::engine::RenderRequest::preview(
         &desk.app.doc().unwrap().source,
-        &desk.app.params,
+        &desk.app.store.active.params,
         desk.app.quality,
         4096,
     )
@@ -182,7 +191,7 @@ fn image_drag_keeps_automatic_inks_until_release() {
     assert_ne!(inks, &original);
     desk.press(at + vec2(10., 0.), false);
     desk.settle();
-    assert!(desk.app.params.palette.is_none());
+    assert!(desk.app.store.active.params.palette.is_none());
 }
 
 #[test]
@@ -202,25 +211,25 @@ fn levels_drag_preserves_midpoint_and_typed_values_undo() {
             .1
             .center()
     };
-    let original = desk.app.params.clone();
+    let original = desk.app.store.active.params.clone();
     let at = pos2(label.left() + 7., label.center().y + 27.);
     desk.press(at, true);
     for dx in 1..=90 {
         desk.draw(vec![Event::PointerMoved(at + vec2(dx as f32, 0.))]);
     }
-    let p = &desk.app.params;
+    let p = &desk.app.store.active.params;
     assert!(p.black > 60. && p.black < 110., "black {}", p.black);
     assert_eq!(p.mid, (p.black + (255. - p.black) * 128. / 255.).round());
     desk.draw(vec![Event::PointerMoved(at)]);
     desk.press(at, false);
-    assert_eq!(desk.app.params, original);
+    assert_eq!(desk.app.store.active.params, original);
     desk.type_into(field("255"), "192");
-    assert_eq!(desk.app.params, original);
+    assert_eq!(desk.app.store.active.params, original);
     desk.key(Key::Enter);
-    assert_eq!(desk.app.params.white, 192.);
-    assert_eq!(desk.app.params.mid, 96.);
+    assert_eq!(desk.app.store.active.params.white, 192.);
+    assert_eq!(desk.app.store.active.params.mid, 96.);
     desk.app.step_history(Step::Back);
-    assert_eq!(desk.app.params, original);
+    assert_eq!(desk.app.store.active.params, original);
 }
 
 #[test]
@@ -309,15 +318,15 @@ fn inspector_width_tracks_only_manual_resizing() {
     let resized = edge(&mut desk);
     assert!(resized > initial + 10.);
     for (i, kind) in EffectKind::ALL.into_iter().enumerate() {
-        desk.app.params.effects.push(Effect {
+        desk.app.store.active.params.effects.push(Effect {
             id: i as u32 + 1,
             ..Effect::new(kind)
         });
         assert_eq!(edge(&mut desk), resized, "{kind:?}");
     }
-    desk.app.params.print.enabled = true;
+    desk.app.store.active.params.print.enabled = true;
     for (mode, _) in Mode::ALL {
-        desk.app.params.mode = mode;
+        desk.app.store.active.params.mode = mode;
         assert_eq!(edge(&mut desk), resized, "{mode:?}");
     }
     assert_eq!(edge(&mut desk), resized);
@@ -327,15 +336,15 @@ fn inspector_width_tracks_only_manual_resizing() {
 fn drawing_the_inspector_preserves_precise_project_values() {
     let mut desk = Desk::new();
     desk.app.select_pattern(Algorithm::Dots45);
-    desk.app.params.size = 5.25;
-    desk.app.params.angle = 123.75;
-    desk.app.params.bleed = 8.25;
-    let before = desk.app.params.clone();
+    desk.app.store.active.params.size = 5.25;
+    desk.app.store.active.params.angle = 123.75;
+    desk.app.store.active.params.bleed = 8.25;
+    let before = desk.app.store.active.params.clone();
     desk.row("Angle");
     desk.draw(vec![]);
-    assert_eq!(desk.app.params.size, before.size);
-    assert_eq!(desk.app.params.angle, before.angle);
-    assert_eq!(desk.app.params.bleed, before.bleed);
+    assert_eq!(desk.app.store.active.params.size, before.size);
+    assert_eq!(desk.app.store.active.params.angle, before.angle);
+    assert_eq!(desk.app.store.active.params.bleed, before.bleed);
 }
 
 #[test]
@@ -344,11 +353,155 @@ fn fractional_ink_amount_commits_once_and_survives_undo() {
     let (_, number) = desk.row("Ink bleed");
     desk.type_into(number, "12.25");
     desk.key(Key::Enter);
-    assert_eq!(desk.app.params.bleed, 12.25);
-    assert_eq!(desk.app.undo.len(), 1);
+    assert_eq!(desk.app.store.active.params.bleed, 12.25);
+    assert_eq!(desk.app.store.active.undo.len(), 1);
     desk.app.step_history(Step::Back);
-    assert_eq!(desk.app.params.bleed, 0.);
+    assert_eq!(desk.app.store.active.params.bleed, 0.);
     desk.app.step_history(Step::Forward);
     desk.draw(vec![]);
-    assert_eq!(desk.app.params.bleed, 12.25);
+    assert_eq!(desk.app.store.active.params.bleed, 12.25);
+}
+
+fn style_control(d: &mut Desk, label: &str) -> Pos2 {
+    d.draw(vec![]);
+    d.draw(vec![])
+        .into_iter()
+        .find(|(t, r)| t == label && (490.0..890.0).contains(&r.center().x))
+        .unwrap_or_else(|| panic!("Missing style control {label}"))
+        .1
+        .center()
+}
+
+fn click_style(d: &mut Desk, label: &str) {
+    let at = style_control(d, label);
+    d.press(at, true);
+    d.press(at, false);
+    d.draw(vec![]);
+}
+
+#[test]
+fn styles_browse_without_editing_and_apply_on_confirmation() {
+    let mut d = Desk::new();
+    let original = d.app.store.active.params.clone();
+    d.click_left("Styles");
+    assert!(d.app.commands_blocked());
+    click_style(&mut d, "Newsprint");
+    assert_eq!(d.app.store.active.params, original);
+    click_style(&mut d, "Close");
+    assert!(!d.app.commands_blocked());
+    assert_eq!(d.app.store.active.params, original);
+    d.click_left("Styles");
+    click_style(&mut d, "Etching");
+    click_style(&mut d, "Apply");
+    assert_eq!(d.app.store.active.params.algorithm, Algorithm::Lines45);
+    assert_eq!(d.app.store.active.params.output, original.output);
+    assert!(!d.app.commands_blocked());
+}
+
+#[test]
+fn styles_save_current_and_confirm_removal() {
+    let mut d = Desk::new();
+    let original = d.app.store.active.params.clone();
+    d.click_left("Styles");
+    click_style(&mut d, "Newsprint");
+    let field = style_control(&mut d, "Style name");
+    d.type_into(field, " Newsprint ");
+    click_style(&mut d, "Save current");
+    assert_eq!(d.app.saved_settings["Newsprint"], original);
+    click_style(&mut d, "Remove…");
+    click_style(&mut d, "Cancel");
+    assert_eq!(d.app.saved_settings.len(), 1);
+    click_style(&mut d, "Remove…");
+    click_style(&mut d, "Remove");
+    assert!(d.app.saved_settings.is_empty());
+    click_style(&mut d, "Presets");
+    click_style(&mut d, "Newsprint");
+    click_style(&mut d, "Apply");
+    assert_eq!(d.app.store.active.params.algorithm, Algorithm::Dots45);
+}
+
+#[test]
+fn styles_apply_saved_motion() {
+    use halfgrain::engine::temporal::MotionKind;
+    let mut d = Desk::new();
+    let mut style = d.app.store.active.params.clone();
+    style.temporal.kind = MotionKind::Beam;
+    d.app.saved_settings.insert("Scan".into(), style);
+    d.click_left("Styles");
+    click_style(&mut d, "Scan");
+    click_style(&mut d, "Apply");
+    assert_eq!(d.app.store.active.params.temporal.kind, MotionKind::Beam);
+}
+
+#[test]
+fn narrow_library_tabs_fit_and_icons_select_the_tab() {
+    let mut desk = Desk::new();
+    desk.app.studio.player.open = true;
+    let width = 218. - 24.;
+    let mut out = desk.ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.set_width(width);
+        desk.app.sidebar(ui);
+    });
+    out.textures_delta.clear();
+    for (i, name, tab) in [
+        (1, "Palettes", Tab::Palettes),
+        (2, "Motion", Tab::Motion),
+        (0, "Patterns", Tab::Patterns),
+    ] {
+        let label = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .unwrap();
+        let left = i as f32 * width / 3.;
+        assert!(
+            label.left() - 18. >= left && label.right() <= left + width / 3.,
+            "{name} {label:?}"
+        );
+        let label = desk
+            .draw(vec![])
+            .into_iter()
+            .find(|(s, r)| s == name && r.left() < 244.)
+            .unwrap()
+            .1;
+        let icon = pos2(label.left() - 13., label.center().y);
+        desk.press(icon, true);
+        desk.press(icon, false);
+        assert_eq!(desk.app.workspace.tab, tab);
+    }
+}
+
+#[test]
+fn toolbar_actions_fit_beside_preview_modes() {
+    let mut desk = Desk::new();
+    for size in [vec2(760., 480.), vec2(1380., 880.)] {
+        desk.draw_at(vec![], size);
+        let labels = desk.draw_at(vec![], size);
+        assert!(!labels.iter().any(|(s, r)| s == "Adjusted" && r.top() < 40.));
+        let mut right = 0.;
+        for name in [
+            "File",
+            "Styles",
+            "Original",
+            "Split",
+            "Dithered",
+            "100%",
+            "Fit",
+            "Export…",
+        ] {
+            let rect = labels
+                .iter()
+                .find(|(s, r)| s == name && r.top() < 40.)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .1;
+            assert!(
+                rect.left() > right && rect.right() < size.x,
+                "{name} {rect:?}"
+            );
+            right = rect.right();
+        }
+    }
 }

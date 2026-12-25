@@ -1,12 +1,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod browser;
+mod canvas;
+#[cfg(test)]
+use canvas::{checker, draw_original};
 mod catalogue;
 mod design;
 #[cfg(target_os = "macos")]
 mod documents;
 mod export;
 mod history;
+mod icons;
+use icons::Icon;
 mod inspector;
 mod lab;
 mod library;
@@ -14,6 +19,8 @@ mod palettes;
 mod patterns;
 mod picker;
 mod projects;
+use projects::{Command, EditAction, SaveMode, ViewAction};
+mod styles;
 mod timeline;
 mod workspace;
 use workspace::{Preview, Workspace};
@@ -67,16 +74,11 @@ struct App {
     studio: projects::Studio,
     worker: Worker,
     events: Receiver<Event>,
-    params: Params,
+    store: projects::DocumentStore,
     palettes: palettes::Palettes,
     saved_settings: Library<Params>,
-    settings_name: String,
+    timeline_defaults: halfgrain::motion::Timeline,
     revision: u64,
-
-    docs: Vec<Doc>,
-    current: usize,
-    next_id: u64,
-    sample: bool,
 
     preview: Option<(TextureHandle, (usize, usize))>,
     extracted: Option<Vec<Swatch>>,
@@ -92,8 +94,6 @@ struct App {
     tiles: HashMap<(u64, Algorithm), TextureHandle>,
     patterns: patterns::Editing,
 
-    undo: history::Settings,
-    redo: history::Settings,
     history: Option<Step>,
     dragging: bool,
     image_drag: Option<Arc<Params>>,
@@ -110,16 +110,19 @@ struct App {
     preview_error: Option<String>,
 }
 
+fn preference<T: serde::de::DeserializeOwned + Default>(saved: Option<String>) -> T {
+    saved
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
         design::install(&cc.egui_ctx);
         let saved = |key| cc.storage.and_then(|s| s.get_string(key));
         let show_tooltips = saved("show_tooltips").as_deref() != Some("false");
         design::tooltips(&cc.egui_ctx, show_tooltips);
-        let params = saved("params")
-            .and_then(|s| serde_json::from_str::<Params>(&s).ok())
-            .unwrap_or_default()
-            .sanitised();
+        let params = preference::<Params>(saved("params")).sanitised();
         let saved_settings =
             saved("user_settings").map_or_else(Library::default, |s| Library::read(&s));
         let (worker, events) = Worker::new(cc.egui_ctx.clone());
@@ -130,30 +133,32 @@ impl App {
             worker.open(paths);
         }
         Self {
-            lab: Default::default(),
+            lab: preference::<lab::Lab>(saved("lab")).restore(),
             studio: projects::Studio::new(saved("recent_projects"), saved("recovery")),
             worker,
             events,
             browser: browser::Browser::default(),
-            params,
+            store: projects::DocumentStore::new(
+                params,
+                sample,
+                preference(saved("pattern_defaults")),
+            ),
             palettes: palettes::Palettes {
                 saved: saved("palettes").map_or_else(Library::default, |s| Library::read(&s)),
                 ..Default::default()
             },
             saved_settings,
-            settings_name: String::new(),
+            timeline_defaults: saved("timeline_defaults")
+                .and_then(|s| serde_json::from_str::<halfgrain::motion::Timeline>(&s).ok())
+                .filter(|t| t.validate().is_ok() && t.clip.is_none())
+                .map(|t| timeline::preferences(&t))
+                .unwrap_or_default(),
             revision: 0,
-            docs: vec![],
-            current: 0,
-            next_id: 1,
-            sample,
             preview: None,
             extracted: None,
             coverage: vec![],
             rendering: false,
-            quality: saved("preview_quality")
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default(),
+            quality: preference(saved("preview_quality")),
             request: 0,
             requested: Quality::default(),
             requested_adjusted: false,
@@ -161,18 +166,16 @@ impl App {
             slow: false,
             tiles: HashMap::new(),
             patterns: Default::default(),
-            undo: vec![],
-            redo: vec![],
             history: None,
             dragging: false,
             image_drag: None,
             selected: vec![],
             view: None,
-            workspace: Workspace::default(),
+            workspace: preference(saved("workspace")),
             show_tooltips,
             original_tiles: HashMap::new(),
             export_open: false,
-            export_options: Default::default(),
+            export_options: preference(saved("export_options")),
             exporting: false,
             status: String::new(),
             preview_error: None,
@@ -180,7 +183,7 @@ impl App {
     }
 
     fn doc(&self) -> Option<&Doc> {
-        self.docs.get(self.current)
+        self.store.current()
     }
 
     fn refresh(&mut self) {
@@ -188,14 +191,16 @@ impl App {
             self.remember_pattern();
         }
         self.revision += 1;
-        if self.params.mode != Mode::Indexed || self.params.palette.is_some() {
+        if self.store.active.params.mode != Mode::Indexed
+            || self.store.active.params.palette.is_some()
+        {
             self.extracted = None;
         }
         self.request_preview();
     }
 
     fn request_preview(&mut self) {
-        let Some(d) = self.docs.get(self.current) else {
+        let Some(d) = self.store.current() else {
             return;
         };
         let adjusted = self.workspace.mode == Preview::Adjusted;
@@ -235,28 +240,24 @@ impl App {
     }
 
     fn select(&mut self, i: usize) {
-        if i == self.current && self.doc().is_some() {
-            return;
+        let previous = self.store.active.params.algorithm;
+        if self.store.select(i) {
+            self.document_changed(previous);
         }
-        self.park();
-        self.activate(i);
     }
-    fn activate(&mut self, i: usize) {
+
+    fn document_changed(&mut self, previous: Algorithm) {
+        if previous != self.store.active.params.algorithm {
+            self.browser.reveal_pattern = true;
+        }
+        self.dragging = false;
+        self.history = None;
         self.image_drag = None;
         self.studio.player = Default::default();
-        if let Some(d) = self.docs.get_mut(i)
-            && let Some((p, undo, redo)) = d.book.parked.take()
-        {
-            self.undo = undo;
-            self.redo = redo;
-            self.apply(p);
-        } else {
-            self.restore_batch();
-        }
         self.studio.switch = true;
         self.original_tiles.clear();
-        self.current = i;
-        self.studio.player.open = self.doc().is_some_and(|d| d.book.timeline.clip.is_some());
+        self.studio.player.open = self.workspace.timeline_open
+            || self.doc().is_some_and(|d| d.book.timeline.clip.is_some());
         self.preview = None;
         self.extracted = None;
         self.coverage.clear();
@@ -268,11 +269,11 @@ impl App {
     }
 
     fn apply(&mut self, p: Params) {
-        if self.params.algorithm != p.algorithm {
+        if self.store.active.params.algorithm != p.algorithm {
             self.browser.reveal_pattern = true;
         }
         self.selected.clear();
-        self.params = p;
+        self.store.active.params = p;
     }
 
     fn accept_document(&mut self, ctx: &egui::Context, document: worker::OpenedDocument) {
@@ -285,20 +286,7 @@ impl App {
             thumb,
             icon,
         } = document;
-        let id = self.next_id;
-        self.next_id += 1;
-        if self.sample && id > 1 {
-            if self.docs.len() == 1
-                && self.docs[0].book.path.is_none()
-                && self.docs[0].book.saving.is_none()
-                && !self.docs[0].book.dirty(&self.params)
-            {
-                self.docs.clear();
-                self.forget_tiles();
-            }
-            self.sample = false;
-        }
-        let first = self.docs.is_empty();
+        let id = self.store.next_id();
         let original = ctx.load_texture(
             format!("original {id}"),
             view,
@@ -310,27 +298,23 @@ impl App {
         let icon = ctx.load_texture(format!("icon {id}"), icon, TextureOptions::LINEAR);
         let mut book = book;
         if let Some(path) = &book.path
-            && let Some(index) = self.docs.iter().position(|d| d.book.owns(path))
+            && let Some(index) = self.store.docs().iter().position(|d| d.book.owns(path))
         {
             self.select(index);
             self.status = "Already open".into();
             return;
         }
-        book.initialise(self.batch_params());
+        book.initialise(self.store.batch_params());
+        book.apply_defaults(&self.timeline_defaults, self.store.batch_patterns());
         self.offer_recovery(&mut book);
-        let project = book.independent();
         if let Some(p) = &book.path {
             self.studio.remember(p);
-        }
-        if project && !first {
-            self.park();
-        } else if project {
-            self.park_initial_batch();
         }
         if !book.shots.is_empty() {
             self.worker.snapshots(id, proxy.clone(), book.jobs(), false);
         }
-        self.docs.push(Doc {
+        let previous = self.store.active.params.algorithm;
+        let changed = self.store.insert(Doc {
             book: *book,
             id,
             name,
@@ -340,8 +324,9 @@ impl App {
             icon,
             original,
         });
-        if first || project {
-            self.activate(self.docs.len() - 1);
+        if changed {
+            self.forget_tiles();
+            self.document_changed(previous);
         }
     }
     fn accept_preview(&mut self, ctx: &egui::Context, result: worker::PreviewResult) {
@@ -375,8 +360,10 @@ impl App {
             });
             self.preview = Some((ctx.load_texture("preview", image, opts), cover));
             if id == self.request {
-                self.extracted = palette
-                    .filter(|_| self.params.mode == Mode::Indexed && self.params.palette.is_none());
+                self.extracted = palette.filter(|_| {
+                    self.store.active.params.mode == Mode::Indexed
+                        && self.store.active.params.palette.is_none()
+                });
             }
             self.rendering = id != self.request;
         }
@@ -405,7 +392,7 @@ impl App {
                     self.accept_snapshot(ctx, id, key, large, img);
                 }
                 Event::VideoImport(mut import) => {
-                    import.restore_range(&self.docs);
+                    import.restore_range(self.store.docs());
                     self.studio.player.playing = false;
                     self.studio.imports.push_back(import);
                 }
@@ -418,13 +405,18 @@ impl App {
                 Event::Opened(document) => self.accept_document(ctx, document),
                 Event::Preview(result) => self.accept_preview(ctx, result),
                 Event::Failed { id, error } => self.reject_preview(id, error),
+                Event::StyleTile(token, name, image) => {
+                    if let Some(styles) = &mut self.workspace.styles {
+                        styles.receive(ctx, token, name, image);
+                    }
+                }
                 Event::Tile {
                     token,
                     id,
                     algorithm,
                     image,
                 } => {
-                    if token.strong_count() > 0 && self.docs.iter().any(|d| d.id == id) {
+                    if token.strong_count() > 0 && self.store.docs().iter().any(|d| d.id == id) {
                         let t = ctx.load_texture(algorithm.id(), image, TextureOptions::LINEAR);
                         self.tiles.insert((id, algorithm), t);
                     }
@@ -434,7 +426,7 @@ impl App {
                         continue;
                     }
                     self.selected.clear();
-                    self.params.palette = Some(p);
+                    self.store.active.params.palette = Some(p);
                 }
                 Event::SequencePalette(key, inks) => self.sequence_inks(key, inks),
                 Event::Message(m) => self.status = m,
@@ -453,7 +445,7 @@ impl App {
             .id_salt("strip")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (i, d) in self.docs.iter().enumerate() {
+                    for (i, d) in self.store.docs().iter().enumerate() {
                         let r = ui
                             .add(
                                 egui::Image::new(&d.icon)
@@ -461,14 +453,7 @@ impl App {
                                     .sense(Sense::click()),
                             )
                             .on_hover_text(format!("{}\nRight-click to close", d.name));
-                        if i == self.current {
-                            ui.painter().rect_stroke(
-                                r.rect,
-                                0.0,
-                                Stroke::new(3.0, ui.visuals().selection.bg_fill),
-                                StrokeKind::Inside,
-                            );
-                        }
+                        design::thumbnail(ui, &r, r.rect, i == self.store.current_index());
                         if r.clicked() {
                             pick = Some(i);
                         }
@@ -488,225 +473,33 @@ impl App {
     }
 
     fn close(&mut self, i: usize) {
-        self.docs.remove(i);
-        self.forget_tiles();
-        if i < self.current {
-            self.current -= 1;
-        } else if i == self.current {
-            self.activate(i.min(self.docs.len() - 1));
+        let previous = self.store.active.params.algorithm;
+        if self.store.close(i) {
+            self.document_changed(previous);
         }
+        self.forget_tiles();
     }
 
     fn forget_tiles(&mut self) {
-        let open = |id: u64| self.docs.iter().any(|d| d.id == id);
+        let open = |id: u64| self.store.docs().iter().any(|d| d.id == id);
         self.tiles.retain(|(id, _), _| open(*id));
     }
 
-    fn stage(&mut self, ui: &mut Ui, framing: Rect) {
-        let (rect, r) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        ui.painter().rect_filled(
-            rect,
-            0.0,
-            if ui.visuals().dark_mode {
-                Color32::from_gray(22)
-            } else {
-                Color32::from_gray(206)
-            },
-        );
-        let Some(d) = self.docs.get(self.current) else {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Drop an image or video here or press ⌘O",
-                egui::FontId::proportional(14.),
-                ui.visuals().text_color(),
-            );
-            return;
-        };
-        let framing = Rect::from_x_y_ranges(framing.x_range(), rect.y_range());
-        let video = self.studio.player.original.as_ref();
-        let (source, original_tex) = video.map_or((&d.source, &d.original), |(s, t)| (s, t));
-        if self.workspace.hide_right
-            || self.params.mode != Mode::Indexed
-            || self.lab.open
-            || self.selected.last().copied() != self.palettes.sampling
-            || ui.input(|i| i.key_pressed(Key::Escape) || i.pointer.secondary_clicked())
-        {
-            self.palettes.sampling = None;
-        }
-        let sampling = self.palettes.sampling.is_some();
-        let original = sampling || self.workspace.show_original(ui);
-        let preview = self.preview.as_ref().filter(|_| !original);
-        let split = self.workspace.mode == Preview::Split && preview.is_some();
-        let divider = split_divider(ui, rect, split, &mut self.workspace.split);
-        r.clone().on_hover_cursor(if r.dragged() {
-            egui::CursorIcon::Grabbing
-        } else {
-            egui::CursorIcon::Grab
-        });
-        let (width, height) = preview.map_or_else(|| source.size(), |(_, cover)| *cover);
-        let size = vec2(width as f32, height as f32);
-
-        let unit = source.size().0 as f32 / size.x;
-        let area = canvas_area(
-            ui,
-            &r,
-            framing,
-            size,
-            unit,
-            &mut self.workspace,
-            &mut self.view,
-        );
-        let ppp = ui.ctx().pixels_per_point();
-
-        let painter = ui.painter().with_clip_rect(rect.intersect(area));
-        let centre = (self.params.algorithm.has_centre()
-            && !original
-            && self.workspace.mode != Preview::Adjusted)
-            .then(|| pattern_centre(ui, area, rect, &mut self.params.shape));
-        if source.has_alpha() || self.params.knockout {
-            checker(&painter, rect.intersect(area), area.min);
-        }
-        let (w, h) = source.raster_size();
-        let source_scale = area.size() / vec2(w as f32, h as f32);
-        let use_tiles = video.is_none()
-            && source_scale.max_elem() * ppp >= 0.999
-            && !Arc::ptr_eq(&d.source, &d.proxy);
-        let mut paint_source = |target: &egui::Painter| {
-            if use_tiles {
-                draw_original(
-                    target,
-                    &d.source,
-                    &mut self.original_tiles,
-                    area,
-                    source_scale,
-                );
-            } else {
-                target.image(original_tex.id(), area, FULL_UV, Color32::WHITE);
-            }
-        };
-        if let Some((texture, _)) = preview {
-            let mut clip = painter.clip_rect();
-            if split {
-                clip.min.x = clip.min.x.max(divider);
-            }
-            painter
-                .with_clip_rect(clip)
-                .image(texture.id(), area, FULL_UV, Color32::WHITE);
-        } else if original {
-            paint_source(&painter);
-        } else {
-            painter.image(original_tex.id(), area, FULL_UV, Color32::WHITE);
-        }
-        if split {
-            let mut clip = painter.clip_rect();
-            clip.max.x = clip.max.x.min(divider);
-            let left = painter.with_clip_rect(clip);
-            if let Some(reference) = &d.book.reference {
-                left.image(reference.id(), area, FULL_UV, Color32::WHITE);
-            } else {
-                paint_source(&left);
-            }
-            draw_divider(ui, rect, divider);
-        }
-        draw_canvas_handles(ui, rect, centre, r.hovered());
-        if (sampling || self.lab.picking)
-            && let Some(colour) = picker::sample(ui, &r, area, source)
-        {
-            if sampling {
-                self.sample_ink(colour);
-            } else {
-                self.lab.sample(colour);
-            }
-        }
-    }
-
-    fn style_files(&mut self, ui: &mut Ui) {
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Load JSON…").clicked()
-                && let Some(f) = rfd::FileDialog::new()
-                    .add_filter("Settings", &["json"])
-                    .pick_file()
-            {
-                match files::load_params(&f) {
-                    Ok(p) => self.apply(p),
-                    Err(e) => self.status = format!("Could not read those settings: {e}"),
-                }
-            }
-            if ui.button("Save JSON…").clicked()
-                && let Some(f) = rfd::FileDialog::new()
-                    .add_filter("Settings", &["json"])
-                    .set_file_name("halfgrain.json")
-                    .save_file()
-            {
-                self.status = files::save_params(&f, &self.params).map_or_else(
-                    |e| format!("Could not save: {e}"),
-                    |()| format!("Saved {}", f.display()),
-                );
-            }
-        });
-        ui.add_space(20.0);
-    }
-
-    fn user_settings(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.settings_name)
-                    .hint_text("Style name")
-                    .desired_width(ui.available_width() - 62.),
-            );
-            let key = self.settings_name.trim();
-            if ui
-                .add_enabled(
-                    !key.is_empty() && !self.saved_settings.contains_key(key),
-                    egui::Button::new("Save"),
-                )
-                .clicked()
-            {
-                self.saved_settings.insert(key.into(), self.params.clone());
-                self.settings_name.clear();
-            }
-        });
-        let mut chosen = None;
-        let mut remove = None;
-        for (name, p) in self.saved_settings.iter() {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_sized(
-                        [ui.available_width() - 60., 23.],
-                        egui::Button::new(name).truncate(),
-                    )
-                    .on_hover_text(name)
-                    .clicked()
-                {
-                    chosen = Some(p.clone().sanitised());
-                }
-                if ui.small_button("Remove").clicked() {
-                    remove = Some(name.clone());
-                }
-            });
-        }
-        self.style_files(ui);
-        if let Some(key) = remove {
-            self.saved_settings.remove(&key);
-        }
-        if let Some(p) = chosen {
-            self.apply(p);
-        }
+    fn timeline_visible(&self) -> bool {
+        self.studio.player.open && self.doc().is_some()
     }
 
     fn panels(&mut self, ui: &mut Ui) {
         let frame = egui::Frame::side_top_panel(ui.style());
         egui::Panel::top("bar")
-            .frame(frame.inner_margin(egui::Margin::symmetric(10, 7)))
+            .frame(frame.inner_margin(egui::Margin::symmetric(design::PANEL_PADDING, 7)))
             .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status")
-            .frame(frame.inner_margin(egui::Margin::symmetric(12, 3)))
+            .frame(frame.inner_margin(egui::Margin::symmetric(design::PANEL_PADDING, 3)))
             .show(ui, |ui| self.footer(ui));
-        if self.studio.player.open && self.doc().is_some() {
+        if self.timeline_visible() {
             egui::Panel::bottom("timeline")
-                .frame(frame.inner_margin(egui::Margin::symmetric(12, 7)))
+                .frame(frame.inner_margin(egui::Margin::symmetric(design::PANEL_PADDING, 7)))
                 .show(ui, |ui| self.timeline_ui(ui));
         }
         let mut framing = ui.available_rect_before_wrap();
@@ -722,7 +515,7 @@ impl App {
             .drag_to_open(false)
             .default_size(244.)
             .size_range(218.0..=(width - reserve).clamp(218., 360.))
-            .frame(frame.inner_margin(12))
+            .frame(frame.inner_margin(design::PANEL_PADDING))
             .show_collapsible(ui, &mut library_open, |ui| self.sidebar(ui));
         let mut inspector_open = !self.workspace.hide_right;
         let inspector = egui::Panel::right("inspector")
@@ -730,9 +523,9 @@ impl App {
             .drag_to_open(false)
             .default_size(316.)
             .size_range(300.0..=(ui.available_width() - 180.).clamp(300., 480.))
-            .frame(frame.inner_margin(egui::Margin::symmetric(14, 12)))
+            .frame(frame.inner_margin(egui::Margin::symmetric(0, design::PANEL_PADDING)))
             .show_collapsible(ui, &mut inspector_open, |ui| self.inspector(ui));
-        if self.docs.len() > 1 {
+        if self.store.docs().len() > 1 {
             egui::Panel::bottom("pictures").show(ui, |ui| self.strip(ui));
         }
         if !self.studio.player.open && self.studio.show && self.doc().is_some() {
@@ -762,163 +555,6 @@ impl App {
     }
 }
 
-fn split_divider(ui: &mut Ui, rect: Rect, split: bool, position: &mut Option<f32>) -> f32 {
-    let mut divider = rect.left() + rect.width() * position.unwrap_or(0.5);
-    if split {
-        let handle = ui
-            .interact(
-                Rect::from_center_size(pos2(divider, rect.center().y), vec2(18., rect.height())),
-                ui.scope_id().with("wipe"),
-                Sense::click_and_drag(),
-            )
-            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-            .on_hover_text("Drag to compare · Double-click to centre");
-        if handle.double_clicked() {
-            *position = None;
-        } else if handle.dragged()
-            && let Some(p) = handle.interact_pointer_pos()
-        {
-            *position = Some(((p.x - rect.left()) / rect.width()).clamp(0.02, 0.98));
-        }
-        divider = rect.left() + rect.width() * position.unwrap_or(0.5);
-    }
-
-    divider
-}
-fn canvas_area(
-    ui: &Ui,
-    r: &egui::Response,
-    framing: Rect,
-    size: Vec2,
-    unit: f32,
-    workspace: &mut Workspace,
-    view: &mut Option<(f32, Vec2)>,
-) -> Rect {
-    let rect = r.rect;
-    let fit = {
-        let room = (framing.size() - Vec2::splat(36.0)).max(Vec2::splat(20.0));
-        let z = (room.x / size.x).min(room.y / size.y);
-        (z, framing.center().to_vec2() - size * z / 2.)
-    };
-    workspace.unit = unit;
-    let (mut z, mut at) = view.map_or(fit, |(z, at)| (z * unit, at));
-    if !at.is_finite() {
-        at = rect.center().to_vec2() - size * z / 2.;
-        *view = Some((z / unit, at));
-    }
-    if r.dragged() {
-        at += r.drag_delta();
-        *view = Some((z / unit, at));
-    }
-    let mut zoom_around = |p: Vec2, k: f32| {
-        if k != 1.0 {
-            let next = (z * k).clamp(0.01, 64.0);
-            at = p - (p - at) * (next / z);
-            z = next;
-            *view = Some((z / unit, at));
-        }
-    };
-    zoom_around(
-        rect.center().to_vec2(),
-        workspace.zoom_by.take().unwrap_or(1.),
-    );
-    if let Some(p) = r.hover_pos() {
-        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
-        zoom_around(p.to_vec2(), pinch * (scroll * 0.004).exp());
-    }
-    let ppp = ui.ctx().pixels_per_point();
-    if workspace.zoom != z {
-        workspace.zoom = z;
-        ui.ctx().request_repaint();
-    }
-    let origin = if (z * ppp - 1.).abs() < 0.0001 {
-        pos2((at.x * ppp).round() / ppp, (at.y * ppp).round() / ppp)
-    } else {
-        at.to_pos2()
-    };
-    Rect::from_min_size(origin, size * z)
-}
-fn pattern_centre(
-    ui: &mut Ui,
-    area: Rect,
-    rect: Rect,
-    shape: &mut halfgrain::params::Shape,
-) -> (Pos2, bool) {
-    let place = |s: &halfgrain::params::Shape| {
-        area.min
-            + area.size()
-                * vec2(
-                    0.5 + s.centre_x as f32 / 100.,
-                    0.5 + s.centre_y as f32 / 100.,
-                )
-    };
-    let handle = ui
-        .interact(
-            Rect::from_center_size(place(shape), Vec2::splat(24.)).intersect(rect),
-            ui.scope_id().with("pattern centre"),
-            Sense::click_and_drag(),
-        )
-        .on_hover_cursor(egui::CursorIcon::Move)
-        .on_hover_text("Drag to move the centre. Double-click to put it back.");
-    if handle.double_clicked() {
-        (shape.centre_x, shape.centre_y) = (0., 0.);
-    } else if handle.drag_delta() != Vec2::ZERO
-        && let Some(at) = handle.interact_pointer_pos()
-    {
-        let at = (at - area.min) / area.size() * 100. - Vec2::splat(50.);
-        let snap = |v: f32| (f64::from(v) * 2.).round().clamp(-200., 200.) / 2.;
-        (shape.centre_x, shape.centre_y) = (snap(at.x), snap(at.y));
-    }
-    (place(shape), handle.hovered() || handle.dragged())
-}
-fn draw_canvas_handles(ui: &Ui, rect: Rect, centre: Option<(Pos2, bool)>, hovered: bool) {
-    if let Some((at, active)) = centre
-        && (active || hovered)
-    {
-        let pen = ui.painter().with_clip_rect(rect);
-        let accent = ui.visuals().selection.bg_fill;
-        pen.circle(
-            at,
-            11.,
-            Color32::from_black_alpha(if active { 220 } else { 190 }),
-            Stroke::new(1.5, if active { accent } else { Color32::WHITE }),
-        );
-        pen.circle_filled(at, 3., if active { accent } else { Color32::WHITE });
-    }
-    if ui.input(|i| !i.raw.hovered_files.is_empty()) {
-        ui.painter().rect_stroke(
-            rect.shrink(10.0),
-            8.0,
-            Stroke::new(4.0, ui.visuals().selection.bg_fill),
-            StrokeKind::Inside,
-        );
-    }
-}
-
-fn draw_divider(ui: &Ui, rect: Rect, divider: f32) {
-    let pen = ui.painter();
-    pen.vline(
-        divider,
-        rect.y_range(),
-        Stroke::new(3., Color32::from_black_alpha(140)),
-    );
-    pen.vline(divider, rect.y_range(), Stroke::new(1., Color32::WHITE));
-    let center = pos2(divider, rect.center().y);
-    pen.circle(
-        center,
-        10.,
-        Color32::from_gray(35),
-        Stroke::new(1., Color32::WHITE),
-    );
-    for dx in [-2., 2.] {
-        pen.vline(
-            divider + dx,
-            center.y - 4.0..=center.y + 4.,
-            Stroke::new(1., Color32::WHITE),
-        );
-    }
-}
-
 impl App {
     fn workspace_input(&mut self, ctx: &egui::Context) {
         self.project_events(ctx);
@@ -939,21 +575,14 @@ impl App {
         if !paths.is_empty() {
             self.worker.open(paths);
         }
-        if self.studio.imports.is_empty() {
-            self.shortcuts(ctx);
-        }
+        self.shortcuts(ctx);
     }
 
     fn workspace_windows(&mut self, ctx: &egui::Context) {
-        if self.workspace.styles_open {
-            let mut open = true;
-            egui::Window::new("Styles")
-                .open(&mut open)
-                .default_width(280.)
-                .min_width(220.)
-                .vscroll(true)
-                .show(ctx, |ui| self.styles_ui(ui));
-            self.workspace.styles_open = open;
+        if let Some(mut styles) = self.workspace.styles.take()
+            && styles.show(self, ctx)
+        {
+            self.workspace.styles = Some(styles);
         }
         if self.lab.open {
             self.lab_ui(ctx);
@@ -968,27 +597,29 @@ impl App {
     fn record_edit(&mut self, ctx: &egui::Context, before: Params, typed: bool) {
         self.workspace.feedback.clear();
         if !self.dragging || typed {
-            self.undo.push(history::Record::new(before));
-            if self.undo.len() > 100 {
-                self.undo.remove(0);
+            self.store.active.undo.push(history::Record::new(before));
+            if self.store.active.undo.len() > 100 {
+                self.store.active.undo.remove(0);
             }
         }
         self.dragging = !typed && ctx.input(|i| i.pointer.primary_down());
-        self.redo.clear();
-        if let Some(d) = self.docs.get_mut(self.current) {
+        self.store.active.redo.clear();
+        if let Some((d, _)) = self.store.editing() {
             d.book.history.clear_redo();
         }
         self.refresh();
     }
 
     fn finish_edits(&mut self, ctx: &egui::Context, before: Params, finish_image: bool) {
-        if matches!(self.params.output, Output::Native(_)) && !native_available(&self.params) {
-            self.params.output = Output::Auto;
+        if matches!(self.store.active.params.output, Output::Native(_))
+            && !native_available(&self.store.active.params)
+        {
+            self.store.active.params.output = Output::Auto;
         }
         let typed = widgets::take_typed(ctx);
         if let Some(step) = self.history.take() {
             self.step_history(step);
-        } else if !self.studio.switch && self.params != before {
+        } else if !self.studio.switch && self.store.active.params != before {
             self.record_edit(ctx, before, typed);
         } else if self.requested_adjusted != (self.workspace.mode == Preview::Adjusted)
             || finish_image
@@ -1008,16 +639,21 @@ impl eframe::App for App {
             self.dragging = false;
         }
         self.studio.switch = false;
-        let mut before = self.params.clone();
+        let mut before = self.store.active.params.clone();
         self.receive(&ctx);
         if self.studio.switch {
-            before = self.params.clone();
+            before = self.store.active.params.clone();
             self.studio.switch = false;
         }
         self.workspace_input(&ctx);
         self.panels(ui);
         self.workspace_windows(&ctx);
         self.finish_edits(&ctx, before, finish_image);
+        if let Some((id, mode)) = self.studio.pending_save.take()
+            && self.doc().is_some_and(|doc| doc.id == id)
+        {
+            self.save_project(mode);
+        }
     }
 
     fn auto_save_interval(&self) -> std::time::Duration {
@@ -1031,7 +667,21 @@ impl eframe::App for App {
                 serde_json::to_string(&self.studio.recent),
             ),
             ("recovery", self.recovery_data()),
-            ("params", serde_json::to_string(self.batch_params())),
+            ("params", serde_json::to_string(self.store.batch_params())),
+            (
+                "pattern_defaults",
+                serde_json::to_string(&self.store.batch_patterns()),
+            ),
+            (
+                "timeline_defaults",
+                serde_json::to_string(&self.timeline_defaults),
+            ),
+            ("workspace", serde_json::to_string(&self.workspace)),
+            ("lab", serde_json::to_string(&self.lab)),
+            (
+                "export_options",
+                serde_json::to_string(&self.export_options),
+            ),
             ("preview_quality", serde_json::to_string(&self.quality)),
             ("palettes", self.palettes.saved.write()),
             ("user_settings", self.saved_settings.write()),
@@ -1099,74 +749,6 @@ fn fit_texture(img: egui::ColorImage, max: usize) -> egui::ColorImage {
     egui::ColorImage::new(size, px)
 }
 
-fn draw_original(
-    painter: &egui::Painter,
-    src: &Source,
-    cache: &mut HashMap<(usize, usize), TextureHandle>,
-    area: Rect,
-    z: Vec2,
-) {
-    const TILE: usize = 512;
-    let visible = painter.clip_rect();
-    if !visible.is_positive() {
-        return;
-    }
-    let first = (visible.min - area.min) / z;
-    let end = (visible.max - area.min) / z;
-    let (width, height) = src.raster_size();
-    let xs = (first.x as usize / TILE)..((end.x.ceil() as usize).min(width).div_ceil(TILE));
-    let ys = (first.y as usize / TILE)..((end.y.ceil() as usize).min(height).div_ceil(TILE));
-    cache.retain(|(x, y), _| xs.contains(x) && ys.contains(y));
-    for ty in ys {
-        for tx in xs.clone() {
-            let (x, y) = (tx * TILE, ty * TILE);
-            let (w, h) = ((width - x).min(TILE), (height - y).min(TILE));
-            let texture = cache.entry((tx, ty)).or_insert_with(|| {
-                let mut bytes = Vec::with_capacity(w * h * 4);
-                for row in y..y + h {
-                    for col in x..x + w {
-                        bytes.extend_from_slice(&src.rgba8(col, row));
-                    }
-                }
-                painter.ctx().load_texture(
-                    "Original tile",
-                    egui::ColorImage::from_rgba_unmultiplied([w, h], &bytes),
-                    TextureOptions::NEAREST,
-                )
-            });
-            painter.image(
-                texture.id(),
-                Rect::from_min_size(
-                    area.min + vec2(x as f32, y as f32) * z,
-                    vec2(w as f32, h as f32) * z,
-                ),
-                FULL_UV,
-                Color32::WHITE,
-            );
-        }
-    }
-}
-
-fn checker(p: &egui::Painter, area: Rect, origin: Pos2) {
-    let p = p.with_clip_rect(p.clip_rect().intersect(area));
-    p.rect_filled(area, 0.0, Color32::from_gray(235));
-    const S: f32 = 10.0;
-    let first = ((area.min - origin) / S).floor();
-    let count = (area.size() / S).ceil() + Vec2::splat(1.0);
-    for j in 0..count.y as i32 {
-        for i in 0..count.x as i32 {
-            let (cx, cy) = (first.x as i32 + i, first.y as i32 + j);
-            if (cx + cy) % 2 == 0 {
-                p.rect_filled(
-                    Rect::from_min_size(origin + vec2(cx as f32, cy as f32) * S, Vec2::splat(S)),
-                    0.0,
-                    Color32::from_gray(190),
-                );
-            }
-        }
-    }
-}
-
 fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     documents::install();
@@ -1191,6 +773,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             #[cfg(target_os = "macos")]
+            documents::set_window_srgb(cc);
+            #[cfg(target_os = "macos")]
             let paths = paths
                 .into_iter()
                 .chain(documents::take(&cc.egui_ctx))
@@ -1208,7 +792,7 @@ mod tests {
     use eframe::{App as _, Storage};
     use std::collections::BTreeMap;
     #[derive(Default)]
-    struct Memory(BTreeMap<String, String>);
+    pub(crate) struct Memory(BTreeMap<String, String>);
     impl Storage for Memory {
         fn get_string(&self, key: &str) -> Option<String> {
             self.0.get(key).cloned()
@@ -1253,21 +837,41 @@ mod tests {
         let mut store = Memory::default();
         let mut inks = vec![Swatch::new([10; 3]), Swatch::new([245; 3])];
         inks[0].print = [10, 24, 72];
-        app.params.size = 6.;
-        let before = app.params.clone();
-        app.undo.push(history::Record::new(before.clone()));
-        app.params.mode = Mode::Indexed;
-        app.params.palette = Some(inks.clone());
+        app.store.active.params.size = 6.;
+        let before = app.store.active.params.clone();
+        app.store
+            .active
+            .undo
+            .push(history::Record::new(before.clone()));
+        app.store.active.params.mode = Mode::Indexed;
+        app.store.active.params.palette = Some(inks.clone());
         app.palettes.saved.insert("Indigo".into(), inks.clone());
         app.step_history(Step::Back);
-        assert_eq!(app.params, before);
+        assert_eq!(app.store.active.params, before);
         app.step_history(Step::Forward);
-        assert_eq!(app.params.palette, Some(inks.clone()));
+        assert_eq!(app.store.active.params.palette, Some(inks.clone()));
         app.save(&mut store);
         cc.storage = Some(&store);
         let restored = App::new(&cc, vec![]);
         assert_eq!(restored.palettes.saved["Indigo"], inks);
-        assert_eq!(restored.params, app.params);
+        assert_eq!(restored.store.active.params, app.store.active.params);
+    }
+
+    #[test]
+    fn saved_motion_takes_precedence_over_the_first_tile() {
+        use halfgrain::engine::temporal::MotionKind;
+        let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = App::new(&cc, vec![]);
+        assert_eq!(app.store.active.params.temporal.kind, MotionKind::ALL[0]);
+        app.store.active.params.temporal.kind = MotionKind::Drift;
+        let mut storage = Memory::default();
+        app.save(&mut storage);
+        cc.storage = Some(&storage);
+        let restored = App::new(&cc, vec![]);
+        assert_eq!(
+            restored.store.active.params.temporal.kind,
+            MotionKind::Drift
+        );
     }
 
     #[test]
@@ -1299,31 +903,33 @@ mod tests {
                 .clear();
         };
         let start = std::time::Instant::now();
-        while app.docs.is_empty() {
+        while app.store.docs().is_empty() {
             draw(&mut app, &mut frame);
             assert!(start.elapsed().as_secs() < 10, "{}", app.status);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        app.params.size = 4.;
-        app.params.output = Output::Native(2);
+        app.store.active.params.size = 4.;
+        app.store.active.params.output = Output::Native(2);
         app.refresh();
         let f = halfgrain::engine::RenderRequest::production(
-            &app.docs[0].source,
-            &app.params,
-            app.params.output,
+            &app.store.docs()[0].source,
+            &app.store.active.params,
+            app.store.active.params.output,
         )
         .render()
         .unwrap();
-        let (gw, gh) = halfgrain::engine::dither_grid(&app.docs[0].source, &app.params).unwrap();
+        let (gw, gh) =
+            halfgrain::engine::dither_grid(&app.store.docs()[0].source, &app.store.active.params)
+                .unwrap();
         assert_eq!((f.width, f.height), (gw * 2, gh * 2));
-        app.params.output = Output::Custom {
+        app.store.active.params.output = Output::Custom {
             width: 320,
             height: 202,
         };
         app.refresh();
         draw(&mut app, &mut frame);
         assert_eq!(
-            app.params.output,
+            app.store.active.params.output,
             Output::Custom {
                 width: 320,
                 height: 202

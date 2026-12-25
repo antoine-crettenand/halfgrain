@@ -1,11 +1,24 @@
+use super::design;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Mesh, Rect, Response, Sense, Stroke, StrokeKind,
-    TextureId, Ui, pos2, vec2,
+    self, Align2, Color32, FontId, Mesh, Rect, Response, Sense, Stroke, StrokeKind, TextureId, Ui,
+    pos2, vec2,
 };
 use halfgrain::params::Rgb;
 use std::ops::RangeInclusive;
 
 pub(super) const LABEL: f32 = 110.0;
+
+pub(super) fn export_button(ui: &Ui, label: &'static str) -> egui::Button<'static> {
+    let selection = ui.visuals().selection;
+    egui::Button::new((
+        super::Icon::Export.atom(),
+        egui::RichText::new(label)
+            .color(selection.stroke.color)
+            .strong(),
+    ))
+    .fill(selection.bg_fill)
+    .min_size(vec2(92., design::CONTROL_HEIGHT))
+}
 
 pub(super) fn panel_scroll() -> egui::ScrollArea {
     egui::ScrollArea::vertical()
@@ -137,9 +150,7 @@ pub(super) fn pattern_slider(
         } else {
             v.weak_text_color().gamma_multiply(0.75)
         };
-        if r.hovered() || r.has_focus() {
-            ui.painter().rect_filled(rect, 4., v.faint_bg_color);
-        }
+        design::hover(ui, &r, rect);
         let centre = rect.center();
         let body = Rect::from_center_size(centre + vec2(0., 2.5), vec2(10., 7.));
         let stroke = Stroke::new(1.3, ink);
@@ -180,16 +191,76 @@ pub(super) fn pattern_slider(
     .inner
 }
 
+pub(super) enum Heading {
+    Browser(bool),
+    Section(f32),
+    Subsection,
+}
+
+pub(super) fn section_icon(pen: &egui::Painter, center: egui::Pos2, title: &str, colour: Color32) {
+    let stroke = Stroke::new(1.25, colour);
+    let at = |x, y| center + vec2(x, y);
+    let line = |points: &[(f32, f32)]| {
+        let path = points.iter().map(|&(x, y)| at(x, y)).collect();
+        pen.add(egui::Shape::line(path, stroke));
+    };
+    match title {
+        "Pattern" | "Patterns" => {
+            for row in 0..3 {
+                for col in 0..3 {
+                    let radius = 1.85 - 0.30 * (row + col) as f32;
+                    let dot = at(5. * col as f32 - 4.5, 5. * row as f32 - 4.5);
+                    pen.circle_filled(dot, radius, colour);
+                }
+            }
+        }
+        "Colour" | "Palettes" => {
+            let tip = at(0., -6.5);
+            let base = at(0., 6.);
+            for side in [-1., 1.] {
+                let curve = egui::epaint::CubicBezierShape::from_points_stroke(
+                    [tip, at(side * 1.8, -4.), at(side * 10., 5.5), base],
+                    false,
+                    Color32::TRANSPARENT,
+                    stroke,
+                );
+                pen.add(curve);
+            }
+            line(&[(-2.5, 1.25), (-2., 2.5), (-1., 3.25)]);
+        }
+        "Image" => {
+            let frame = Rect::from_center_size(center, vec2(13., 11.));
+            pen.rect_stroke(frame, 2., stroke, StrokeKind::Middle);
+            pen.circle_filled(at(-2.8, -2.), 1.15, colour);
+            line(&[(-5.5, 5.), (1.5, -2.), (6.5, 3.)]);
+        }
+        "Motion" => {
+            pen.circle_stroke(at(2.25, 0.), 4.5, stroke);
+            line(&[(-7., 0.), (-4.5, 0.)]);
+            for y in [-3.5, 3.5] {
+                line(&[(-5.5, y), (-2.5, y)]);
+            }
+        }
+        "Effects" => {
+            line(&[(0., -6.), (6.5, -3.), (0., 0.), (-6.5, -3.), (0., -6.)]);
+            for y in [0., 3.] {
+                line(&[(-6.5, y), (0., y + 3.), (6.5, y)]);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn paint_heading(
     ui: &Ui,
     r: &Response,
     title: &str,
     detail: &str,
     open: bool,
-    highlight: bool,
-    main: bool,
+    heading: Heading,
 ) {
-    let rect = r.rect;
+    let main = matches!(heading, Heading::Section(_));
+    let highlight = matches!(heading, Heading::Browser(true));
     let v = ui.visuals();
     let bright = r.hovered() || r.has_focus();
     let colour = if r.has_focus() || highlight {
@@ -200,8 +271,18 @@ pub(super) fn paint_heading(
         v.text_color()
     };
     let pen = ui.painter();
-    if bright {
-        pen.rect_filled(rect.expand2(vec2(4., 0.)), 3., v.faint_bg_color);
+    let rect = match heading {
+        Heading::Section(inset) => r.rect.shrink2(vec2(inset, 0.)),
+        _ => r.rect,
+    };
+    design::hover(ui, r, rect.expand2(vec2(4., 0.)));
+    if main {
+        section_icon(
+            pen,
+            rect.left_center() + vec2(25., 0.),
+            title,
+            v.text_color().gamma_multiply(0.72),
+        );
     }
     let middle = rect.center().y;
     let origin = pos2(rect.left() + 6., middle);
@@ -211,15 +292,15 @@ pub(super) fn paint_heading(
     let points = [vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)].map(|d| origin + rotation * d);
     pen.add(egui::Shape::line(points.to_vec(), Stroke::new(1.5, colour)));
     let title_rect = pen.text(
-        pos2(rect.left() + 18., middle),
-        egui::Align2::LEFT_CENTER,
+        pos2(rect.left() + if main { 38. } else { 18. }, middle),
+        Align2::LEFT_CENTER,
         title,
-        egui::FontId::proportional(if main { 15. } else { 13. }),
+        FontId::proportional(if main { design::HEADING } else { design::BODY }),
         colour,
     );
     let info = pen.layout_no_wrap(
         detail.to_owned(),
-        egui::FontId::proportional(11.5),
+        FontId::proportional(design::SMALL),
         v.weak_text_color(),
     );
     if title_rect.right() + 10. + info.size().x < rect.right() {
@@ -259,7 +340,7 @@ fn slider_body(
     const VALUE_WIDTH: f32 = 60.;
     ui.spacing_mut().slider_width =
         (ui.available_width() - VALUE_WIDTH - ui.spacing().item_spacing.x).max(40.);
-    ui.spacing_mut().button_padding.x = 2.;
+    ui.spacing_mut().button_padding = vec2(2., 3.);
     let opacity = ui.opacity();
     ui.set_opacity(0.);
     let r = ui.add(
@@ -281,11 +362,7 @@ fn slider_body(
     let v = ui.visuals();
     let active = r.hovered() || r.dragged() || r.has_focus();
     let pen = ui.painter();
-    let rail = if v.dark_mode {
-        Color32::from_gray(88)
-    } else {
-        Color32::from_gray(178)
-    };
+    let rail = design::rail(v);
     let accent = v.selection.bg_fill;
     pen.hline(track, y, Stroke::new(2., rail));
     if *value != reset {
@@ -304,7 +381,7 @@ fn slider_body(
         Stroke::new(1., v.panel_fill),
     );
     if r.has_focus() {
-        pen.circle_stroke(centre, 8., Stroke::new(1., accent));
+        pen.circle_stroke(centre, 8., design::accent(v));
     }
     let inactive = &mut ui.visuals_mut().widgets.inactive;
     inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -383,37 +460,43 @@ pub(super) fn ink(ui: &mut Ui, label: &str, colour: &mut Rgb, amount: &mut f64) 
     });
 }
 
-pub(super) fn segment<'a>(ui: &Ui, selected: bool, text: &'a str) -> egui::Button<'a> {
-    let button = egui::Button::new(text).frame_when_inactive(false);
-    if selected {
-        let v = ui.visuals();
-        button
-            .frame(true)
-            .fill(if v.dark_mode {
-                Color32::from_gray(76)
-            } else {
-                Color32::WHITE
-            })
-            .stroke(Stroke::new(
-                1.,
-                if v.dark_mode {
-                    Color32::from_gray(93)
-                } else {
-                    Color32::from_gray(190)
-                },
-            ))
-    } else {
-        button
+pub(super) fn segment<'a>(
+    selected: bool,
+    text: impl egui::IntoAtoms<'a>,
+) -> impl egui::Widget + 'a {
+    sized_segment(selected, text, egui::Vec2::ZERO)
+}
+
+pub(super) fn sized_segment<'a>(
+    selected: bool,
+    text: impl egui::IntoAtoms<'a>,
+    size: egui::Vec2,
+) -> impl egui::Widget + 'a {
+    let button = egui::Button::new(text)
+        .min_size(size)
+        .frame_when_inactive(false);
+    move |ui: &mut Ui| {
+        if !selected {
+            return ui.add(button);
+        }
+        let (fill, edge) = design::selected_segment(ui.visuals());
+        let r = ui.add(button.frame(true).fill(fill).stroke(edge));
+        design::focus(ui, &r, r.rect);
+        r
     }
 }
 
 pub(super) fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let w = (ui.available_width() - 2.0 * (options.len() - 1) as f32) / options.len() as f32;
+        ui.spacing_mut().item_spacing.x = design::SEGMENT_GAP;
+        let w = (ui.available_width() - design::SEGMENT_GAP * (options.len() - 1) as f32)
+            / options.len() as f32;
         for (v, text) in options {
             if ui
-                .add_sized([w, 24.0], segment(ui, *value == *v, text))
+                .add_sized(
+                    [w, ui.spacing().interact_size.y.max(24.)],
+                    segment(*value == *v, *text),
+                )
                 .clicked()
             {
                 *value = *v;
@@ -440,7 +523,8 @@ pub(super) fn ramp<const N: usize>(
             result = defaults;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().item_spacing.x = design::GAP / 2.;
+            ui.spacing_mut().button_padding.y = 3.;
             for i in (0..N).rev() {
                 let mut value = values[i];
                 let r = number(
@@ -449,7 +533,7 @@ pub(super) fn ramp<const N: usize>(
                         .range(0.0..=255.)
                         .speed(1.)
                         .max_decimals(0),
-                    Some([40., 21.]),
+                    Some([40., 22.]),
                 )
                 .on_hover_text(names[i]);
                 if r.changed() {
@@ -526,16 +610,9 @@ pub(super) fn ramp<const N: usize>(
         let fill = Color32::from_gray((255 * i / (N - 1)) as u8);
         ui.painter().rect(
             knob,
-            CornerRadius::same(2),
+            design::CHIP,
             fill,
-            Stroke::new(
-                1.0,
-                if i == 0 {
-                    Color32::WHITE
-                } else {
-                    Color32::from_gray(95)
-                },
-            ),
+            Stroke::new(design::BORDER, design::ink_on([fill.r(); 3])),
             StrokeKind::Inside,
         );
     }
@@ -563,32 +640,17 @@ pub(super) fn tile(
             );
         }
         None => {
-            p.rect_filled(pic, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
+            p.rect_filled(pic, design::ARTWORK, ui.visuals().extreme_bg_color);
         }
     }
     let accent = ui.visuals().selection.bg_fill;
-    if chosen || r.hovered() || r.has_focus() {
-        let w = if chosen { 2.0 } else { 1.0 };
-        p.rect_stroke(
-            pic,
-            CornerRadius::ZERO,
-            Stroke::new(
-                w,
-                if chosen || r.has_focus() {
-                    accent
-                } else {
-                    ui.visuals().weak_text_color()
-                },
-            ),
-            StrokeKind::Outside,
-        );
-    }
+    design::thumbnail(ui, &r, pic, chosen);
     let text = if chosen {
         accent
     } else {
         ui.visuals().text_color()
     };
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(design::SMALL);
     let width = p
         .layout_no_wrap(label.to_owned(), font.clone(), text)
         .size()
@@ -597,7 +659,11 @@ pub(super) fn tile(
         pos2(rect.left(), rect.bottom() - 1.),
         Align2::LEFT_BOTTOM,
         label,
-        FontId::proportional((11.5 * rect.width() / width).clamp(10., 11.5)),
+        if width > rect.width() {
+            FontId::proportional(design::CAPTION)
+        } else {
+            font
+        },
         text,
     );
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, label));

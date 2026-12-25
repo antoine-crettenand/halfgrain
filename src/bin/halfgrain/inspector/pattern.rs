@@ -2,7 +2,7 @@ use super::*;
 
 impl App {
     fn select_variant(&mut self, ui: &mut Ui) {
-        let a = self.params.algorithm;
+        let a = self.store.active.params.algorithm;
         let mut next = a;
         let tile = catalogue::tile_for(a);
         if tile.key() == Algorithm::Lines45 {
@@ -36,7 +36,10 @@ impl App {
     }
     pub(super) fn pattern_controls(&mut self, ui: &mut Ui, d: &Params) {
         self.select_variant(ui);
-        let p = &mut self.params;
+        let Some((doc, editor)) = self.store.editing() else {
+            return;
+        };
+        let p = &mut editor.params;
         let a = p.algorithm;
 
         if matches!(a, Algorithm::CustomAscii | Algorithm::TypeHalftone) {
@@ -54,7 +57,7 @@ impl App {
             });
         }
 
-        pattern_sliders(ui, p, d, &mut self.patterns.locks, &mut self.status);
+        pattern_sliders(ui, p, d, &mut doc.book.pattern_locks, &mut self.status);
         if p.draws_cells() {
             field(ui, "Cell shape", |ui| {
                 segments(ui, &mut p.round_dots, &[(false, "Square"), (true, "Round")]);

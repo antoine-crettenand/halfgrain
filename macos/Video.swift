@@ -114,6 +114,9 @@ func videoBuffer(_ rgba: [UInt8], w: Int, h: Int, width: Int, height: Int) throw
             row[4*x+3] = rgba[i+3]
         }
     }
+    CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+    CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
     return pixel
 }
 
@@ -129,6 +132,17 @@ func encode(_ args: [String]) throws {
     let writer = try AVAssetWriter(outputURL: URL(fileURLWithPath: args[2]), fileType: pro ? .mov : .mp4)
     var settings: [String: Any] = [AVVideoCodecKey: pro ? AVVideoCodecType.proRes4444 : .h264,
                                     AVVideoWidthKey: width, AVVideoHeightKey: height]
+    let transfer: String
+    if #available(macOS 15.0, *) {
+        transfer = AVVideoTransferFunction_IEC_sRGB
+    } else {
+        transfer = AVVideoTransferFunction_ITU_R_709_2
+    }
+    settings[AVVideoColorPropertiesKey] = [
+        AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+        AVVideoTransferFunctionKey: transfer,
+        AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+    ]
     if !pro {
         settings[AVVideoCompressionPropertiesKey] = [
             AVVideoAverageBitRateKey: min(120_000_000, max(2_000_000, width * height * Int(fps) / 2)),

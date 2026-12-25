@@ -27,11 +27,14 @@ fn pattern_grid_is_direct_and_keyboard_accessible() {
         atkinson.x > floyd.x && (atkinson.y - floyd.y).abs() < 2.,
         "{atkinson:?} {floyd:?}"
     );
-    assert!(desk.app.undo.is_empty());
+    assert!(desk.app.store.active.undo.is_empty());
     desk.click_left("Jarvis");
-    assert_eq!(desk.app.params.algorithm, Algorithm::Jarvis);
+    assert_eq!(desk.app.store.active.params.algorithm, Algorithm::Jarvis);
     desk.key(Key::ArrowRight);
-    assert_eq!(desk.app.params.algorithm, Algorithm::Horizontal);
+    assert_eq!(
+        desk.app.store.active.params.algorithm,
+        Algorithm::Horizontal
+    );
 }
 
 #[test]
@@ -60,7 +63,7 @@ fn wide_browser_navigates_across_sections_and_skips_closed_groups() {
             },
             |ui| desk.app.sidebar(ui),
         );
-        (desk.app.params.algorithm, out)
+        (desk.app.store.active.params.algorithm, out)
     };
     draw(false);
     let (_, out) = draw(false);
@@ -79,7 +82,7 @@ fn wide_browser_navigates_across_sections_and_skips_closed_groups() {
     assert!(jarvis.x > left.x && (jarvis.y - left.y).abs() < 2.);
     assert_eq!(draw(true).0, Circuit);
     draw(true);
-    assert_eq!(desk.app.params.algorithm, GrainyDots);
+    assert_eq!(desk.app.store.active.params.algorithm, GrainyDots);
 }
 
 #[test]
@@ -88,9 +91,9 @@ fn pattern_choices_follow_the_kernel_and_support_undo() {
     desk.click_left("Jarvis");
     desk.open_controls("Round");
     desk.open_controls("Zigzag");
-    assert!(desk.app.params.round_dots && desk.app.params.serpentine);
+    assert!(desk.app.store.active.params.round_dots && desk.app.store.active.params.serpentine);
     desk.app.step_history(Step::Back);
-    assert!(desk.app.params.round_dots && !desk.app.params.serpentine);
+    assert!(desk.app.store.active.params.round_dots && !desk.app.store.active.params.serpentine);
     desk.app.select_pattern(Algorithm::Horizontal);
     assert!(!desk.draw(vec![]).iter().any(|(s, _)| s == "Row direction"));
 }
@@ -100,7 +103,7 @@ fn kernel_selection_is_one_edit_and_returns_with_the_tile() {
     use Algorithm::*;
     let mut desk = Desk::new();
     desk.click_left("Jarvis");
-    let before = desk.app.undo.len();
+    let before = desk.app.store.active.undo.len();
     for label in ["Jarvis", "Stucki"] {
         let at = desk
             .draw(vec![])
@@ -113,17 +116,17 @@ fn kernel_selection_is_one_edit_and_returns_with_the_tile() {
         desk.press(at, false);
         desk.draw(vec![]);
     }
-    assert_eq!(desk.app.params.algorithm, Stucki);
-    assert_eq!(desk.app.undo.len(), before + 1);
+    assert_eq!(desk.app.store.active.params.algorithm, Stucki);
+    assert_eq!(desk.app.store.active.undo.len(), before + 1);
     desk.app.step_history(Step::Back);
-    assert_eq!(desk.app.params.algorithm, Jarvis);
+    assert_eq!(desk.app.store.active.params.algorithm, Jarvis);
     desk.app.step_history(Step::Forward);
-    assert_eq!(desk.app.params.algorithm, Stucki);
+    assert_eq!(desk.app.store.active.params.algorithm, Stucki);
     desk.click_left("Atkinson");
     desk.click_left("Jarvis");
-    assert_eq!(desk.app.params.algorithm, Stucki);
+    assert_eq!(desk.app.store.active.params.algorithm, Stucki);
     desk.key(Key::ArrowRight);
-    assert_eq!(desk.app.params.algorithm, Horizontal);
+    assert_eq!(desk.app.store.active.params.algorithm, Horizontal);
 }
 
 #[test]
@@ -137,39 +140,49 @@ fn switching_methods_preserves_independent_grids_and_shared_shapes() {
         (Xerox, XeroxGrain),
     ] {
         app.select_pattern(fine);
-        app.params.size = 9.;
-        app.params.pixel = 3.;
+        app.store.active.params.size = 9.;
+        app.store.active.params.pixel = 3.;
         app.select_pattern(coarse);
-        app.params.size = 6.;
+        app.store.active.params.size = 6.;
         app.select_pattern(fine);
-        assert_eq!((app.params.size, app.params.pixel), (9., 3.));
+        assert_eq!(
+            (app.store.active.params.size, app.store.active.params.pixel),
+            (9., 3.)
+        );
         app.select_pattern(coarse);
-        assert_eq!(app.params.size, 6.);
+        assert_eq!(app.store.active.params.size, 6.);
     }
     app.select_pattern(MosaicRound);
-    app.params.size = 7.;
+    app.store.active.params.size = 7.;
     app.select_pattern(MosaicBrick);
-    assert_eq!(app.params.size, 7.);
+    assert_eq!(app.store.active.params.size, 7.);
     app.select_pattern(BeamModulation);
-    app.params.depth = 77.;
+    app.store.active.params.depth = 77.;
     app.select_pattern(Beam);
-    assert_eq!(app.params.depth, Params::default().depth);
+    assert_eq!(app.store.active.params.depth, Params::default().depth);
     app.select_pattern(BeamModulation);
-    assert_eq!(app.params.depth, 77.);
+    assert_eq!(app.store.active.params.depth, 77.);
     app.select_pattern(Lines45);
-    app.params.angle = 11.;
-    app.params.size = 8.;
-    app.patterns
-        .locks
+    app.store.active.params.angle = 11.;
+    app.store.active.params.size = 8.;
+    app.store
+        .editing()
+        .unwrap()
+        .0
+        .book
+        .pattern_locks
         .insert(crate::patterns::Parameter::Angle, 11.);
     app.select_pattern(LinesFlat);
-    assert_eq!((app.params.angle, app.params.size), (11., 8.));
+    assert_eq!(
+        (app.store.active.params.angle, app.store.active.params.size),
+        (11., 8.)
+    );
 }
 
 #[test]
 fn advanced_controls_stay_out_of_the_way_until_needed() {
     let mut desk = Desk::new();
-    desk.app.params.mode = Mode::Tonal;
+    desk.app.store.active.params.mode = Mode::Tonal;
     let before = desk.draw(vec![]);
     for name in [
         "Sharpen radius",
@@ -181,7 +194,7 @@ fn advanced_controls_stay_out_of_the_way_until_needed() {
     ] {
         assert!(!before.iter().any(|t| t.0 == name));
     }
-    desk.app.params.mode = Mode::Rgb;
+    desk.app.store.active.params.mode = Mode::Rgb;
     desk.open_controls("Colour");
     let image = desk.draw(vec![]);
     assert!(image.iter().any(|t| t.0 == "Hue"));
@@ -194,15 +207,18 @@ fn advanced_controls_stay_out_of_the_way_until_needed() {
             .any(|t| t.0 == "Hue" || t.0 == "Saturation")
     );
     desk.open_controls("Image");
-    desk.app.params.sharpen = 10.;
+    desk.app.store.active.params.sharpen = 10.;
+    assert!(!desk.draw(vec![]).iter().any(|t| t.0 == "Sharpen radius"));
+    desk.open_controls("Pattern");
+    desk.open_controls("Advanced");
     let after = desk.draw(vec![]);
     assert!(after.iter().any(|t| t.0 == "Hue"));
     assert!(after.iter().any(|t| t.0 == "Sharpen radius"));
     assert!(after.iter().any(|t| t.0 == "Filter space"));
     desk.open_controls("sRGB");
-    assert!(!desk.app.params.linear_filters);
+    assert!(!desk.app.store.active.params.linear_filters);
     desk.open_controls("Inverted");
-    assert!(desk.app.params.invert);
+    assert!(desk.app.store.active.params.invert);
     desk.open_controls("Output range");
     assert!(desk.draw(vec![]).iter().any(|t| t.0 == "Limits"));
 }
@@ -210,7 +226,7 @@ fn advanced_controls_stay_out_of_the_way_until_needed() {
 #[test]
 fn the_centre_marker_moves_the_rings() {
     let mut desk = Desk::new();
-    desk.app.params.algorithm = Algorithm::Ripple;
+    desk.app.store.active.params.algorithm = Algorithm::Ripple;
     desk.app.refresh();
     desk.settle();
     let texts = desk.draw(vec![]);
@@ -233,9 +249,9 @@ fn the_centre_marker_moves_the_rings() {
         )]);
     }
     desk.press(middle + vec2(80., -40.), false);
-    let shape = &desk.app.params.shape;
+    let shape = &desk.app.store.active.params.shape;
     assert!(shape.centre_x > 5. && shape.centre_y < -2., "{shape:?}");
-    assert_eq!(desk.app.undo.len(), 1);
+    assert_eq!(desk.app.store.active.undo.len(), 1);
     assert!(desk.app.view.is_none(), "the canvas should not pan");
     desk.settle();
 }
@@ -243,9 +259,9 @@ fn the_centre_marker_moves_the_rings() {
 #[test]
 fn dot_size_notes_point_out_problems() {
     let mut desk = Desk::new();
-    desk.app.params.algorithm = Algorithm::Circle;
+    desk.app.store.active.params.algorithm = Algorithm::Circle;
     let note = |desk: &mut Desk, size: f64, zoom: f32| {
-        desk.app.params.size = size;
+        desk.app.store.active.params.size = size;
         desk.app.workspace.zoom = zoom;
         desk.app.refresh();
         desk.settle();
@@ -262,11 +278,11 @@ fn dot_size_notes_point_out_problems() {
 #[test]
 fn indexed_halftone_sampling_is_remembered_and_undoable() {
     let mut desk = Desk::new();
-    desk.app.params.mode = Mode::Indexed;
+    desk.app.store.active.params.mode = Mode::Indexed;
     desk.app.select_pattern(Algorithm::Circle);
     desk.app.refresh();
     desk.settle();
-    assert!(!desk.app.params.cell_sampling);
+    assert!(!desk.app.store.active.params.cell_sampling);
     assert!(!desk.draw(vec![]).iter().any(|(s, _)| s == "Sampling"));
     desk.open_controls("Advanced");
     let at = desk
@@ -279,31 +295,31 @@ fn indexed_halftone_sampling_is_remembered_and_undoable() {
     desk.press(at, true);
     desk.press(at, false);
     desk.draw(vec![]);
-    assert!(desk.app.params.cell_sampling);
+    assert!(desk.app.store.active.params.cell_sampling);
     desk.app.step_history(Step::Back);
-    assert!(!desk.app.params.cell_sampling);
+    assert!(!desk.app.store.active.params.cell_sampling);
     desk.app.step_history(Step::Forward);
-    assert!(desk.app.params.cell_sampling);
+    assert!(desk.app.store.active.params.cell_sampling);
     desk.app.select_pattern(Algorithm::RoundDot);
     assert!(desk.draw(vec![]).iter().any(|(s, _)| s == "Sampling"));
     desk.app.select_pattern(Algorithm::Stochastic);
     assert!(!desk.draw(vec![]).iter().any(|(s, _)| s == "Sampling"));
     desk.app.select_pattern(Algorithm::Diamond);
-    assert!(desk.app.params.cell_sampling);
-    desk.app.params.mode = Mode::Tonal;
+    assert!(desk.app.store.active.params.cell_sampling);
+    desk.app.store.active.params.mode = Mode::Tonal;
     assert!(!desk.draw(vec![]).iter().any(|(s, _)| s == "Sampling"));
 }
 
 #[test]
 fn clearing_a_custom_screen_is_one_undoable_edit() {
     let mut desk = Desk::new();
-    desk.app.params.algorithm = Algorithm::ThresholdMap;
+    desk.app.store.active.params.algorithm = Algorithm::ThresholdMap;
     let map: halfgrain::params::ScreenMap =
         serde_json::from_str(r#"{"width":2,"height":2,"samples":[0,192,128,64]}"#).unwrap();
-    desk.app.params.screen = Some(map.clone());
+    desk.app.store.active.params.screen = Some(map.clone());
     desk.app.refresh();
     desk.settle();
-    let before = desk.app.undo.len();
+    let before = desk.app.store.active.undo.len();
     let labels = desk.draw(vec![]);
     assert!(labels.iter().any(|(s, _)| s == "2 × 2"));
     let clear = labels
@@ -314,10 +330,10 @@ fn clearing_a_custom_screen_is_one_undoable_edit() {
         .center();
     desk.press(clear, true);
     desk.press(clear, false);
-    assert!(desk.app.params.screen.is_none());
-    assert_eq!(desk.app.undo.len(), before + 1);
+    assert!(desk.app.store.active.params.screen.is_none());
+    assert_eq!(desk.app.store.active.undo.len(), before + 1);
     desk.app.step_history(Step::Back);
-    assert_eq!(desk.app.params.screen, Some(map));
+    assert_eq!(desk.app.store.active.params.screen, Some(map));
 }
 
 #[test]
@@ -332,7 +348,7 @@ fn grouped_patterns_show_their_specific_controls() {
         (Algorithm::CustomAscii, ["Characters", "Font"]),
         (Algorithm::MatrixRain, ["Rain", "Trail"]),
     ] {
-        desk.app.params.algorithm = algorithm;
+        desk.app.store.active.params.algorithm = algorithm;
         desk.app.refresh();
         desk.settle();
         if algorithm == Algorithm::MatrixRain {
@@ -362,11 +378,18 @@ fn inline_locks_follow_available_controls() {
         desk.press(at, true);
         desk.press(at, false);
     };
-    let before = desk.app.params.clone();
+    let before = desk.app.store.active.params.clone();
     click_lock(&mut desk, "Pixel size");
-    assert!(desk.app.patterns.locks.contains_key(&Parameter::Pixel));
-    assert_eq!(desk.app.params, before);
-    assert!(desk.app.undo.is_empty());
+    assert!(
+        desk.app
+            .doc()
+            .unwrap()
+            .book
+            .pattern_locks
+            .contains_key(&Parameter::Pixel)
+    );
+    assert_eq!(desk.app.store.active.params, before);
+    assert!(desk.app.store.active.undo.is_empty());
     let labels = desk.draw(vec![]);
     assert!(labels.iter().any(|(s, _)| s == "Pixel size"));
     assert!(
@@ -375,17 +398,17 @@ fn inline_locks_follow_available_controls() {
             .any(|(s, _)| s == "Locks" || s == "Modified only")
     );
     click_lock(&mut desk, "Pixel size");
-    assert!(desk.app.patterns.locks.is_empty());
+    assert!(desk.app.doc().unwrap().book.pattern_locks.is_empty());
     desk.app.select_pattern(Algorithm::Wave);
-    desk.app.params.angle = 23.;
+    desk.app.store.active.params.angle = 23.;
     click_lock(&mut desk, "Angle");
     desk.app.select_pattern(Algorithm::Jarvis);
-    assert_eq!(desk.app.params.angle, Params::default().angle);
+    assert_eq!(desk.app.store.active.params.angle, Params::default().angle);
     assert!(!desk.draw(vec![]).iter().any(|(s, _)| s == "Angle"));
     desk.app.select_pattern(Algorithm::Ripple);
-    assert_eq!(desk.app.params.angle, 23.);
+    assert_eq!(desk.app.store.active.params.angle, 23.);
     click_lock(&mut desk, "Pixel size");
-    assert_eq!(desk.app.patterns.locks.len(), 2);
+    assert_eq!(desk.app.doc().unwrap().book.pattern_locks.len(), 2);
     let (_, row) = desk
         .draw(vec![])
         .into_iter()
@@ -404,7 +427,7 @@ fn inline_locks_follow_available_controls() {
             },
         ]);
     }
-    assert!(desk.app.patterns.locks.is_empty());
+    assert!(desk.app.doc().unwrap().book.pattern_locks.is_empty());
 }
 
 #[test]
@@ -412,49 +435,53 @@ fn pattern_memory_keeps_document_settings_and_honours_locks() {
     let mut desk = Desk::new();
     let app = &mut desk.app;
     app.select_pattern(Algorithm::MatrixRain);
-    app.params.shape.glyph_rain = 19.;
-    app.params.size = 9.;
-    app.params.pixel = 2.;
+    app.store.active.params.shape.glyph_rain = 19.;
+    app.store.active.params.size = 9.;
+    app.store.active.params.pixel = 2.;
     app.select_pattern(Algorithm::Jarvis);
-    assert_eq!(app.params.size, 1.);
-    app.params.size = 4.;
-    app.params.sharpen = 18.;
-    app.params.background = [13, 37, 29];
-    app.params.output = Output::Custom {
+    assert_eq!(app.store.active.params.size, 1.);
+    app.store.active.params.size = 4.;
+    app.store.active.params.sharpen = 18.;
+    app.store.active.params.background = [13, 37, 29];
+    app.store.active.params.output = Output::Custom {
         width: 700,
         height: 410,
     };
     app.select_pattern(Algorithm::MatrixRain);
     assert_eq!(
         (
-            app.params.size,
-            app.params.pixel,
-            app.params.shape.glyph_rain
+            app.store.active.params.size,
+            app.store.active.params.pixel,
+            app.store.active.params.shape.glyph_rain
         ),
         (9., 2., 19.)
     );
-    assert_eq!(app.params.sharpen, 18.);
-    assert_eq!(app.params.background, [13, 37, 29]);
+    assert_eq!(app.store.active.params.sharpen, 18.);
+    assert_eq!(app.store.active.params.background, [13, 37, 29]);
     assert_eq!(
-        app.params.output,
+        app.store.active.params.output,
         Output::Custom {
             width: 700,
             height: 410
         }
     );
-    app.patterns
-        .locks
-        .insert(crate::patterns::Parameter::Pixel, app.params.pixel);
+    let (doc, editor) = app.store.editing().unwrap();
+    doc.book
+        .pattern_locks
+        .insert(crate::patterns::Parameter::Pixel, editor.params.pixel);
     app.select_pattern(Algorithm::Jarvis);
-    assert_eq!((app.params.size, app.params.pixel), (2., 1.));
+    assert_eq!(
+        (app.store.active.params.size, app.store.active.params.pixel),
+        (2., 1.)
+    );
     app.select_pattern(Algorithm::CustomAscii);
-    app.params.glyph_chars = " .X".into();
+    app.store.active.params.glyph_chars = " .X".into();
     app.select_pattern(Algorithm::Vertical);
-    app.params.shape.mod_weight = 2.;
+    app.store.active.params.shape.mod_weight = 2.;
     app.select_pattern(Algorithm::GridDiffusion);
-    assert_eq!(app.params.shape.mod_weight, 2.);
+    assert_eq!(app.store.active.params.shape.mod_weight, 2.);
     app.select_pattern(Algorithm::CustomAscii);
-    assert_eq!(app.params.glyph_chars, " .X");
+    assert_eq!(app.store.active.params.glyph_chars, " .X");
     assert_eq!(
         app.doc().unwrap().book.patterns[&Algorithm::Horizontal].variant,
         Algorithm::GridDiffusion
@@ -465,8 +492,8 @@ fn pattern_memory_keeps_document_settings_and_honours_locks() {
 fn pattern_warnings_do_not_move_the_inspector() {
     let mut desk = Desk::new();
     desk.app.select_pattern(Algorithm::Circle);
-    desk.app.params.pixel = 2.;
-    desk.app.params.size = 10.;
+    desk.app.store.active.params.pixel = 2.;
+    desk.app.store.active.params.size = 10.;
     desk.app.refresh();
     desk.settle();
     let positions = |labels: &[(String, Rect)]| {
@@ -481,11 +508,11 @@ fn pattern_warnings_do_not_move_the_inspector() {
     let normal = desk.draw(vec![]);
     assert!(!normal.iter().any(|(s, _)| s == "Modified only"));
     let original = positions(&normal);
-    desk.app.params.pixel = 25.;
+    desk.app.store.active.params.pixel = 25.;
     let coarse = desk.draw(vec![]);
     assert!(coarse.iter().any(|(s, _)| s == "Too coarse"));
     assert_eq!(positions(&coarse), original);
-    desk.app.params.pixel = 2.;
+    desk.app.store.active.params.pixel = 2.;
     desk.app.workspace.zoom = 0.01;
     let zoom = desk.draw(vec![]);
     assert!(zoom.iter().any(|(s, _)| s == "Zoom in"));
@@ -495,16 +522,16 @@ fn pattern_warnings_do_not_move_the_inspector() {
 #[test]
 fn glyph_edits_support_undo() {
     let mut desk = Desk::new();
-    desk.app.params.algorithm = Algorithm::Ascii;
+    desk.app.store.active.params.algorithm = Algorithm::Ascii;
     desk.app.refresh();
     desk.settle();
     desk.open_controls("Appearance");
     let (_, number) = desk.row("Aspect %");
     desk.type_into(number, "80");
     desk.key(Key::Enter);
-    assert_eq!(desk.app.params.shape.glyph_aspect, 80.);
+    assert_eq!(desk.app.store.active.params.shape.glyph_aspect, 80.);
     desk.app.step_history(Step::Back);
-    assert_eq!(desk.app.params.shape.glyph_aspect, 100.);
+    assert_eq!(desk.app.store.active.params.shape.glyph_aspect, 100.);
 }
 
 #[test]
@@ -512,8 +539,8 @@ fn pixel_lock_follows_the_rendered_grid_between_patterns() {
     use crate::patterns::Parameter;
     let mut desk = Desk::new();
     desk.app.select_pattern(Algorithm::Wave);
-    desk.app.params.size = 12.;
-    desk.app.params.pixel = 4.;
+    desk.app.store.active.params.size = 12.;
+    desk.app.store.active.params.pixel = 4.;
     desk.app.refresh();
     desk.settle();
     let lock = |desk: &mut Desk, label: &str| {
@@ -528,10 +555,10 @@ fn pixel_lock_follows_the_rendered_grid_between_patterns() {
     };
     lock(&mut desk, "Pixel size");
     lock(&mut desk, "Pattern size");
-    assert_eq!(desk.app.patterns.locks.len(), 2);
+    assert_eq!(desk.app.doc().unwrap().book.pattern_locks.len(), 2);
     for &a in Algorithm::ALL {
         desk.app.select_pattern(a);
-        let p = &desk.app.params;
+        let p = &desk.app.store.active.params;
         let src = &desk.app.doc().unwrap().source;
         assert_eq!(
             halfgrain::engine::dither_grid(src, p),
@@ -543,15 +570,35 @@ fn pixel_lock_follows_the_rendered_grid_between_patterns() {
         }
     }
     desk.app.select_pattern(Algorithm::Jarvis);
-    desk.app.params.size = 6.;
+    desk.app.store.active.params.size = 6.;
     desk.app.select_pattern(Algorithm::Wave);
-    assert_eq!((desk.app.params.pixel, desk.app.params.size), (6., 12.));
+    assert_eq!(
+        (
+            desk.app.store.active.params.pixel,
+            desk.app.store.active.params.size
+        ),
+        (6., 12.)
+    );
     desk.app.select_pattern(Algorithm::Jarvis);
     lock(&mut desk, "Pixel size");
-    assert!(!desk.app.patterns.locks.contains_key(&Parameter::Pixel));
-    desk.app.params.size = 3.;
+    assert!(
+        !desk
+            .app
+            .doc()
+            .unwrap()
+            .book
+            .pattern_locks
+            .contains_key(&Parameter::Pixel)
+    );
+    desk.app.store.active.params.size = 3.;
     desk.app.select_pattern(Algorithm::Wave);
-    assert_eq!((desk.app.params.pixel, desk.app.params.size), (6., 12.));
+    assert_eq!(
+        (
+            desk.app.store.active.params.pixel,
+            desk.app.store.active.params.size
+        ),
+        (6., 12.)
+    );
 }
 
 #[test]
@@ -563,8 +610,8 @@ fn pixel_size_is_offered_for_fine_patterns() {
     };
     assert!(shows(&mut desk, "Pixel size"));
     assert!(!shows(&mut desk, "Pattern size"));
-    desk.app.params.algorithm = Algorithm::Wave;
-    desk.app.params.size = 9.;
+    desk.app.store.active.params.algorithm = Algorithm::Wave;
+    desk.app.store.active.params.size = 9.;
     desk.app.refresh();
     desk.settle();
     assert_eq!(desk.app.preview.as_ref().unwrap().1, (1000, 1200));
@@ -575,7 +622,7 @@ fn pixel_size_is_offered_for_fine_patterns() {
     desk.settle();
     assert_eq!(desk.app.preview.as_ref().unwrap().1, (250, 300));
     assert!(shows(&mut desk, "Cell shape") && !shows(&mut desk, "Too coarse"));
-    desk.app.params.pixel = 20.;
+    desk.app.store.active.params.pixel = 20.;
     desk.app.refresh();
     desk.settle();
     assert!(shows(&mut desk, "Too coarse"));
@@ -587,7 +634,7 @@ fn changing_size_keeps_the_picture_in_place() {
     desk.app.view = Some((2., vec2(-300., -200.)));
     desk.draw(vec![]);
     assert_eq!(desk.app.workspace.zoom, 2.);
-    desk.app.params.size = 4.;
+    desk.app.store.active.params.size = 4.;
     desk.app.refresh();
     desk.settle();
     desk.draw(vec![]);
@@ -605,10 +652,16 @@ fn changing_size_keeps_the_picture_in_place() {
 fn first_halftone_selection_has_visible_dots_and_remembers_fine_spacing() {
     let mut desk = Desk::new();
     desk.app.select_pattern(Algorithm::Circle);
-    assert_eq!((desk.app.params.size, desk.app.params.pixel), (3., 1.));
-    desk.app.params.size = 1.;
+    assert_eq!(
+        (
+            desk.app.store.active.params.size,
+            desk.app.store.active.params.pixel
+        ),
+        (3., 1.)
+    );
+    desk.app.store.active.params.size = 1.;
     desk.app.select_pattern(Algorithm::Jarvis);
-    assert_eq!(desk.app.params.size, 1.);
+    assert_eq!(desk.app.store.active.params.size, 1.);
     desk.app.select_pattern(Algorithm::Circle);
-    assert_eq!(desk.app.params.size, 1.);
+    assert_eq!(desk.app.store.active.params.size, 1.);
 }

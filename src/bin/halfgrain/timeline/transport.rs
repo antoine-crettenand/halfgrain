@@ -17,45 +17,34 @@ impl Player {
         if !self.playing {
             return None;
         }
+        self.frame = self.frame.max(timeline.start_frame);
         let interval = Duration::from_secs_f64(1. / timeline.fps as f64);
         let next = self.next.get_or_insert(now + interval);
         if rendering {
             return None;
         }
         if *next <= now {
-            self.frame = (self.frame + 1) % timeline.frames;
+            self.frame = if self.frame + 1 >= timeline.frames {
+                timeline.start_frame
+            } else {
+                self.frame + 1
+            };
             *next = now + interval;
         }
         Some(next.saturating_duration_since(now))
     }
 }
 
-pub(super) fn controls(ui: &mut Ui, player: &mut Player, shortcut: &impl Fn(Key) -> bool) {
-    ui.strong("Timeline");
+pub(super) fn controls(ui: &mut Ui, player: &mut Player) {
     if player.inks_failed.is_some() && ui.button("Retry palette").clicked() {
         player.inks_failed = None;
         ui.ctx().request_repaint();
     }
     if ui
-        .add_sized(
-            [56., 24.],
-            widgets::segment(
-                ui,
-                player.playing,
-                if player.playing { "Pause" } else { "Play" },
-            )
-            .frame(true),
-        )
-        .on_hover_text("Play or pause · Space")
-        .clicked()
-        || shortcut(Key::Space)
-    {
-        player.playing = !player.playing;
-        player.preview = true;
-        player.next = None;
-    }
-    if ui
-        .add(widgets::segment(ui, !player.preview, "Edit live"))
+        .add(widgets::segment(
+            !player.preview,
+            (Icon::Edit.atom(), "Edit live"),
+        ))
         .on_hover_text("Use the inspector values to edit and record keys.")
         .clicked()
     {
@@ -63,7 +52,10 @@ pub(super) fn controls(ui: &mut Ui, player: &mut Player, shortcut: &impl Fn(Key)
         player.preview = false;
     }
     if ui
-        .add(widgets::segment(ui, player.preview, "Preview"))
+        .add(widgets::segment(
+            player.preview,
+            (Icon::Preview.atom(), "Preview"),
+        ))
         .on_hover_text("Show the animation at the current frame.")
         .clicked()
     {
@@ -71,8 +63,7 @@ pub(super) fn controls(ui: &mut Ui, player: &mut Player, shortcut: &impl Fn(Key)
     }
 }
 
-pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>) {
-    ui.strong("Timing");
+pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>, mode: Mode) {
     let min = timeline.last_key().map_or(2, |n| (n + 1).max(2));
     let max = timeline
         .clip
@@ -85,32 +76,83 @@ pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>) {
         timeline.smoothing,
     );
     let (mut frames, mut fps, mut animate_seed, mut smoothing) = previous;
+    let still = timeline.clip.is_none();
     ui.horizontal(|ui| {
-        ui.add(
-            egui::DragValue::new(&mut frames)
-                .range(min..=max)
-                .suffix(" frames"),
+        ui.strong("Timing");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.weak(format!(
+                "{:.2} s",
+                timeline.output_frames() as f64 / fps as f64
+            ));
+        });
+    });
+    ui.columns_const(|[length, rate]| {
+        widgets::number(
+            length,
+            egui::DragValue::new(&mut frames).range(min..=max).suffix(" frames"),
+            Some([length.available_width(), 24.]),
         )
         .on_hover_text("The sequence must include the last key.");
-        ui.add_enabled(
-            timeline.clip.is_none(),
-            egui::DragValue::new(&mut fps).range(1..=120).suffix(" fps"),
-        )
-        .on_disabled_hover_text("Rate follows the imported video");
-        ui.weak(format!("{:.2} s", frames as f64 / fps as f64));
+        rate.add_enabled_ui(still, |ui| {
+            widgets::number(
+                ui,
+                egui::DragValue::new(&mut fps).range(1..=120).suffix(" fps"),
+                Some([ui.available_width(), 24.]),
+            )
+            .on_disabled_hover_text("Frame rate follows the imported video.");
+        });
+        if still {
+            let mut seamless = timeline.seamless;
+            if length.checkbox(&mut seamless, "Seamless loop")
+                .on_hover_text("Wrap tracks and fit motion to whole cycles. The seed stays fixed and smoothing is off. A matching last key starts the next cycle.")
+                .changed() {
+                timeline.to_mut().seamless = seamless;
+            }
+        }
+        let seed = if still { rate } else { length };
+        let mut vary = !timeline.looping() && animate_seed;
+        if seed.add_enabled(!timeline.looping(), egui::Checkbox::new(&mut vary, "Vary seed"))
+            .on_hover_text("Change the random pattern on every frame.")
+            .on_disabled_hover_text("Seamless loop keeps the seed fixed.")
+            .changed() {
+            animate_seed = vary;
+        }
     });
-    widgets::slider_with_help(
-        ui,
-        ("Smoothing", "%"),
-        Some("Reduce shimmer in still areas. Higher values can leave trails behind movement."),
-        &mut smoothing,
-        0.0..=100.,
-        1.,
-        0.,
-    );
-    ui.checkbox(&mut animate_seed, "Vary seed")
-        .on_hover_text("Change the random pattern on every frame.");
-    ui.separator();
+    let mut start = (timeline.start_frame + 1).min(frames);
+    ui.horizontal(|ui| {
+        widgets::row_label(ui, "Starting frame", widgets::LABEL);
+        widgets::number(
+            ui,
+            egui::DragValue::new(&mut start).range(1..=frames),
+            Some([ui.available_width(), 24.]),
+        )
+        .on_hover_text("Playback and rendering start here. Earlier keys remain editable.");
+    });
+    if start - 1 != timeline.start_frame {
+        timeline.to_mut().start_frame = start - 1;
+    }
+    let locked = timeline.looping() || timeline.recolouring(mode);
+    let mut displayed = if locked { 0. } else { smoothing };
+    ui.add_enabled_ui(!locked, |ui| {
+        widgets::slider_with_help(
+            ui,
+            ("Smoothing", "%"),
+            Some("Reduce shimmer in still areas. Higher values can leave trails behind movement."),
+            &mut displayed,
+            0.0..=100.,
+            1.,
+            0.,
+        );
+    })
+    .response
+    .on_disabled_hover_text(if timeline.looping() {
+        "Seamless loop keeps smoothing off."
+    } else {
+        "Recolour keeps smoothing off."
+    });
+    if !locked {
+        smoothing = displayed;
+    }
     let current = (frames, fps, animate_seed, smoothing);
     if current != previous {
         let t = timeline.to_mut();
@@ -118,24 +160,39 @@ pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>) {
     }
 }
 
+fn transport_button(ui: &mut Ui, icon: Icon, label: &str, key: &str) -> bool {
+    let response = ui.add_sized(
+        [22., 24.],
+        egui::Button::new(icon.atom()).frame_when_inactive(false),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response.on_hover_text(format!("{label} · {key}")).clicked()
+}
+
 pub(super) fn scrubber(
     ui: &mut Ui,
     player: &mut Player,
-    timeline: &Timeline,
+    timeline: &mut Cow<'_, Timeline>,
     shortcut: &impl Fn(Key) -> bool,
 ) -> egui::emath::Rangef {
     ui.horizontal(|ui| {
         ui.allocate_ui(vec2(TRACK_LABEL, 24.), |ui| {
             ui.set_min_width(TRACK_LABEL);
-            let back = ui
-                .small_button("◀")
-                .on_hover_text("Previous frame · ←")
-                .clicked()
+            ui.spacing_mut().item_spacing.x = design::SEGMENT_GAP;
+            ui.spacing_mut().button_padding.x = 3.;
+            let back = transport_button(ui, Icon::PreviousFrame, "Previous frame", "←")
                 || shortcut(Key::ArrowLeft);
-            let forward = ui
-                .small_button("▶")
-                .on_hover_text("Next frame · →")
-                .clicked()
+            let (icon, label) = if player.playing {
+                (Icon::Pause, "Pause")
+            } else {
+                (Icon::Play, "Play")
+            };
+            if transport_button(ui, icon, label, "Space") || shortcut(Key::Space) {
+                player.playing = !player.playing;
+                player.preview = true;
+                player.next = None;
+            }
+            let forward = transport_button(ui, Icon::NextFrame, "Next frame", "→")
                 || shortcut(Key::ArrowRight);
             if back || forward {
                 player.seek(if back {
@@ -155,22 +212,29 @@ pub(super) fn scrubber(
             {
                 player.seek(frame - 1);
             }
-            ui.weak(format!("/ {}", timeline.frames));
+            ui.label(
+                egui::RichText::new(format!("/ {}", timeline.frames))
+                    .monospace()
+                    .weak(),
+            );
         });
         let (rect, r) =
             ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click_and_drag());
         let range = rect.x_range().shrink(7.);
         let last = timeline.frames - 1;
-        if (r.clicked() || r.dragged() || r.is_pointer_button_down_on())
-            && let Some(pos) = r.interact_pointer_pos()
-        {
-            player.seek(egui::remap_clamp(pos.x, range, 0.0..=last as f32).round() as usize);
-        }
-        r.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-            .on_hover_text("Drag to preview a frame · ← and → step one frame");
         let pen = ui.painter();
         let y = rect.bottom() - 4.;
-        let at = |frame: usize| egui::lerp(range, frame as f32 / last as f32);
+        let strip = drag::Strip {
+            range,
+            last,
+            y,
+            lane: drag::Lane::Ruler,
+        };
+        let keys = timeline.key_frames();
+        let hit = strip.hit(&r, keys.iter().copied());
+        let moving = strip.interact(ui, &r, hit, player, timeline);
+        r.on_hover_text("Drag a dot to move all keys at that frame · Drag above to scrub");
+        let at = |frame: usize| strip.x(frame);
         let muted = ui.visuals().weak_text_color();
         let accent = ui.visuals().selection.bg_fill;
         pen.hline(range, y, ui.visuals().widgets.noninteractive.bg_stroke);
@@ -195,12 +259,24 @@ pub(super) fn scrubber(
                     pos2(x + 3., rect.top()),
                     egui::Align2::LEFT_TOP,
                     number.to_string(),
-                    egui::FontId::monospace(10.),
+                    egui::FontId::monospace(design::CAPTION),
                     muted,
                 );
             }
         }
-        for key in timeline.key_frames() {
+        if timeline.start_frame > 0 {
+            let start = at(timeline.start_frame);
+            pen.hline(
+                range.min..=start,
+                y,
+                Stroke::new(3., muted.gamma_multiply(0.45)),
+            );
+            pen.vline(start, y - 8.0..=y, Stroke::new(2., muted));
+        }
+        for key in keys {
+            let key = moving
+                .filter(|&(from, _)| from == key)
+                .map_or(key, |(_, to)| to);
             pen.circle_filled(pos2(at(key), y), 2.5, ui.visuals().strong_text_color());
         }
         let x = at(player.frame);
@@ -214,6 +290,27 @@ pub(super) fn scrubber(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_starts_and_wraps_at_the_selected_frame() {
+        let t = Timeline {
+            start_frame: 12,
+            ..Default::default()
+        };
+        let mut player = Player {
+            playing: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        player.advance(&t, false, now);
+        assert_eq!(player.frame, 12);
+        player.frame = 71;
+        player.advance(&t, false, now + Duration::from_secs(1));
+        assert_eq!(player.frame, 12);
+        player.seek(4);
+        player.advance(&t, false, now);
+        assert_eq!(player.frame, 4);
+    }
 
     #[test]
     fn playback_waits_for_rendering_and_wraps_without_skipping_frames() {

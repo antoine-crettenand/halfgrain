@@ -2,7 +2,7 @@ use super::*;
 use files::ExportKind;
 use halfgrain::engine::dither_grid;
 
-#[derive(Default, Clone, Copy, PartialEq)]
+#[derive(Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Format {
     #[default]
     Png,
@@ -10,9 +10,12 @@ enum Format {
     Layers,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct Options {
+    pub(super) render_stretch: bool,
     format: Format,
+    #[serde(skip)]
     batch: bool,
     stretch: bool,
 }
@@ -53,107 +56,86 @@ impl App {
         let black_id = egui::Id::unique("svg black only");
         let mut black = ctx.data_mut(|d| *d.get_persisted_mut_or(black_id, false));
         let options = &mut self.export_options;
-        let count = self.docs.len();
+        let count = self.store.docs().len();
         let mut save = false;
-        let frame = egui::Frame::window(&ctx.global_style())
-            .inner_margin(16)
-            .corner_radius(10);
-        let r = egui::Modal::new(egui::Id::unique("export"))
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width(384.);
-                ui.spacing_mut().item_spacing.y = 10.;
-                ui.horizontal(|ui| {
-                    ui.heading("Export");
-                    ui.add(egui::Label::new(egui::RichText::new(&name).weak()).truncate())
-                        .on_hover_text(&name);
-                });
-                if video {
-                    ui.small("Exports the base picture. Use Render in Timeline for video.");
-                }
-                ui.separator();
-                row(ui, "Format", |ui| {
-                    segments(
-                        ui,
-                        &mut options.format,
-                        &[
-                            (Format::Png, "PNG"),
-                            (Format::Svg, "SVG"),
-                            (Format::Layers, "Ink layers"),
-                        ],
-                    )
-                });
-                if options.format != Format::Png || count < 2 {
-                    options.batch = false;
-                }
-                if count > 1 && options.format == Format::Png {
-                    row(ui, "", |ui| {
-                        ui.checkbox(&mut options.batch, format!("All {count} pictures"))
-                            .on_hover_text("Each picture uses its own export settings.");
-                    });
-                }
-                let summary = if options.batch {
-                    ui.weak("Each picture keeps its own size and settings.");
-                    Some(format!("{count} PNG files"))
-                } else {
-                    resolution_controls(ui, &source, &mut self.params, &mut options.stretch)
-                };
-                match options.format {
-                    Format::Svg => {
-                        row(ui, "Inks", |ui| {
-                            segments(
-                                ui,
-                                &mut black,
-                                &[(false, "Separate layers"), (true, "Black only")],
-                            )
-                        });
-                        ui.weak("SVG skips paper texture and post-dither effects.");
-                    }
-                    Format::Layers => {
-                        ui.weak("One transparent PNG per ink in the folder you choose.");
-                    }
-                    Format::Png => {}
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if let Some(text) = &summary {
-                        let (w, h) = source.size();
-                        ui.strong(text).on_hover_text(if options.batch {
-                            "One PNG per picture".to_owned()
-                        } else if let Some((x, y)) = dither_grid(&source, &self.params) {
-                            format!("Source  {w} × {h} px\nGrid  {x} × {y} cells")
-                        } else {
-                            format!("Source  {w} × {h} px\nContinuous screen")
-                        });
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let accent = ui.visuals().selection;
-                        let button = egui::Button::new(
-                            egui::RichText::new(if self.exporting {
-                                "Exporting…"
-                            } else {
-                                "Export…"
-                            })
-                            .color(accent.stroke.color)
-                            .strong(),
-                        )
-                        .fill(accent.bg_fill)
-                        .min_size(vec2(96., 28.));
-                        save = ui
-                            .add_enabled(summary.is_some() && !self.exporting, button)
-                            .clicked();
-                        if ui
-                            .add_sized(
-                                [72., 28.],
-                                egui::Button::new("Close").frame_when_inactive(false),
-                            )
-                            .clicked()
-                        {
-                            self.export_open = false;
-                        }
-                    });
-                });
+        let r = dialog(ctx, "export").show(ctx, |ui| {
+            header(ui, "Export", &name);
+            if video {
+                ui.small("Exports the base picture. Use Render in Timeline for video.");
+            }
+            ui.separator();
+            row(ui, "Format", |ui| {
+                segments(
+                    ui,
+                    &mut options.format,
+                    &[
+                        (Format::Png, "PNG"),
+                        (Format::Svg, "SVG"),
+                        (Format::Layers, "Ink layers"),
+                    ],
+                )
             });
+            if options.format != Format::Png || count < 2 {
+                options.batch = false;
+            }
+            if count > 1 && options.format == Format::Png {
+                row(ui, "", |ui| {
+                    ui.checkbox(&mut options.batch, format!("All {count} pictures"))
+                        .on_hover_text("Each picture uses its own export settings.");
+                });
+            }
+            let summary = if options.batch {
+                ui.weak("Each picture keeps its own size and settings.");
+                Some(format!("{count} PNG files"))
+            } else {
+                resolution_controls(
+                    ui,
+                    &source,
+                    &mut self.store.active.params,
+                    &mut options.stretch,
+                )
+            };
+            match options.format {
+                Format::Svg => {
+                    row(ui, "Inks", |ui| {
+                        segments(
+                            ui,
+                            &mut black,
+                            &[(false, "Separate layers"), (true, "Black only")],
+                        )
+                    });
+                    ui.weak("SVG skips paper texture and post-dither effects.");
+                }
+                Format::Layers => {
+                    ui.weak("One transparent PNG per ink in the folder you choose.");
+                }
+                Format::Png => {}
+            }
+            ui.separator();
+            design::action_row(ui, |ui| {
+                if let Some(text) = &summary {
+                    let (w, h) = source.size();
+                    ui.strong(text).on_hover_text(if options.batch {
+                        "One PNG per picture".to_owned()
+                    } else if let Some((x, y)) = dither_grid(&source, &self.store.active.params) {
+                        format!("Source  {w} × {h} px\nGrid  {x} × {y} cells")
+                    } else {
+                        format!("Source  {w} × {h} px\nContinuous screen")
+                    });
+                }
+                let label = if self.exporting {
+                    "Exporting…"
+                } else {
+                    "Export…"
+                };
+                save = actions(
+                    ui,
+                    label,
+                    summary.is_some() && !self.exporting,
+                    &mut self.export_open,
+                );
+            });
+        });
         ctx.data_mut(|d| d.insert_persisted(black_id, black));
         if save {
             self.save_export(source, name, black);
@@ -172,14 +154,15 @@ impl App {
             let Some(dir) = dialog.pick_folder() else {
                 return;
             };
-            self.docs
+            self.store
+                .docs()
                 .iter()
                 .enumerate()
                 .map(|(i, d)| {
                     (
                         d.source.clone(),
                         ExportKind::Image(dir.join(format!("{:03}-{}.png", i + 1, d.name))),
-                        self.document_params(&d.book).clone(),
+                        self.store.params_for(d).clone(),
                     )
                 })
                 .collect()
@@ -187,7 +170,7 @@ impl App {
             let Some(kind) = self.export_options.format.destination(dialog, name, black) else {
                 return;
             };
-            vec![(source, kind, self.params.clone())]
+            vec![(source, kind, self.store.active.params.clone())]
         };
         self.exporting = true;
         self.export_open = false;
@@ -196,14 +179,50 @@ impl App {
     }
 }
 
-fn row(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui)) {
+pub(super) fn dialog(ctx: &egui::Context, id: &'static str) -> egui::Modal {
+    let frame = egui::Frame::window(&ctx.global_style())
+        .inner_margin(design::DIALOG_PADDING)
+        .corner_radius(design::DIALOG);
+    egui::Modal::new(egui::Id::unique(id)).frame(frame)
+}
+
+pub(super) fn header(ui: &mut Ui, title: &str, name: &str) {
+    ui.set_width(384.);
+    ui.spacing_mut().item_spacing.y = design::DIALOG_GAP;
+    ui.spacing_mut().interact_size.y = 24.;
+    ui.horizontal(|ui| {
+        ui.heading(title);
+        ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate())
+            .on_hover_text(name);
+    });
+}
+
+pub(super) fn actions(ui: &mut Ui, label: &'static str, enabled: bool, open: &mut bool) -> bool {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let button = widgets::export_button(ui, label).min_size(vec2(96., design::ACTION_HEIGHT));
+        let save = ui.add_enabled(enabled, button).clicked();
+        if ui
+            .add_sized(
+                [72., design::ACTION_HEIGHT],
+                egui::Button::new("Close").frame_when_inactive(false),
+            )
+            .clicked()
+        {
+            *open = false;
+        }
+        save
+    })
+    .inner
+}
+
+pub(super) fn row(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         widgets::row_label(ui, label, 68.);
         body(ui);
     });
 }
 
-fn resolution_controls(
+pub(super) fn resolution_controls(
     ui: &mut Ui,
     src: &Source,
     p: &mut Params,
@@ -232,9 +251,6 @@ fn resolution_controls(
         segments(ui, &mut mode, &sizes[..if available { 4 } else { 3 }])
     });
     if mode != p.output {
-        if matches!(mode, Output::Custom { .. }) {
-            *stretch = false;
-        }
         p.output = mode;
     }
     match p.output {
@@ -252,9 +268,7 @@ fn resolution_controls(
             mut width,
             mut height,
         } => {
-            if stretched(width, height) {
-                *stretch = true;
-            }
+            let mut linked = !*stretch && !stretched(width, height);
             row(ui, "Pixels", |ui| {
                 let field = |ui: &mut Ui, n: &mut usize| {
                     widgets::number(
@@ -264,14 +278,13 @@ fn resolution_controls(
                     )
                     .changed()
                 };
-                if field(ui, &mut width) && !*stretch {
+                if field(ui, &mut width) && linked {
                     height = proportional(width, sw, sh);
                 }
                 ui.weak("×");
-                if field(ui, &mut height) && !*stretch {
+                if field(ui, &mut height) && linked {
                     width = proportional(height, sh, sw);
                 }
-                let mut linked = !*stretch;
                 if ui
                     .checkbox(&mut linked, "Keep ratio")
                     .on_hover_text("Keep the source proportions")

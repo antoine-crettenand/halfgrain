@@ -2,7 +2,55 @@ use super::*;
 mod effects;
 mod pattern;
 
-const GROUPS: [&str; 4] = ["pattern", "colour", "image", "effects"];
+use halfgrain::engine::temporal::{MotionKind, Temporal};
+
+const INSET: i8 = design::PANEL_PADDING;
+const GROUPS: [&str; 5] = ["pattern", "colour", "image", "motion", "effects"];
+
+fn motion_controls(ui: &mut Ui, t: &mut Temporal) {
+    let d = Temporal::default();
+    widgets::slider_with_help(
+        ui,
+        ("Strength", "%"),
+        None,
+        &mut t.amount,
+        0.0..=100.,
+        1.,
+        d.amount,
+    );
+    widgets::slider_with_help(
+        ui,
+        ("Speed", "/s"),
+        Some("Cycles per second. Negative runs backwards."),
+        &mut t.speed,
+        -4.0..=4.,
+        0.01,
+        d.speed,
+    );
+    if t.kind == MotionKind::Pulse || !disclosure(ui, "motion advanced", "Advanced", "", None) {
+        return;
+    }
+    widgets::slider_with_help(
+        ui,
+        ("Scale", "%"),
+        Some("Size of the pattern relative to the picture."),
+        &mut t.scale,
+        0.5..=100.,
+        0.1,
+        d.scale,
+    );
+    if t.kind.has_angle() {
+        widgets::slider_with_help(
+            ui,
+            ("Angle", "°"),
+            None,
+            &mut t.angle,
+            -180.0..=180.,
+            1.,
+            d.angle,
+        );
+    }
+}
 
 fn field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) -> egui::Response {
     ui.horizontal(|ui| {
@@ -26,8 +74,8 @@ pub(super) fn parameter_frame(ui: &Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(ui.visuals().window_fill)
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(5)
-        .inner_margin(egui::Margin::symmetric(9, 7))
+        .corner_radius(design::CONTROL)
+        .inner_margin(design::BOX_PADDING)
 }
 
 fn disclosure(ui: &mut Ui, key: &str, title: &str, detail: &str, help: Option<&str>) -> bool {
@@ -45,15 +93,20 @@ fn disclosure_row(
     main: bool,
 ) -> bool {
     let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, main));
-    let (_, r) = ui.allocate_exact_size(
-        vec2(ui.available_width(), if main { 30. } else { 24. }),
-        Sense::click(),
-    );
+    let (row_id, rect) =
+        ui.allocate_space(vec2(ui.available_width(), if main { 30. } else { 24. }));
+    let inset = if main { INSET as f32 } else { 0. };
+    let r = ui.interact(rect.expand2(vec2(inset, 0.)), row_id, Sense::click());
     if r.clicked() {
         open = !open;
         ui.data_mut(|d| d.insert_persisted(id, open));
     }
-    widgets::paint_heading(ui, &r, title, detail, open, false, main);
+    let heading = if main {
+        widgets::Heading::Section(inset)
+    } else {
+        widgets::Heading::Subsection
+    };
+    widgets::paint_heading(ui, &r, title, detail, open, heading);
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, open, title));
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
     if let Some(text) = help {
@@ -67,30 +120,50 @@ impl App {
         widgets::panel_scroll()
             .id_salt("adjustments")
             .max_height((ui.available_height() - 16.).max(60.))
-            .show(ui, |ui| self.controls(ui));
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(INSET, 0))
+                    .show(ui, |ui| self.controls(ui));
+            });
         ui.separator();
     }
 
     fn controls(&mut self, ui: &mut Ui) {
-        let d = crate::patterns::defaults(self.params.algorithm);
+        ui.spacing_mut().item_spacing.y = design::GAP;
+        let divider = |ui: &mut Ui| {
+            ui.add_space(design::GAP / 2.);
+            ui.separator();
+        };
+        let d = crate::patterns::defaults(self.store.active.params.algorithm);
         self.pattern_section(ui, &d);
-        ui.add_space(3.);
-        ui.separator();
+        divider(ui);
         if disclosure(ui, "colour", "Colour", &self.colour_summary(), None) {
             ui.push_id("colour controls", |ui| self.colour_controls(ui, &d));
         } else {
             self.palettes.sampling = None;
         }
-        ui.add_space(3.);
-        ui.separator();
+        divider(ui);
         self.image_section(ui, &d);
-        ui.separator();
+        divider(ui);
+        if self.timeline_visible() && self.store.active.params.temporal.kind != MotionKind::Off {
+            let t = &mut self.store.active.params.temporal;
+            if disclosure(
+                ui,
+                "motion",
+                "Motion",
+                t.kind.label(),
+                Some("Animate the pattern over time. Strength can be keyframed."),
+            ) {
+                ui.push_id("motion controls", |ui| motion_controls(ui, t));
+            }
+            divider(ui);
+        }
         self.effects_section(ui);
         ui.add_space(12.);
     }
 
     fn pattern_section(&mut self, ui: &mut Ui, d: &Params) {
-        let a = self.params.algorithm;
+        let a = self.store.active.params.algorithm;
         let tile = catalogue::tile_for(a);
         let expanded =
             ui.data_mut(|d| *d.get_persisted_mut_or(egui::Id::unique(("fold", "pattern")), true));
@@ -124,7 +197,7 @@ impl App {
     }
 
     fn colour_summary(&self) -> String {
-        let p = &self.params;
+        let p = &self.store.active.params;
         match p.mode {
             Mode::Tonal => format!(
                 "Tonal · {} {}",
@@ -147,17 +220,17 @@ impl App {
     }
 
     fn image_section(&mut self, ui: &mut Ui, d: &Params) {
-        let detail = image_summary(&self.params, d);
+        let detail = image_summary(&self.store.active.params, d);
         if disclosure(ui, "image", "Image", &detail, None) {
             let start = (self.image_drag.is_none()
-                && self.params.mode == Mode::Indexed
-                && self.params.palette.is_none()
+                && self.store.active.params.mode == Mode::Indexed
+                && self.store.active.params.palette.is_none()
                 && !self.studio.player.playing
                 && ui.input(|i| i.pointer.primary_down()))
-            .then(|| self.params.clone());
+            .then(|| self.store.active.params.clone());
             ui.push_id("image controls", |ui| self.image_controls(ui, d));
             if let Some(start) = start
-                && self.params != start
+                && self.store.active.params != start
             {
                 self.image_drag = Some(Arc::new(start));
             }
@@ -165,30 +238,31 @@ impl App {
     }
 
     fn effects_section(&mut self, ui: &mut Ui) {
-        let on = self.params.effects.iter().filter(|e| e.active()).count()
-            + usize::from(self.params.print.enabled);
+        let on = self
+            .store
+            .active
+            .params
+            .effects
+            .iter()
+            .filter(|e| e.active())
+            .count()
+            + usize::from(self.store.active.params.print.enabled);
         let detail = match on {
-            0 if !self.params.effects.is_empty() || self.params.print.bypassed => "Off".into(),
+            0 if !self.store.active.params.effects.is_empty()
+                || self.store.active.params.print.bypassed =>
+            {
+                "Off".into()
+            }
             0 => "None".into(),
             1 => "1 effect".into(),
             n => format!("{n} effects"),
         };
-        if disclosure(
-            ui,
-            "effects",
-            "Effects",
-            &detail,
-            Some(
-                "Glows, screens and glitches, in order, and paper and ink. Each effect works on the picture before dithering or on the inks after it. SVG and ink layers stay clean.",
-            ),
-        ) {
-            ui.push_id("effect controls", |ui| self.effect_controls(ui));
-        }
+        ui.push_id("effect controls", |ui| self.effect_controls(ui, &detail));
     }
 
     fn pattern_status(&self, pixels_per_point: f32) -> Option<(String, Option<&'static str>)> {
         let src = &self.doc()?.source;
-        let p = &self.params;
+        let p = &self.store.active.params;
         if pixels_hide_pattern(src, p) {
             return Some((
                 "Too coarse".into(),
@@ -225,7 +299,7 @@ impl App {
     }
 
     fn colour_controls(&mut self, ui: &mut Ui, d: &Params) {
-        let mode = &mut self.params.mode;
+        let mode = &mut self.store.active.params.mode;
         let selected = Mode::ALL.iter().find(|(value, _)| value == mode).unwrap().1;
         field(ui, "Mode", |ui| {
             egui::ComboBox::from_id_salt("Mode")
@@ -247,7 +321,7 @@ impl App {
     }
 
     fn colour_parameters(&mut self, ui: &mut Ui, d: &Params) {
-        let p = &mut self.params;
+        let p = &mut self.store.active.params;
         if p.mode == Mode::Tonal {
             ui.horizontal(|ui| {
                 widgets::row_label(ui, "Inks", widgets::LABEL);
@@ -298,7 +372,7 @@ impl App {
     }
 
     fn image_controls(&mut self, ui: &mut Ui, d: &Params) {
-        let p = &mut self.params;
+        let p = &mut self.store.active.params;
         [p.black, p.mid, p.white] = ramp(
             ui,
             "Levels",
@@ -324,16 +398,6 @@ impl App {
             ui.add_space(3.);
         }
         slider(ui, "Sharpen", &mut p.sharpen, 0.0..=100.0, 1.0, d.sharpen);
-        if p.sharpen > 0. {
-            slider(
-                ui,
-                "Sharpen radius",
-                &mut p.radius,
-                0.0..=100.0,
-                1.0,
-                d.radius,
-            );
-        }
         slider(
             ui,
             "Denoise / noise",
@@ -343,10 +407,63 @@ impl App {
             d.noise,
         );
         slider(ui, "Blur", &mut p.blur, 0.0..=100.0, 1.0, d.blur);
-        if p.sharpen > 0. || p.blur > 0. || p.noise < 0. || !p.linear_filters {
-            field(ui, "Filter space", |ui| {
+        let modified = p.median > 0.
+            || p.gaussian > 0.
+            || p.sharpen_threshold > 0.
+            || p.radius != d.radius
+            || !p.linear_filters;
+        if disclosure(
+            ui,
+            "image filters",
+            "Advanced",
+            if modified { "Modified" } else { "" },
+            Some("Fine-tune image filters before dithering"),
+        ) {
+            if p.sharpen > 0. {
+                slider(
+                    ui,
+                    "Sharpen radius",
+                    &mut p.radius,
+                    0.0..=100.0,
+                    1.0,
+                    d.radius,
+                );
+                widgets::slider_with_help(
+                    ui,
+                    ("Threshold", "%"),
+                    Some("Skip low-contrast detail when sharpening"),
+                    &mut p.sharpen_threshold,
+                    0.0..=100.,
+                    1.,
+                    0.,
+                );
+            }
+            widgets::slider_with_help(
+                ui,
+                ("Median", "%"),
+                Some("Remove isolated specks using a 3 × 3 neighbourhood"),
+                &mut p.median,
+                0.0..=100.,
+                1.,
+                0.,
+            );
+            widgets::slider_with_help(
+                ui,
+                ("Gaussian noise", "%"),
+                Some("Add fine monochrome grain before dithering"),
+                &mut p.gaussian,
+                0.0..=100.,
+                1.,
+                0.,
+            );
+            if p.gaussian > 0. {
+                int_slider(ui, "Seed", &mut p.grain_seed, 0..=9999, 1);
+            }
+            if p.sharpen > 0. || p.blur > 0. || p.noise < 0. || !p.linear_filters {
+                field(ui, "Filter space", |ui| {
                 segments(ui, &mut p.linear_filters, &[(true, "Linear"), (false, "sRGB")]);
             }).on_hover_text("Linear preserves bright detail when blurring, sharpening or reducing noise. sRGB works on the encoded values.");
+            }
         }
         ui.add_space(3.);
         let range = format!("{:.0} – {:.0}", p.out_low, p.out_high);
@@ -413,6 +530,8 @@ fn image_summary(p: &Params, d: &Params) -> String {
         p.mode != Mode::Tonal && p.hue != 0.,
         p.mode != Mode::Tonal && p.saturation != 0.,
         p.sharpen != 0.,
+        p.median != 0.,
+        p.gaussian != 0.,
         p.noise != 0.,
         p.blur != 0.,
         p.invert,

@@ -1,6 +1,6 @@
 use crate::{
     files::{self, Result},
-    params::{Algorithm, Params, ScreenMap, Shape},
+    params::{Algorithm, Group, Params, ScreenMap, Shape},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -72,9 +72,46 @@ impl PatternSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PatternParameter {
+    Size,
+    Pixel,
+    Angle,
+    Depth,
+    Bleed,
+}
+
+impl PatternParameter {
+    pub fn applies(self, a: Algorithm) -> bool {
+        match self {
+            Self::Size => a.is_fine() && a != Algorithm::BeamModulation,
+            Self::Pixel => true,
+            Self::Angle => a.has_angle(),
+            Self::Depth => matches!(a.group(), Group::Modulation | Group::Beam),
+            Self::Bleed => {
+                !matches!(a, Algorithm::LineWarp | Algorithm::BeamModulation)
+                    && !matches!(a.group(), Group::Glyph | Group::Screens)
+            }
+        }
+    }
+
+    pub fn value(self, p: &mut Params) -> &mut f64 {
+        match self {
+            Self::Size => &mut p.size,
+            Self::Pixel if p.algorithm.is_fine() => &mut p.pixel,
+            Self::Pixel => &mut p.size,
+            Self::Angle => &mut p.angle,
+            Self::Depth => &mut p.depth,
+            Self::Bleed => &mut p.bleed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Session {
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub pattern_locks: std::collections::HashMap<PatternParameter, f64>,
     pub pattern_choices: std::collections::HashMap<Algorithm, Algorithm>,
     pub patterns: std::collections::HashMap<Algorithm, PatternSettings>,
     pub timeline: crate::motion::Timeline,
@@ -103,6 +140,12 @@ pub struct Project {
     pub source: SourceFile,
     pub session: Session,
 }
+pub struct OpenedProject {
+    pub project: Project,
+    pub revision: Revision,
+    pub relinked: bool,
+}
+
 const VERSION: u32 = 1;
 
 impl Manifest {
@@ -234,6 +277,24 @@ fn matches_source(path: &Path, bytes: &[u8]) -> Result<bool> {
 }
 
 impl SourceFile {
+    fn resolve_link(&self, linked: bool) -> Result<Option<PathBuf>> {
+        if self.bytes.len() > MAX_SOURCE {
+            return Err("Project source exceeds 3.5 GB".into());
+        }
+        if !linked {
+            return Ok(None);
+        }
+        let path = self
+            .path
+            .as_ref()
+            .ok_or("No external source to link")?
+            .canonicalize()?;
+        if !matches_source(&path, &self.bytes)? {
+            return Err("Source changed. Save an embedded copy instead.".into());
+        }
+        Ok(Some(path))
+    }
+
     fn check_destination(&self, path: &Path, overwrite: bool) -> Result<()> {
         if let Some(input) = &self.path
             && files::destination_key(input)? == files::destination_key(path)?
@@ -266,33 +327,26 @@ impl Project {
         expected: Option<Revision>,
     ) -> Result<Revision> {
         Revision::check(path, expected)?;
-        let overwrite = expected.is_some();
         self.session.timeline.validate()?;
-        let src = &self.source;
-        validate_name(&src.name)?;
-        let link = if linked {
-            Some(
-                src.path
-                    .as_ref()
-                    .ok_or("No external source to link")?
-                    .canonicalize()?,
+        validate_name(&self.source.name)?;
+        self.source.check_destination(path, expected.is_some())?;
+        let link = self.source.resolve_link(linked)?;
+        let crc = crc32fast::hash(&self.source.bytes);
+        let manifest = self.encode_manifest(link, crc)?;
+        let pending = files::stage(path, |w| {
+            write_archive(
+                w,
+                &manifest,
+                (!linked).then_some((&self.source.bytes[..], crc)),
             )
-        } else {
-            None
-        };
-        src.check_destination(path, overwrite)?;
-        if src.bytes.len() > MAX_SOURCE {
-            return Err("Project source exceeds 3.5 GB".into());
-        }
-        let crc = crc32fast::hash(&src.bytes);
-        if let Some(file) = &link
-            && !matches_source(file, &src.bytes)?
-        {
-            return Err("Source changed. Save an embedded copy instead.".into());
-        }
+        })?;
+        self.publish(path, expected, pending)
+    }
+
+    fn encode_manifest(&self, link: Option<PathBuf>, crc: u32) -> Result<Vec<u8>> {
         let manifest = serde_json::to_vec_pretty(&Manifest {
             version: VERSION,
-            name: src.name.clone(),
+            name: self.source.name.clone(),
             link,
             source_crc: crc,
             session: self.session.clone(),
@@ -303,99 +357,170 @@ impl Project {
         if Manifest::decode(&manifest)?.session != self.session {
             return Err("Project settings cannot be saved without losing changes".into());
         }
-        let pending = files::stage(path, |w| {
-            let mut headers = vec![header(
-                "manifest.json",
-                manifest.len() as u32,
-                crc32fast::hash(&manifest),
-            )];
-            w.write_all(&headers[0])?;
-            w.write_all(&manifest)?;
-            if !linked {
-                let h = header("source/original", src.bytes.len() as u32, crc);
-                w.write_all(&h)?;
-                w.write_all(&src.bytes)?;
-                headers.push(h);
-            }
-            w.write_all(&directory(&headers))?;
-            Ok(())
-        })?;
+        Ok(manifest)
+    }
+
+    fn publish(
+        &self,
+        path: &Path,
+        expected: Option<Revision>,
+        pending: files::Pending,
+    ) -> Result<Revision> {
         let revision = Revision::from_metadata(pending.metadata()?)?;
-        if overwrite {
+        if expected.is_some() {
             Revision::check(path, expected)?;
-            src.check_destination(path, overwrite)?;
+            self.source.check_destination(path, true)?;
             pending.replace()?;
         } else {
             files::publish(vec![pending])?;
         }
         Ok(revision)
     }
+
     pub fn open(path: &Path, relink: Option<&Path>) -> Result<Self> {
         Self::open_with_revision(path, relink).map(|(project, _)| project)
     }
 
     pub fn open_with_revision(path: &Path, relink: Option<&Path>) -> Result<(Self, Revision)> {
-        let file = std::fs::File::open(path)?;
-        let revision = Revision::from_metadata(file.metadata()?)?;
-        let mut f = std::io::BufReader::new(file);
-        let mut headers = vec![];
-        let mut m = Manifest::decode(&entry(&mut f, "manifest.json", MAX_MANIFEST, &mut headers)?)?;
-        let embedded = if m.link.is_none() {
-            Some(entry(&mut f, "source/original", MAX_SOURCE, &mut headers)?)
-        } else {
-            None
-        };
-        let expected = directory(&headers);
-        let mut footer = vec![];
-        f.by_ref()
-            .take(expected.len() as u64 + 1)
-            .read_to_end(&mut footer)?;
-        if footer != expected {
-            return Err("Incomplete project directory".into());
+        Self::open_document(path, relink).map(|opened| (opened.project, opened.revision))
+    }
+
+    pub fn open_document(path: &Path, relink: Option<&Path>) -> Result<OpenedProject> {
+        let Archive {
+            mut manifest,
+            embedded,
+            revision,
+        } = read_archive(path)?;
+        let (bytes, relinked) = manifest.resolve_source(embedded, relink)?;
+        Ok(OpenedProject {
+            project: Self {
+                source: SourceFile {
+                    name: manifest.name,
+                    path: manifest.link,
+                    bytes: bytes.into(),
+                },
+                session: manifest.session.restored(),
+            },
+            revision,
+            relinked,
+        })
+    }
+}
+
+impl Session {
+    fn restored(mut self) -> Self {
+        self.params = self.params.sanitised();
+        for snap in &mut self.snapshots {
+            snap.params = std::mem::take(&mut snap.params).sanitised();
         }
-        if revision != Revision::from_metadata(f.get_ref().metadata()?)? {
-            return Err("Project changed while opening. Reopen the project.".into());
-        }
-        let bytes = if let Some(link) = &mut m.link {
+        self
+    }
+}
+
+impl Manifest {
+    fn resolve_source(
+        &mut self,
+        embedded: Option<Vec<u8>>,
+        relink: Option<&Path>,
+    ) -> Result<(Vec<u8>, bool)> {
+        let mut relinked = false;
+        let bytes = if let Some(link) = &mut self.link {
             if let Some(replacement) = relink {
-                *link = replacement.canonicalize()?;
+                let replacement = replacement.canonicalize()?;
+                relinked = *link != replacement;
+                *link = replacement;
             }
-            if !link.is_absolute() || !link.is_file() {
-                return Err("Linked source missing. Use Relink project…".into());
-            }
-            if link.metadata()?.len() > MAX_SOURCE as u64 {
-                return Err("Linked source exceeds 3.5 GB".into());
-            }
-            let mut bytes = Vec::new();
-            std::fs::File::open(link)?
-                .take(MAX_SOURCE as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > MAX_SOURCE {
-                return Err("Linked source exceeds 3.5 GB".into());
-            }
-            bytes
+            read_link(link)?
         } else {
             embedded.ok_or("Missing embedded source")?
         };
-        if crc32fast::hash(&bytes) != m.source_crc {
+        if crc32fast::hash(&bytes) != self.source_crc {
             return Err("Source differs from the saved original. Use Relink project…".into());
         }
-        m.session.params = m.session.params.sanitised();
-        for snap in &mut m.session.snapshots {
-            snap.params = std::mem::take(&mut snap.params).sanitised();
-        }
-        Ok((
-            Self {
-                source: SourceFile {
-                    name: m.name,
-                    path: m.link,
-                    bytes: bytes.into(),
-                },
-                session: m.session,
-            },
-            revision,
-        ))
+        Ok((bytes, relinked))
     }
+}
+
+fn read_link(link: &Path) -> Result<Vec<u8>> {
+    if !link.is_absolute() || !link.is_file() {
+        return Err("Linked source missing. Use Relink project…".into());
+    }
+    if link.metadata()?.len() > MAX_SOURCE as u64 {
+        return Err("Linked source exceeds 3.5 GB".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(link)?
+        .take(MAX_SOURCE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SOURCE {
+        return Err("Linked source exceeds 3.5 GB".into());
+    }
+    Ok(bytes)
+}
+
+struct Archive {
+    manifest: Manifest,
+    embedded: Option<Vec<u8>>,
+    revision: Revision,
+}
+
+fn read_archive(path: &Path) -> Result<Archive> {
+    let file = std::fs::File::open(path)?;
+    let revision = Revision::from_metadata(file.metadata()?)?;
+    let mut f = std::io::BufReader::new(file);
+    let (manifest, embedded) = read_entries(&mut f)?;
+    if revision != Revision::from_metadata(f.get_ref().metadata()?)? {
+        return Err("Project changed while opening. Reopen the project.".into());
+    }
+    Ok(Archive {
+        manifest,
+        embedded,
+        revision,
+    })
+}
+
+fn read_entries(f: &mut impl Read) -> Result<(Manifest, Option<Vec<u8>>)> {
+    let mut headers = vec![];
+    let manifest = Manifest::decode(&entry(f, "manifest.json", MAX_MANIFEST, &mut headers)?)?;
+    let embedded = if manifest.link.is_none() {
+        Some(entry(f, "source/original", MAX_SOURCE, &mut headers)?)
+    } else {
+        None
+    };
+    check_directory(f, &headers)?;
+    Ok((manifest, embedded))
+}
+
+fn check_directory(f: &mut impl Read, headers: &[Vec<u8>]) -> Result<()> {
+    let expected = directory(headers);
+    let mut footer = vec![];
+    f.take(expected.len() as u64 + 1).read_to_end(&mut footer)?;
+    if footer != expected {
+        return Err("Incomplete project directory".into());
+    }
+    Ok(())
+}
+
+fn write_archive(
+    w: &mut impl Write,
+    manifest: &[u8],
+    embedded: Option<(&[u8], u32)>,
+) -> Result<()> {
+    let mut headers = vec![header(
+        "manifest.json",
+        manifest.len() as u32,
+        crc32fast::hash(manifest),
+    )];
+    w.write_all(&headers[0])?;
+    w.write_all(manifest)?;
+    if let Some((bytes, crc)) = embedded {
+        let h = header("source/original", bytes.len() as u32, crc);
+        w.write_all(&h)?;
+        w.write_all(bytes)?;
+        headers.push(h);
+    }
+    w.write_all(&directory(&headers))?;
+    Ok(())
 }
 
 #[cfg(test)]

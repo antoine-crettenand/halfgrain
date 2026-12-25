@@ -1,9 +1,9 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Record<T> {
-    order: u64,
+    pub(super) order: u64,
     pub(super) value: T,
 }
 
@@ -19,7 +19,6 @@ impl<T> Record<T> {
 }
 
 pub(super) type Settings = Vec<Record<Params>>;
-pub(super) type Parked = (Params, Settings, Settings);
 
 pub(super) enum Edit {
     Timeline(Box<halfgrain::motion::Timeline>),
@@ -43,7 +42,19 @@ pub(super) struct Local {
     redo: Vec<Record<Edit>>,
 }
 
+impl Step {
+    fn stacks<'a, T>(self, undo: &'a mut T, redo: &'a mut T) -> (&'a mut T, &'a mut T) {
+        if self == Step::Back {
+            (undo, redo)
+        } else {
+            (redo, undo)
+        }
+    }
+}
 impl Local {
+    fn stacks(&mut self, step: Step) -> (&mut Vec<Record<Edit>>, &mut Vec<Record<Edit>>) {
+        step.stacks(&mut self.undo, &mut self.redo)
+    }
     pub(super) fn record(&mut self, edit: Edit) {
         self.undo.push(Record::new(edit));
         if self.undo.len() > 100 {
@@ -79,9 +90,9 @@ impl Target<'_> {
 impl App {
     fn target(&self, step: Step) -> Option<Target<'_>> {
         let settings = if step == Step::Back {
-            self.undo.last()
+            self.store.active.undo.last()
         } else {
-            self.redo.last()
+            self.store.active.redo.last()
         };
         let local = self.doc().and_then(|d| d.book.history.stack(step).last());
         match (settings, local) {
@@ -95,18 +106,18 @@ impl App {
         let Some(target) = self.target(step) else {
             return;
         };
-        let detail = target.detail(&self.params);
+        let detail = target.detail(&self.store.active.params);
         if matches!(target, Target::Local(_)) {
-            let d = &mut self.docs[self.current];
-            let b = &mut d.book;
-            let (from, to) = if step == Step::Back {
-                (&mut b.history.undo, &mut b.history.redo)
-            } else {
-                (&mut b.history.redo, &mut b.history.undo)
+            let Some((d, _)) = self.store.editing() else {
+                return;
             };
-            let inverse = match from.pop().unwrap().value {
+            let b = &mut d.book;
+            let inverse = match b.history.stacks(step).0.pop().unwrap().value {
                 Edit::Timeline(t) => {
                     let old = std::mem::replace(&mut b.timeline, *t);
+                    if b.path.is_none() && b.timeline.clip.is_none() {
+                        self.timeline_defaults = timeline::preferences(&b.timeline);
+                    }
                     let player = &mut self.studio.player;
                     player.playing = false;
                     player.frame = player.frame.min(b.timeline.frames - 1);
@@ -118,12 +129,7 @@ impl App {
                     let Some(i) = b.shots.iter().position(|s| s.key == key) else {
                         return;
                     };
-                    if b.compare == Some(key) {
-                        b.compare = None;
-                        b.reference = None;
-                        self.workspace.mode = Preview::Dithered;
-                    }
-                    Edit::Restore(i, Box::new(b.shots.remove(i)))
+                    Edit::Restore(i, Box::new(b.remove_shot(i, &mut self.workspace.mode)))
                 }
                 Edit::Restore(i, shot) => {
                     let key = shot.key;
@@ -139,15 +145,12 @@ impl App {
                     Edit::Remove(key)
                 }
             };
-            to.push(Record::new(inverse));
+            b.history.stacks(step).1.push(Record::new(inverse));
         } else {
-            let (from, to) = if step == Step::Back {
-                (&mut self.undo, &mut self.redo)
-            } else {
-                (&mut self.redo, &mut self.undo)
-            };
+            let editor = &mut self.store.active;
+            let (from, to) = step.stacks(&mut editor.undo, &mut editor.redo);
             let p = from.pop().unwrap().value;
-            to.push(Record::new(self.params.clone()));
+            to.push(Record::new(editor.params.clone()));
             self.apply(p);
         }
         self.workspace.feedback.applied(step, detail);
@@ -189,7 +192,7 @@ impl Feedback {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(message)
-                    .size(12.)
+                    .small()
                     .color(ui.visuals().selection.bg_fill),
             )
             .truncate(),
@@ -204,12 +207,20 @@ impl App {
         for (step, label, key) in [(Step::Back, "Undo", "⌘Z"), (Step::Forward, "Redo", "⇧⌘Z")]
         {
             let target = self.target(step);
+            let icon = if step == Step::Back {
+                Icon::Undo
+            } else {
+                Icon::Redo
+            };
             let response = ui.add_enabled(
                 target.is_some(),
-                egui::Button::new(label)
+                egui::Button::new(icon.atom())
                     .frame_when_inactive(false)
-                    .min_size(vec2(48., 26.)),
+                    .min_size(vec2(28., design::CONTROL_HEIGHT)),
             );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, target.is_some(), label)
+            });
             let Some(target) = target else {
                 response.on_disabled_hover_text(format!("Nothing to {}", label.to_lowercase()));
                 continue;
@@ -217,7 +228,7 @@ impl App {
             if response.hovered()
                 || (response.has_focus() && self.workspace.feedback.hint.is_none())
             {
-                let detail = target.detail(&self.params);
+                let detail = target.detail(&self.store.active.params);
                 let accent = ui.visuals().selection.bg_fill;
                 let line = response.rect.shrink2(vec2(7., 2.));
                 ui.painter()
@@ -232,7 +243,7 @@ impl App {
                 });
             }
             if response.clicked() {
-                self.history = Some(step);
+                self.dispatch(ui.ctx(), Command::Edit(EditAction::History(step)));
             }
         }
     }
@@ -293,6 +304,10 @@ fn describe(a: &Params, b: &Params) -> String {
     field!(round_dots, "Round dots", state);
     field!(invert, "Invert", state);
     field!(sharpen, "Sharpen");
+    field!(sharpen_threshold, "Sharpen threshold");
+    field!(median, "Median");
+    field!(gaussian, "Gaussian noise");
+    field!(grain_seed, "Noise seed");
     field!(radius, "Sharpen radius");
     field!(noise, "Denoise / noise");
     field!(blur, "Blur");

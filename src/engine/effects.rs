@@ -1,12 +1,34 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+mod grid;
+pub(super) use grid::Trail;
+
+pub fn ink_choices(p: &Params, palette: Option<&[Swatch]>) -> Vec<Rgb> {
+    match p.mode {
+        Mode::Indexed => palette
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s.print)
+            .collect(),
+        Mode::Tonal => match p.inks {
+            1 => vec![p.highlights],
+            2 => vec![p.shadows, p.highlights],
+            _ => vec![p.shadows, p.midtones, p.highlights],
+        },
+        _ => Vec::new(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EffectKind {
     Glow,
     Chromatic,
     Crt,
+    Phosphor,
+    Erosion,
+    Separation,
     Blur,
     Sharpen,
     Median,
@@ -24,6 +46,16 @@ pub struct Control {
     pub default: f64,
     pub suffix: &'static str,
     pub hint: &'static str,
+}
+
+impl Control {
+    pub fn step(&self) -> f64 {
+        if self.suffix == " px" || self.max - self.min > 50. {
+            1.
+        } else {
+            0.25
+        }
+    }
 }
 
 const fn control(
@@ -58,10 +90,13 @@ impl Field {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 11] = [
+    pub const ALL: [EffectKind; 14] = [
         EffectKind::Glow,
         EffectKind::Chromatic,
         EffectKind::Crt,
+        EffectKind::Phosphor,
+        EffectKind::Erosion,
+        EffectKind::Separation,
         EffectKind::Blur,
         EffectKind::Sharpen,
         EffectKind::Median,
@@ -76,7 +111,10 @@ impl EffectKind {
         match self {
             Self::Glow => "Glow",
             Self::Chromatic => "Chromatic aberration",
-            Self::Crt => "CRT lines",
+            Self::Crt => "Scanlines",
+            Self::Phosphor => "Phosphor",
+            Self::Erosion => "Pixel erosion",
+            Self::Separation => "Ink separation",
             Self::Blur => "Blur",
             Self::Sharpen => "Sharpen",
             Self::Median => "Median",
@@ -88,8 +126,23 @@ impl EffectKind {
         }
     }
 
-    pub fn is_glitch(self) -> bool {
-        matches!(self, Self::Sort | Self::Slices | Self::Split | Self::Blocks)
+    pub fn after_only(self) -> bool {
+        matches!(self, Self::Phosphor | Self::Erosion | Self::Separation)
+    }
+
+    pub fn has_seed(self) -> bool {
+        matches!(
+            self,
+            Self::Slices | Self::Split | Self::Blocks | Self::Noise | Self::Erosion
+        )
+    }
+
+    pub fn is_advanced(self, field: Field) -> bool {
+        match self {
+            Self::Sharpen => field != Field::Amount,
+            Self::Sort => field != Field::Size,
+            _ => matches!(field, Field::Spread | Field::Angle),
+        }
     }
 
     pub fn has_direction(self) -> bool {
@@ -102,7 +155,14 @@ impl EffectKind {
                 "Light colours bleed into their surroundings, like a screen or a lit print"
             }
             Self::Chromatic => "Red and blue drift apart along an angle, like a cheap lens",
-            Self::Crt => "Dark lines across the picture, like a tube screen",
+            Self::Crt => "Darken regular rows of the pixel grid",
+            Self::Phosphor => {
+                "Light up dots with dark gaps, optional RGB stripes and a fading trail during playback"
+            }
+            Self::Erosion => "Wear away isolated ink pixels first, leaving dense areas intact",
+            Self::Separation => {
+                "Move a single ink by whole cells. The selected slot follows palette changes"
+            }
             Self::Blur => {
                 "Softens the picture. Before dithering it calms detail; after it melts the dots"
             }
@@ -141,19 +201,26 @@ impl EffectKind {
                     "%",
                     "Mix with the unshifted picture",
                 ),
-                control("Offset", 0., 25., 2., "", "How far red and blue move"),
+                control(
+                    "Offset",
+                    0.,
+                    25.,
+                    1.,
+                    " px",
+                    "How far red and blue move in grid pixels",
+                ),
                 None,
                 control("Angle", 0., 360., 0., "°", "Which way they move"),
             ],
             Self::Crt => [
-                control("Darkness", 0., 100., 45., "%", "How dark the lines are"),
+                control("Darkness", 0., 100., 38., "%", "How dark the lines are"),
                 control(
                     "Spacing",
-                    0.5,
-                    25.,
                     2.,
-                    "",
-                    "Distance from one line to the next",
+                    25.,
+                    3.,
+                    " px",
+                    "Distance between scanlines in grid pixels",
                 ),
                 control(
                     "Softness",
@@ -161,9 +228,69 @@ impl EffectKind {
                     100.,
                     30.,
                     "%",
-                    "Hard bars at 0, soft waves at 100",
+                    "Spread the shadow towards adjacent rows",
                 ),
                 None,
+            ],
+            Self::Phosphor => [
+                control(
+                    "Strength",
+                    0.,
+                    100.,
+                    55.,
+                    "%",
+                    "Shade the gaps between lit dots",
+                ),
+                control(
+                    "Pitch",
+                    2.,
+                    16.,
+                    3.,
+                    " px",
+                    "Width of a phosphor dot in output pixels",
+                ),
+                control(
+                    "RGB mask",
+                    0.,
+                    100.,
+                    0.,
+                    "%",
+                    "Separate red, green and blue stripes at a pitch of three or more",
+                ),
+                control(
+                    "Persistence",
+                    0.,
+                    95.,
+                    0.,
+                    "%",
+                    "Light retained from the previous frame during playback and animation export",
+                ),
+            ],
+            Self::Erosion => [
+                control(
+                    "Wear",
+                    0.,
+                    100.,
+                    55.,
+                    "%",
+                    "Remove isolated dots first, then exposed edges",
+                ),
+                None,
+                None,
+                None,
+            ],
+            Self::Separation => [
+                control(
+                    "Distance",
+                    0.,
+                    25.,
+                    2.,
+                    " px",
+                    "Move the selected ink by whole grid pixels",
+                ),
+                None,
+                None,
+                control("Angle", 0., 360., 0., "°", "Direction of the ink offset"),
             ],
             Self::Blur => [
                 control(
@@ -222,7 +349,7 @@ impl EffectKind {
                     "Range",
                     0.,
                     100.,
-                    40.,
+                    100.,
                     "%",
                     "How wide a tone range is sorted",
                 ),
@@ -230,7 +357,7 @@ impl EffectKind {
                     "Run length",
                     1.,
                     100.,
-                    30.,
+                    3.,
                     "%",
                     "Longest sorted run, as a share of the line",
                 ),
@@ -238,7 +365,7 @@ impl EffectKind {
                     "Tone",
                     0.,
                     100.,
-                    55.,
+                    50.,
                     "%",
                     "Middle of the sorted range, dark to light",
                 ),
@@ -253,7 +380,14 @@ impl EffectKind {
                     "%",
                     "Furthest a band moves, as a share of the width",
                 ),
-                control("Band height", 0.5, 60., 8., "", "Typical height of a band"),
+                control(
+                    "Band height",
+                    1.,
+                    60.,
+                    4.,
+                    " px",
+                    "Typical height of a band",
+                ),
                 control("Chance", 0., 100., 35., "%", "Share of bands that move"),
                 None,
             ],
@@ -266,20 +400,27 @@ impl EffectKind {
                     "%",
                     "Furthest a channel moves, as a share of the width",
                 ),
-                control("Band height", 0.5, 60., 10., "", "Typical height of a band"),
+                control(
+                    "Band height",
+                    1.,
+                    60.,
+                    5.,
+                    " px",
+                    "Typical height of a band",
+                ),
                 control("Chance", 0., 100., 30., "%", "Share of bands that tear"),
                 None,
             ],
             Self::Blocks => [
                 control("Chance", 0., 100., 18., "%", "Share of blocks that break"),
-                control("Block size", 1., 60., 16., "", "Width of one block"),
+                control("Block size", 1., 60., 8., " px", "Width of one block"),
                 control(
                     "Repeat",
                     0.,
                     100.,
-                    60.,
+                    75.,
                     "%",
-                    "Repeat a neighbour at 100, flatten at 0",
+                    "Repeat a neighbour at 100, sample one pixel per block at 0",
                 ),
                 None,
             ],
@@ -299,6 +440,9 @@ pub struct Effect {
     pub angle: f64,
     pub vertical: bool,
     pub seed: u32,
+    pub ink: usize,
+    #[serde(default)]
+    pub grid_aligned: bool,
     pub id: u32,
 }
 
@@ -322,6 +466,8 @@ impl Effect {
             angle: v(3),
             vertical: false,
             seed: 1,
+            ink: 0,
+            grid_aligned: true,
             id: 0,
         }
     }
@@ -344,9 +490,45 @@ impl Effect {
         }
     }
 
+    pub fn controls(&self) -> [Option<Control>; 4] {
+        let mut controls = self.kind.controls();
+        if !self.grid_aligned
+            && let Some(c) = controls[1].as_mut()
+            && c.suffix == " px"
+        {
+            c.suffix = "";
+            c.hint = "Original project sizing. Add this effect again for grid pixels.";
+        }
+        if !self.grid_aligned
+            && matches!(
+                self.kind,
+                EffectKind::Crt | EffectKind::Slices | EffectKind::Split
+            )
+        {
+            controls[1].as_mut().unwrap().min = 0.5;
+        }
+        controls
+    }
+
+    pub fn advanced_state(&self, fields: &[Option<Control>; 4]) -> Option<bool> {
+        let mut available = self.kind.has_direction() || self.kind.has_seed();
+        let mut modified = self.vertical
+            || (self.kind.has_seed() && self.seed != 1)
+            || self.kind == EffectKind::Split;
+        for (field, control) in Field::ALL.into_iter().zip(fields) {
+            if let Some(c) = control
+                && self.kind.is_advanced(field)
+            {
+                available = true;
+                modified |= self.get(field) != c.default;
+            }
+        }
+        available.then_some(modified)
+    }
+
     pub(crate) fn sanitise(&mut self) {
-        let controls = self.kind.controls();
-        for (f, c) in Field::ALL.into_iter().zip(controls) {
+        self.before &= !self.kind.after_only();
+        for (f, c) in Field::ALL.into_iter().zip(self.controls()) {
             let v = self.get_mut(f);
             *v = match c {
                 Some(c) if v.is_finite() => v.clamp(c.min, c.max),
@@ -354,6 +536,10 @@ impl Effect {
                 None => 0.,
             };
         }
+    }
+
+    pub fn persistent(&self) -> bool {
+        self.kind == EffectKind::Phosphor && self.active() && self.angle > 0.
     }
 
     pub fn active(&self) -> bool {
@@ -373,17 +559,20 @@ pub(super) fn apply(effects: &[Effect], before: bool, layer: &mut Layer) {
     for e in effects.iter().filter(|e| e.before == before && e.active()) {
         let mut e = *e;
         e.sanitise();
-        run(&e, scale, layer);
+        run(&e, scale, (1, 1), layer);
     }
 }
 
 pub(super) fn apply_packed(
-    effects: &[Effect],
-    px: &mut [u32],
-    w: usize,
-    h: usize,
+    p: &Params,
+    frame: &mut RenderedFrame,
+    pitch: (usize, usize),
     planes: &mut [Vec<f32>; 4],
+    mut memory: Option<&mut Memory>,
 ) {
+    let effects = &p.effects;
+    let (w, h) = (frame.width, frame.height);
+    let px = &mut frame.px;
     if !effects.iter().any(|e| !e.before && e.active()) || w == 0 || h == 0 {
         return;
     }
@@ -398,7 +587,16 @@ pub(super) fn apply_packed(
             h,
             planes: vec![r, g, b, a],
         };
-        apply(effects, false, &mut layer);
+        let scale = w.max(h) as f64 / BASE_SIDE as f64;
+        for e in effects.iter().filter(|e| !e.before && e.active()) {
+            match e.kind {
+                EffectKind::Erosion | EffectKind::Separation => {
+                    grid::ink(e, &mut layer, pitch, p, frame.palette.as_deref())
+                }
+                EffectKind::Phosphor => grid::phosphor(e, &mut layer, memory.as_deref_mut()),
+                _ => run(e, scale, pitch, &mut layer),
+            }
+        }
     }
     let [r, g, b, a] = &planes;
     px.par_iter_mut().enumerate().for_each(|(i, v)| {
@@ -412,7 +610,8 @@ pub(super) fn apply_packed(
     });
 }
 
-fn run(e: &Effect, scale: f64, l: &mut Layer) {
+fn run(e: &Effect, scale: f64, pitch: (usize, usize), l: &mut Layer) {
+    let pitch = if e.grid_aligned { pitch } else { (1, 1) };
     let amount = e.amount / 100.;
     let px = |v: f64, min: f64| (v * scale).max(min);
     match e.kind {
@@ -498,10 +697,17 @@ fn run(e: &Effect, scale: f64, l: &mut Layer) {
             }
         }
         EffectKind::Chromatic => {
-            let d = e.size * scale;
+            let d = if e.grid_aligned {
+                e.size.round().max(1.)
+            } else {
+                e.size * scale
+            };
+            if e.size == 0. {
+                return;
+            }
             let (dx, dy) = (
-                (e.angle.to_radians().cos() * d).round() as isize,
-                (e.angle.to_radians().sin() * d).round() as isize,
+                (e.angle.to_radians().cos() * d).round() as isize * pitch.0 as isize,
+                (e.angle.to_radians().sin() * d).round() as isize * pitch.1 as isize,
             );
             if (dx, dy) == (0, 0) {
                 return;
@@ -512,15 +718,25 @@ fn run(e: &Effect, scale: f64, l: &mut Layer) {
             }
         }
         EffectKind::Crt => {
-            let period = px(e.size * 2., 2.);
+            let period = e.size.round() as usize;
             let soft = (e.spread / 100.) as f32;
             let dark = amount as f32;
             let w = l.w;
             for plane in l.planes.iter_mut().take(3) {
                 plane.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-                    let phase = ((y as f64 + 0.5) / period).fract() as f32;
-                    let hard = if phase >= 0.5 { 1. } else { 0. };
-                    let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+                    let (hard, wave) = if e.grid_aligned {
+                        let phase = ((y / pitch.1) % period) as f32 / period as f32;
+                        (
+                            if phase == 0. { 1. } else { 0. },
+                            0.5 + 0.375 * (phase * std::f32::consts::TAU).cos(),
+                        )
+                    } else {
+                        let phase = ((y as f64 + 0.5) / px(e.size * 2., 2.)).fract() as f32;
+                        (
+                            if phase >= 0.5 { 1. } else { 0. },
+                            0.5 - 0.5 * (phase * std::f32::consts::TAU).cos(),
+                        )
+                    };
                     let k = 1. - dark * (hard + (wave - hard) * soft);
                     for v in row {
                         *v *= k;
@@ -528,9 +744,12 @@ fn run(e: &Effect, scale: f64, l: &mut Layer) {
                 });
             }
         }
-        EffectKind::Sort => sort(e, l),
-        EffectKind::Slices | EffectKind::Split => slices(e, scale, l),
-        EffectKind::Blocks => blocks(e, scale, l),
+        EffectKind::Phosphor | EffectKind::Erosion | EffectKind::Separation => {
+            unreachable!("post effects")
+        }
+        EffectKind::Sort => sort(e, l, pitch),
+        EffectKind::Slices | EffectKind::Split => slices(e, pitch, scale, l),
+        EffectKind::Blocks => blocks(e, pitch, scale, l),
     }
 }
 
@@ -653,13 +872,14 @@ fn permute(l: &mut Layer, from: &[usize]) {
     }
 }
 
-fn sort(e: &Effect, l: &mut Layer) {
+fn sort(e: &Effect, l: &mut Layer, pitch: (usize, usize)) {
     let centre = e.spread / 100. * 255.;
     let half = e.amount / 100. * 255. / 2.;
     let (lo, hi) = (centre - half, centre + half);
     let lines = if e.vertical { l.w } else { l.h };
     let length = if e.vertical { l.h } else { l.w };
-    let longest = ((e.size / 100. * length as f64).round() as usize).max(2);
+    let unit = if e.vertical { pitch.1 } else { pitch.0 };
+    let longest = ((e.size / 100. * length as f64 / unit as f64).round() as usize).max(2) * unit;
     let tone: Vec<f64> = (0..l.w * l.h)
         .map(|i| {
             lum(
@@ -693,19 +913,28 @@ fn sort(e: &Effect, l: &mut Layer) {
     permute(l, &from);
 }
 
-fn slices(e: &Effect, scale: f64, l: &mut Layer) {
+fn slices(e: &Effect, pitch: (usize, usize), scale: f64, l: &mut Layer) {
     let split = e.kind == EffectKind::Split;
     let (lines, length) = if e.vertical { (l.w, l.h) } else { (l.h, l.w) };
-    let band = (e.size * scale).max(1.);
-    let reach = e.amount / 100. * length as f64;
+    let (unit, cross) = if e.vertical {
+        (pitch.1, pitch.0)
+    } else {
+        pitch
+    };
+    let band = if e.grid_aligned {
+        e.size
+    } else {
+        (e.size * scale).max(1.)
+    };
+    let reach = e.amount / 100. * length as f64 / unit as f64;
     let chance = e.spread / 100.;
     let mut column = Vec::new();
     let mut n = 0;
     let mut b = 0;
     while n < lines {
-        let height = ((band * (0.4 + 1.2 * rnd(e.seed, b, 1))).round() as usize).max(1);
+        let height = ((band * (0.4 + 1.2 * rnd(e.seed, b, 1))).round() as usize).max(1) * cross;
         if rnd(e.seed, b, 2) < chance {
-            let offset = ((rnd(e.seed, b, 3) * 2. - 1.) * reach).round() as isize;
+            let offset = ((rnd(e.seed, b, 3) * 2. - 1.) * reach).round() as isize * unit as isize;
             let shift = offset.rem_euclid(length as isize) as usize;
             let channel = (rnd(e.seed, b, 4) * 3.) as usize % 3;
             for (c, plane) in l.planes.iter_mut().enumerate() {
@@ -731,46 +960,54 @@ fn slices(e: &Effect, scale: f64, l: &mut Layer) {
     }
 }
 
-fn blocks(e: &Effect, scale: f64, l: &mut Layer) {
-    let size = ((e.size * scale).round() as usize).max(2);
-    let (cols, rows) = (l.w.div_ceil(size), l.h.div_ceil(size));
-    let chance = e.amount / 100.;
-    let repeat = e.spread / 100.;
+fn blocks(e: &Effect, pitch: (usize, usize), scale: f64, l: &mut Layer) {
+    let size = if e.grid_aligned {
+        e.size.round() as usize
+    } else {
+        ((e.size * scale).round() as usize).max(2)
+    };
+    let (bw, bh) = (size * pitch.0, size * pitch.1);
     let (w, h) = (l.w, l.h);
-    for by in 0..rows {
-        for bx in 0..cols {
-            if rnd(e.seed, bx, by * 2 + 11) >= chance {
+    for by in 0..h.div_ceil(bh) {
+        for bx in 0..w.div_ceil(bw) {
+            if rnd(e.seed, bx, by * 2 + 11) >= e.amount / 100. {
                 continue;
             }
-            let cells = || {
-                let (x0, y0) = (bx * size, by * size);
-                (y0..(y0 + size).min(h))
-                    .flat_map(move |y| (x0..(x0 + size).min(w)).map(move |x| (x, y)))
-            };
-            if rnd(e.seed, bx, by * 2 + 12) < repeat {
-                if bx == 0 && by == 0 {
-                    continue;
-                }
-                let (fx, fy) = if bx > 0 { (size, 0) } else { (0, size) };
-                for plane in l.planes.iter_mut() {
-                    for (x, y) in cells() {
-                        let (sx, sy) = (x.saturating_sub(fx), y.saturating_sub(fy));
-                        plane[y * w + x] = plane[sy * w + sx];
-                    }
-                }
-            } else {
-                let (rgb, other) = l.planes.split_at_mut(3);
+            let repeat = rnd(e.seed, bx, by * 2 + 12) < e.spread / 100.;
+            if repeat && bx == 0 && by == 0 {
+                continue;
+            }
+            let (x0, y0) = (bx * bw, by * bh);
+            let (x1, y1) = ((x0 + bw).min(w), (y0 + bh).min(h));
+            if !repeat && !e.grid_aligned {
+                let (rgb, alpha) = l.planes.split_at_mut(3);
                 for plane in rgb {
                     let (mut sum, mut weight) = (0f32, 0f32);
-                    for (x, y) in cells() {
-                        let i = y * w + x;
-                        let a = other.first().map_or(1., |alpha| alpha[i]);
-                        sum += plane[i] * a;
-                        weight += a;
+                    for y in y0..y1 {
+                        let start = y * w + x0;
+                        for (i, &v) in plane[start..y * w + x1].iter().enumerate() {
+                            let a = alpha.first().map_or(1., |v| v[start + i]);
+                            sum += v * a;
+                            weight += a;
+                        }
                     }
                     let mean = if weight > 0. { sum / weight } else { 0. };
-                    for (x, y) in cells() {
-                        plane[y * w + x] = mean;
+                    for y in y0..y1 {
+                        plane[y * w + x0..y * w + x1].fill(mean);
+                    }
+                }
+                continue;
+            }
+            let sample = ((y0 + y1) / 2) * w + (x0 + x1) / 2;
+            let offset = if bx > 0 { bw } else { bh * w };
+            for plane in &mut l.planes {
+                let value = plane[sample];
+                for y in y0..y1 {
+                    let range = y * w + x0..y * w + x1;
+                    if repeat {
+                        plane.copy_within(range.start - offset..range.end - offset, range.start);
+                    } else {
+                        plane[range].fill(value);
                     }
                 }
             }
@@ -788,6 +1025,7 @@ mod tests {
         run(
             &effect,
             1.,
+            (1, 1),
             &mut Layer {
                 w,
                 h: src.len() / w,

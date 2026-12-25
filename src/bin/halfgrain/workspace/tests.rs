@@ -8,6 +8,8 @@ mod documents;
 mod effects;
 mod panels;
 mod patterns;
+mod preferences;
+mod spacing;
 mod timeline;
 
 struct Desk {
@@ -35,7 +37,7 @@ impl Desk {
     fn draw(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
         self.draw_at(events, vec2(1380., 880.))
     }
-    fn draw_at(&mut self, events: Vec<Event>, size: Vec2) -> Vec<(String, Rect)> {
+    fn frame_at(&mut self, events: Vec<Event>, size: Vec2) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events,
@@ -53,7 +55,11 @@ impl Desk {
                 _ => None,
             })
         });
-        out.shapes
+        out
+    }
+    fn draw_at(&mut self, events: Vec<Event>, size: Vec2) -> Vec<(String, Rect)> {
+        self.frame_at(events, size)
+            .shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::Text(t) => {
@@ -74,18 +80,26 @@ impl Desk {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-    fn stage_button(&mut self, stage: &str, eye: bool) {
+    fn effect_toolbar(&mut self, eye: bool) {
         let labels = self.draw(vec![]);
-        let row = labels.iter().find(|(s, _)| s == stage).unwrap().1;
+        let header = labels
+            .iter()
+            .find(|(s, r)| s == "Effects" && r.left() > 1000.)
+            .unwrap()
+            .1;
+        let plus = labels
+            .iter()
+            .find(|(s, r)| {
+                s == "+"
+                    && (r.center().y - header.center().y).abs() < 4.
+                    && r.left() > header.right()
+            })
+            .unwrap()
+            .1;
         let at = if eye {
-            pos2(row.right() + 18., row.center().y)
+            plus.center() - vec2(30., 0.)
         } else {
-            labels
-                .iter()
-                .find(|(s, r)| s == "+" && (r.center().y - row.center().y).abs() < 4.)
-                .unwrap()
-                .1
-                .center()
+            plus.center()
         };
         self.press(at, true);
         self.press(at, false);

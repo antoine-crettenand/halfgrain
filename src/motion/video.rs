@@ -58,6 +58,21 @@ pub fn movie_export_available() -> bool {
     !matches!(backend(), Backend::Missing)
 }
 
+pub fn lossless_mp4_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        tool("ffmpeg")
+            .args(["-nostdin", "-hide_banner", "-encoders"])
+            .output()
+            .is_ok_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|line| line.split_whitespace().nth(1) == Some("libx264rgb"))
+            })
+    })
+}
+
 pub(super) fn check_import(path: &Path) -> Result<()> {
     let extension = path
         .extension()
@@ -73,15 +88,23 @@ pub(super) fn check_import(path: &Path) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Input {
+    Poster,
+    Frames,
+    Preview,
+}
+
 pub(super) fn input(
     path: &Path,
     fps: usize,
     first: usize,
     size: Option<(usize, usize)>,
     count: usize,
-    poster: bool,
+    input: Input,
 ) -> Result<Command> {
     check_import(path)?;
+    let poster = matches!(input, Input::Poster);
     if let Some(mut cmd) = native() {
         cmd.arg(if poster { "poster" } else { "read" })
             .arg(path)
@@ -93,7 +116,7 @@ pub(super) fn input(
         }
         return Ok(cmd);
     }
-    let mut cmd = super::video_input(path, fps, first, size, count);
+    let mut cmd = super::video_input(path, fps, first, size, count, input);
     if poster {
         cmd.args(["-c:v", "png", "-f", "image2pipe", "pipe:1"]);
     } else {
@@ -109,10 +132,14 @@ pub(super) fn timing(mut cmd: Command, path: &Path) -> Result<(f64, f64)> {
             "macOS cannot read this video. Check the codec or install FFmpeg and ffprobe.".into(),
         );
     }
-    let text = std::str::from_utf8(&output.stdout)?;
+    parse_timing(&output.stdout)
+}
+
+fn parse_timing(bytes: &[u8]) -> Result<(f64, f64)> {
+    let text = std::str::from_utf8(bytes)?;
     let mut values = text.split_whitespace().map(str::parse::<f64>);
-    match (values.next(), values.next()) {
-        (Some(Ok(rate)), Some(Ok(seconds)))
+    match (values.next(), values.next(), values.next()) {
+        (Some(Ok(rate)), Some(Ok(seconds)), None)
             if rate.is_finite() && rate > 0. && seconds.is_finite() && seconds > 0. =>
         {
             Ok((rate, seconds))
@@ -124,6 +151,27 @@ pub(super) fn timing(mut cmd: Command, path: &Path) -> Result<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_timing_accepts_fractional_rates_and_rejects_invalid_output() {
+        assert_eq!(parse_timing(b"  29.97  0.041\n").unwrap(), (29.97, 0.041));
+        for sample in [
+            "",
+            "24",
+            "bad 1",
+            "25 bad",
+            "NaN 1",
+            "24 inf",
+            "0 1",
+            "-1 2",
+            "30 0",
+            "24 -3",
+            "24 2 extra",
+        ] {
+            assert!(parse_timing(sample.as_bytes()).is_err(), "{sample}");
+        }
+        assert!(parse_timing(&[255]).is_err());
+    }
+
     #[test]
     fn native_helper_is_relative_to_the_app_bundle() {
         assert_eq!(

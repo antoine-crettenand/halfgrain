@@ -5,7 +5,7 @@ use halfgrain::params::Rgb;
 pub(super) struct Palettes {
     pub(super) sampling: Option<usize>,
     pub(super) saved: Library<Vec<Swatch>>,
-    pub(super) name: String,
+    pub(super) name: Option<String>,
 }
 
 type Preset = (&'static str, &'static [u32]);
@@ -208,12 +208,61 @@ pub(super) fn collections() -> &'static [Collection] {
     })
 }
 
+fn ink_status(ink: &Swatch, coverage: &[Coverage]) -> Option<String> {
+    if ink.off {
+        return Some("Disabled".into());
+    }
+    coverage
+        .iter()
+        .find(|c| c.plate.is_none() && c.ink == ink.print)
+        .map(|c| format!("{:.1}% coverage", c.share * 100.))
+}
+
+fn ink_shortcuts(
+    index: usize,
+    selected: &[usize],
+    off: bool,
+    locked: bool,
+    lock_count: usize,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let lock = match (locked, lock_count) {
+        (true, _) => ("Unlock", "⌥ Click"),
+        (false, 64..) => ("Lock limit reached", "64 inks"),
+        _ => ("Lock", "⌥ Click"),
+    };
+    let merge = selected.iter().any(|&other| other != index);
+    [
+        Some((
+            if selected == [index] {
+                "Close picker"
+            } else {
+                "Edit colour"
+            },
+            "Click",
+        )),
+        Some((if off { "Enable" } else { "Disable" }, "Right-click")),
+        Some(lock),
+        Some((
+            if selected.contains(&index) {
+                "Deselect"
+            } else {
+                "Add to selection"
+            },
+            "⇧ Click",
+        )),
+        merge.then_some(("Merge here", "⌘ Click")),
+        Some(("Remove", "⌥ Right-click")),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 impl App {
     pub(super) fn choose_palette(&mut self, pal: Option<Vec<Swatch>>) {
-        self.params.mode = Mode::Indexed;
-        self.params.palette = pal;
-        self.params.disabled_inks.clear();
-        self.params.ink_edits.clear();
+        self.store.active.params.mode = Mode::Indexed;
+        self.store.active.params.palette = pal;
+        self.store.active.params.disabled_inks.clear();
+        self.store.active.params.ink_edits.clear();
         self.selected.clear();
         self.workspace.hide_right = false;
     }
@@ -243,13 +292,8 @@ fn remove_ink(pal: &mut Vec<Swatch>, index: usize) -> bool {
     true
 }
 
-fn padlock(painter: &egui::Painter, swatch: Rect, [r, g, b]: Rgb) {
-    let light = u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) > 1275;
-    let ink = if light {
-        Color32::BLACK
-    } else {
-        Color32::WHITE
-    };
+fn padlock(painter: &egui::Painter, swatch: Rect, rgb: Rgb) {
+    let ink = design::ink_on(rgb);
     let body = Rect::from_min_size(swatch.left_bottom() + vec2(3., -9.), vec2(8., 6.));
     painter.rect_filled(body, 1., ink);
     let shackle = Rect::from_min_max(
@@ -261,7 +305,7 @@ fn padlock(painter: &egui::Painter, swatch: Rect, [r, g, b]: Rgb) {
 
 impl App {
     pub(super) fn palette_ui(&mut self, ui: &mut Ui) {
-        let name = match self.params.palette.as_ref() {
+        let name = match self.store.active.params.palette.as_ref() {
             None => "Current image".to_owned(),
             Some(pal) => self
                 .palettes
@@ -299,8 +343,11 @@ impl App {
                         ui.close();
                         if let Some(f) = image_dialog().pick_file() {
                             self.refresh();
-                            self.worker
-                                .palette_from(f, self.params.colours, self.revision);
+                            self.worker.palette_from(
+                                f,
+                                self.store.active.params.colours,
+                                self.revision,
+                            );
                         }
                     }
                     ui.separator();
@@ -310,22 +357,24 @@ impl App {
                     }
                 });
         });
-        let automatic = self.params.palette.is_none();
-        let count = self.params.colours;
+        let automatic = self.store.active.params.palette.is_none();
+        let count = self.store.active.params.colours;
         if automatic {
-            let least = self.params.locked.len().max(2);
+            let least = self.store.active.params.locked.len().max(2);
             int_slider(
                 ui,
                 "Colours",
-                &mut self.params.colours,
+                &mut self.store.active.params.colours,
                 least..=64,
                 8.max(least),
             );
-            if count != self.params.colours {
+            if count != self.store.active.params.colours {
                 self.selected.clear();
             }
         }
         let pal = self
+            .store
+            .active
             .params
             .palette
             .as_ref()
@@ -333,7 +382,7 @@ impl App {
             .cloned()
             .unwrap_or_default();
         let waiting = automatic
-            && (count != self.params.colours
+            && (count != self.store.active.params.colours
                 || pal.is_empty()
                 || (self.rendering && self.selected.is_empty()));
         ui.scope(|ui| {
@@ -348,12 +397,12 @@ impl App {
     }
 
     pub(super) fn toggle_lock(&mut self, colour: Rgb) {
-        let locks = &mut self.params.locked;
+        let locks = &mut self.store.active.params.locked;
         if locks.contains(&colour) {
             locks.retain(|c| *c != colour);
         } else if locks.len() < 64 {
             locks.push(colour);
-            self.params.colours = self.params.colours.max(locks.len());
+            self.store.active.params.colours = self.store.active.params.colours.max(locks.len());
         }
     }
 
@@ -361,14 +410,17 @@ impl App {
         let (rect, r) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
         let [cr, cg, cb] = ink.print;
         ui.painter()
-            .rect_filled(rect, 4.0, Color32::from_rgb(cr, cg, cb));
-        let (w, c) = if self.selected.contains(&i) {
-            (3.0, ui.visuals().selection.bg_fill)
+            .rect_filled(rect, design::CHIP, Color32::from_rgb(cr, cg, cb));
+        let v = ui.visuals();
+        let stroke = if self.selected.contains(&i) || r.has_focus() {
+            design::accent(v)
+        } else if r.hovered() {
+            Stroke::new(design::BORDER, v.weak_text_color())
         } else {
-            (1.0, ui.visuals().weak_text_color())
+            v.window_stroke
         };
         ui.painter()
-            .rect_stroke(rect, 4.0, Stroke::new(w, c), StrokeKind::Inside);
+            .rect_stroke(rect, design::CHIP, stroke, StrokeKind::Outside);
         if ink.off {
             ui.painter().line_segment(
                 [rect.left_top(), rect.right_bottom()],
@@ -379,7 +431,7 @@ impl App {
                 Stroke::new(2.0, Color32::BLACK),
             );
         }
-        let locked = self.params.locked.contains(&ink.source);
+        let locked = self.store.active.params.locked.contains(&ink.source);
         if locked {
             padlock(ui.painter(), rect, ink.print);
         }
@@ -394,69 +446,40 @@ impl App {
             let (chip, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
             let [r, g, b] = ink.print;
             ui.painter()
-                .rect_filled(chip, 3., Color32::from_rgb(r, g, b));
-            ui.painter()
-                .rect_stroke(chip, 3., ui.visuals().window_stroke, StrokeKind::Inside);
+                .rect_filled(chip, design::CHIP, Color32::from_rgb(r, g, b));
+            ui.painter().rect_stroke(
+                chip,
+                design::CHIP,
+                ui.visuals().window_stroke,
+                StrokeKind::Inside,
+            );
             ui.label(
                 egui::RichText::new(format!("#{}", hex(ink.print).to_uppercase()))
                     .monospace()
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ink.off {
-                    ui.weak("Disabled");
-                } else if let Some(c) = self
-                    .coverage
-                    .iter()
-                    .find(|c| c.plate.is_none() && c.ink == ink.print)
-                {
-                    ui.weak(format!("{:.1}% coverage", c.share * 100.));
+                if let Some(status) = ink_status(ink, &self.coverage) {
+                    ui.weak(status);
                 }
             });
         });
         ui.separator();
-        let row = |ui: &mut Ui, action: &str, shortcut: &str| {
+        for (action, shortcut) in ink_shortcuts(
+            index,
+            &self.selected,
+            ink.off,
+            locked,
+            self.store.active.params.locked.len(),
+        ) {
             ui.horizontal(|ui| {
                 ui.label(action);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(shortcut).small().weak());
                 });
             });
-        };
-        let selected = self.selected.contains(&index);
-        row(
-            ui,
-            if self.selected == [index] {
-                "Close picker"
-            } else {
-                "Edit colour"
-            },
-            "Click",
-        );
-        row(
-            ui,
-            if ink.off { "Enable" } else { "Disable" },
-            "Right-click",
-        );
-        if !locked && self.params.locked.len() >= 64 {
-            row(ui, "Lock limit reached", "64 inks");
-        } else {
-            row(ui, if locked { "Unlock" } else { "Lock" }, "⌥ Click");
         }
-        row(
-            ui,
-            if selected {
-                "Deselect"
-            } else {
-                "Add to selection"
-            },
-            "⇧ Click",
-        );
-        if self.selected.iter().any(|&other| other != index) {
-            row(ui, "Merge here", "⌘ Click");
-        }
-        row(ui, "Remove", "⌥ Right-click");
-        if self.params.palette.is_none() {
+        if self.store.active.params.palette.is_none() {
             ui.add_space(2.);
             ui.label(
                 egui::RichText::new("Removing an ink creates a custom palette.")
@@ -470,10 +493,10 @@ impl App {
         if !toggle(pal, i) {
             return false;
         }
-        if self.params.palette.is_some() {
+        if self.store.active.params.palette.is_some() {
             return true;
         }
-        self.params.disabled_inks = pal
+        self.store.active.params.disabled_inks = pal
             .iter()
             .filter(|ink| ink.off)
             .map(|ink| ink.source)
@@ -588,7 +611,7 @@ impl App {
             }
         }
         if edited {
-            self.params.palette = Some(pal);
+            self.store.active.params.palette = Some(pal);
         }
     }
 
@@ -597,6 +620,8 @@ impl App {
             return;
         };
         let Some(mut inks) = self
+            .store
+            .active
             .params
             .palette
             .as_ref()
@@ -607,8 +632,8 @@ impl App {
         };
         if inks.get(index).is_some_and(|ink| ink.print != colour) {
             self.set_ink_colour(&mut inks, index, colour);
-            if self.params.palette.is_some() {
-                self.params.palette = Some(inks);
+            if self.store.active.params.palette.is_some() {
+                self.store.active.params.palette = Some(inks);
             }
         }
     }
@@ -618,8 +643,8 @@ impl App {
         for ink in pal.iter_mut().filter(|s| s.merged == Some(index)) {
             ink.print = colour;
         }
-        if self.params.palette.is_none() {
-            self.params.ink_edits = pal
+        if self.store.active.params.palette.is_none() {
+            self.store.active.params.ink_edits = pal
                 .iter()
                 .filter(|ink| ink.source != ink.print)
                 .map(|ink| (ink.source, ink.print))
@@ -647,7 +672,7 @@ mod tests {
         assert_eq!(inks[0].print, colour);
         assert_eq!(inks[1].source, [255; 3]);
         assert_eq!(inks[1].print, colour);
-        assert_eq!(app.params.locked, [[0; 3]]);
+        assert_eq!(app.store.active.params.locked, [[0; 3]]);
     }
 
     #[test]
@@ -684,7 +709,7 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, vec![]);
-        app.params.mode = Mode::Indexed;
+        app.store.active.params.mode = Mode::Indexed;
         let measure = |app: &mut App| {
             let mut bottom = 0.;
             ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -699,7 +724,7 @@ mod tests {
         let one_row = measure(&mut app);
         for count in [2, 7, 8, 9, 15, 16, 17, 64, 3] {
             let height = if count < 8 { one_row } else { one_row + 33. };
-            app.params.colours = count;
+            app.store.active.params.colours = count;
             app.extracted = Some((0..count).map(|v| Swatch::new([v as u8; 3])).collect());
             app.rendering = false;
             assert_eq!(measure(&mut app), height, "ready, {count} inks");
@@ -708,7 +733,14 @@ mod tests {
             assert_eq!(app.extracted.as_ref().unwrap().len(), count);
             assert_eq!(measure(&mut app), height, "pending, {count} inks");
         }
-        app.select(0);
+        let event = app
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let Event::Opened(document) = event else {
+            panic!("sample failed to open")
+        };
+        app.accept_document(&ctx, document);
         assert!(app.extracted.is_none());
     }
 
@@ -759,5 +791,77 @@ mod tests {
         assert!(remove_ink(&mut inks, 3));
         assert_eq!(inks.len(), 1);
         assert!(!remove_ink(&mut inks, 0));
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+
+    #[test]
+    fn ink_hint_tracks_coverage_disabled_state_and_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), vec![]);
+        let mut ink = Swatch::new([16, 32, 48]);
+        app.coverage = vec![
+            Coverage {
+                ink: ink.print,
+                share: 0.75,
+                plate: Some("C"),
+            },
+            Coverage {
+                ink: ink.print,
+                share: 0.125,
+                plate: None,
+            },
+        ];
+        let labels = |app: &App, ink: &Swatch, locked| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.ink_hint(ui, 0, ink, locked)
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        app.selected = vec![0];
+        let first = labels(&app, &ink, false);
+        for label in [
+            "#102030",
+            "12.5% coverage",
+            "Close picker",
+            "Disable",
+            "Lock",
+            "Deselect",
+            "Remove",
+        ] {
+            assert!(first.iter().any(|s| s == label), "{first:?}");
+        }
+        assert!(!first.iter().any(|s| s == "Merge here"));
+        app.selected = vec![1];
+        ink.off = true;
+        let disabled = labels(&app, &ink, true);
+        for label in [
+            "Disabled",
+            "Edit colour",
+            "Enable",
+            "Unlock",
+            "Merge here",
+            "Add to selection",
+        ] {
+            assert!(disabled.iter().any(|s| s == label), "{disabled:?}");
+        }
+        assert!(!disabled.iter().any(|s| s.contains("coverage")));
+        app.store.active.params.locked = vec![[0; 3]; 64];
+        assert!(
+            labels(&app, &ink, false)
+                .iter()
+                .any(|s| s == "Lock limit reached")
+        );
     }
 }

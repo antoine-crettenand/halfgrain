@@ -33,70 +33,89 @@ impl Timeline {
         if cancelled() {
             return Err("Export cancelled".into());
         }
+        if self.lossless_mp4() && !super::lossless_mp4_available() {
+            return Err(
+                "Lossless MP4 requires FFmpeg with libx264rgb. Choose Compatible or PNG frames."
+                    .into(),
+            );
+        }
+        self.format.check_destination(dest)?;
+        let raster = self.raster(src, base)?;
+        let shared = self
+            .sequence_palette_until(src, base, &cancelled)?
+            .map(|inks| Params {
+                palette: Some(inks),
+                ..base.clone()
+            });
+        if cancelled() {
+            return Err("Export cancelled".into());
+        }
+
+        Sequence {
+            timeline: self,
+            src,
+            base: shared.as_ref().unwrap_or(base),
+            raster,
+            progress: &mut progress,
+            cancelled: &cancelled,
+        }
+        .write(dest)
+    }
+}
+
+impl Format {
+    fn check_destination(self, dest: &Path) -> Result<()> {
         if dest.exists() {
             return Err("Choose a new file or sequence folder".into());
         }
-        let raster = self.raster(src, base)?;
-
-        if let Some(ext) = self.format.extension()
+        if let Some(ext) = self.extension()
             && !dest
                 .extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case(ext))
         {
-            return Err(format!("Use a .{ext} destination for {}", self.format.label()).into());
+            return Err(format!("Use a .{ext} destination for {}", self.label()).into());
         }
-        if self.format.needs_movie_encoder() && !super::movie_export_available() {
+        if self.needs_movie_encoder() && !super::movie_export_available() {
             return Err("Movie encoding requires the macOS app bundle or FFmpeg".into());
         }
-        let shared;
-        let base = match self.sequence_palette_until(src, base, &cancelled)? {
-            Some(inks) => {
-                shared = Params {
-                    palette: Some(inks),
-                    ..base.clone()
-                };
-                &shared
-            }
-            None => base,
-        };
-        if cancelled() {
-            return Err("Export cancelled".into());
-        }
-
-        let mut sequence = Sequence {
-            timeline: self,
-            src,
-            base,
-            raster,
-            progress: &mut progress,
-            cancelled: &cancelled,
-        };
-        let staged = match self.format {
-            Format::Frames => return sequence.pngs(dest),
-            Format::Gif => files::stage(dest, |file| sequence.gif(file))?,
-            Format::Webp => files::stage(dest, |file| sequence.webp(file))?,
-            Format::Mp4 | Format::ProRes => {
-                if let Some(cmd) = super::video::native() {
-                    files::stage_movie(dest, |path| sequence.native_movie(cmd, path))?
-                } else {
-                    let options = if self.format == Format::Mp4 {
-                        MP4
-                    } else {
-                        PRO_RES
-                    };
-                    files::stage(dest, |file| sequence.movie(file, options))?
-                }
-            }
-        };
-        if cancelled() {
-            return Err("Export cancelled".into());
-        }
-        files::publish(vec![staged])?;
         Ok(())
     }
 }
 
 impl Sequence<'_> {
+    fn write(mut self, dest: &Path) -> Result<()> {
+        let staged = match self.timeline.format {
+            Format::Frames => return self.pngs(dest),
+            Format::Gif => files::stage(dest, |file| self.gif(file))?,
+            Format::Webp => files::stage(dest, |file| self.webp(file))?,
+            Format::Mp4 | Format::ProRes => self.stage_movie(dest)?,
+        };
+        self.publish(vec![staged])
+    }
+
+    fn stage_movie(&mut self, dest: &Path) -> Result<files::Pending> {
+        if self.timeline.lossless_mp4() {
+            files::stage_movie(dest, |path| self.movie(path, LOSSLESS_MP4))
+        } else if let Some(cmd) = super::video::native() {
+            files::stage_movie(dest, |path| self.native_movie(cmd, path))
+        } else {
+            let options = if self.timeline.format == Format::Mp4 {
+                MP4
+            } else {
+                PRO_RES
+            };
+            files::stage_movie(dest, |path| self.movie(path, options))
+        }
+    }
+
+    fn publish(&self, pending: Vec<files::Pending>) -> Result<()> {
+        if (self.cancelled)() {
+            return Err("Export cancelled".into());
+        }
+        files::publish(pending)?;
+        Ok(())
+    }
+
     fn render(&mut self, mut write: impl FnMut(usize, RenderedFrame) -> Result<()>) -> Result<()> {
         let src = self.src;
         let timeline = self.timeline;
@@ -108,15 +127,15 @@ impl Sequence<'_> {
                     &clip.path,
                     src.size(),
                     timeline.fps,
-                    clip.start(timeline.fps),
-                    timeline.frames,
+                    clip.start(timeline.fps) + timeline.start_frame,
+                    timeline.output_frames(),
                 )
             })
             .transpose()?;
         let mut bytes = Vec::new();
         let mut memory = engine::Memory::default();
         let mut renderer = engine::RenderContext::default();
-        for frame in 0..timeline.frames {
+        for frame in 0..timeline.output_frames() {
             if (self.cancelled)() {
                 return Err("Export cancelled".into());
             }
@@ -129,11 +148,11 @@ impl Sequence<'_> {
             } else {
                 src
             };
-            let p = timeline.sample(self.base, frame);
+            let p = timeline.sample(self.base, timeline.start_frame + frame);
             let out = self.raster.output(input, &p);
             let image = renderer.render(
                 engine::RenderRequest::production(input, &p, out)
-                    .temporal(timeline.smoothing / 100., &mut memory),
+                    .temporal(timeline.smoothing_amount(self.base.mode), &mut memory),
             )?;
 
             write(frame, image)?;
@@ -165,7 +184,7 @@ impl Sequence<'_> {
                 pending.push(files::stage_rendered(&image, &path, true)?);
                 Ok(())
             })
-            .and_then(|()| files::publish(pending).map(|_| ()));
+            .and_then(|()| self.publish(pending));
         if result.is_err() {
             let _ = std::fs::remove_dir(dest);
         }
@@ -241,24 +260,27 @@ impl Sequence<'_> {
     }
 
     fn native_movie(&mut self, mut cmd: Command, path: &Path) -> Result<()> {
-        let (w, h) = self.raster.size;
+        let (w, h) = self.raster.movie_size();
         let t = self.timeline;
-        let first = t.clip.as_ref().map_or(0, |c| c.start(t.fps));
+        let first = t
+            .clip
+            .as_ref()
+            .map_or(0, |c| c.start(t.fps) + t.start_frame);
         cmd.arg(if t.format == Format::Mp4 {
             "mp4"
         } else {
             "prores"
         })
         .arg(path)
-        .args([w, h, t.fps, t.frames, first].map(|v| v.to_string()));
+        .args([w, h, t.fps, t.output_frames(), first].map(|v| v.to_string()));
         if let Some(clip) = &t.clip {
             cmd.arg(&clip.path);
         }
         self.encode(cmd)
     }
 
-    fn movie(&mut self, file: &mut BufWriter<File>, options: &[&str]) -> Result<()> {
-        let (w, h) = self.raster.size;
+    fn movie(&mut self, path: &Path, options: &[&str]) -> Result<()> {
+        let (w, h) = self.raster.movie_size();
         let timeline = self.timeline;
         let mut cmd = ffmpeg();
         cmd.args([
@@ -270,11 +292,11 @@ impl Sequence<'_> {
             &format!("{w}x{h}"),
             "-r",
             &timeline.fps.to_string(),
-            "-i",
-            "pipe:0",
-        ]);
+        ])
+        .args(SRGB)
+        .args(["-colorspace", "rgb", "-color_range", "pc", "-i", "pipe:0"]);
         if let Some(clip) = &timeline.clip {
-            let first = clip.start(timeline.fps);
+            let first = clip.start(timeline.fps) + timeline.start_frame;
             cmd.args(["-ss", &format!("{:.9}", first as f64 / timeline.fps as f64)])
                 .arg("-i")
                 .arg(&clip.path)
@@ -286,17 +308,28 @@ impl Sequence<'_> {
                     "-c:a",
                     "aac",
                     "-t",
-                    &format!("{:.9}", timeline.frames as f64 / timeline.fps as f64),
+                    &format!(
+                        "{:.9}",
+                        timeline.output_frames() as f64 / timeline.fps as f64
+                    ),
                 ]);
         }
-        cmd.args(options)
-            .arg("pipe:1")
-            .stdout(file.get_ref().try_clone()?);
+        cmd.args(SRGB)
+            .args(if timeline.lossless_mp4() {
+                ["-colorspace", "rgb", "-color_range", "pc"]
+            } else {
+                ["-colorspace", "bt709", "-color_range", "tv"]
+            })
+            .args(options)
+            .arg("-n")
+            .arg(path);
         self.encode(cmd)
     }
 
     fn encode(&mut self, mut cmd: Command) -> Result<()> {
-        let message = if super::video::native().is_some() {
+        let message = if self.timeline.lossless_mp4() {
+            "FFmpeg could not encode lossless RGB. Check libx264rgb support and output size."
+        } else if super::video::native().is_some() {
             "macOS could not encode this movie. Try PNG frames or install FFmpeg and ffprobe."
         } else {
             "FFmpeg could not encode this movie. Check the codec and output size."
@@ -311,8 +344,22 @@ impl Sequence<'_> {
         let mut enc = Process(cmd.stdin(Stdio::piped()).spawn()?);
         {
             let mut input = std::io::BufWriter::new(enc.0.stdin.take().unwrap());
-            self.rgba(|_, bytes| {
-                input.write_all(&bytes).map_err(write_error)?;
+            let scale = self.raster.movie_scale();
+            let width = self.raster.size.0;
+            let mut row = Vec::with_capacity(width * scale * 4);
+            self.render(|_, image| {
+                for pixels in image.px.chunks_exact(width) {
+                    row.clear();
+                    for pixel in pixels {
+                        let rgba = pixel.to_le_bytes();
+                        for _ in 0..scale {
+                            row.extend_from_slice(&rgba);
+                        }
+                    }
+                    for _ in 0..scale {
+                        input.write_all(&row).map_err(write_error)?;
+                    }
+                }
                 Ok(())
             })?;
             input.flush().map_err(write_error)?;
@@ -329,9 +376,24 @@ fn delay(n: usize, rate: usize, fps: usize) -> u32 {
     (tick(n + 1) - tick(n)) as u32
 }
 
+const SRGB: &[&str] = &["-color_primaries", "bt709", "-color_trc", "iec61966-2-1"];
+
+const LOSSLESS_MP4: &[&str] = &[
+    "-c:v",
+    "libx264rgb",
+    "-qp",
+    "0",
+    "-pix_fmt",
+    "rgb24",
+    "-movflags",
+    "write_colr",
+    "-f",
+    "mp4",
+];
+
 const MP4: &[&str] = &[
     "-vf",
-    "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:in_range=full:out_range=tv",
     "-c:v",
     "libx264",
     "-preset",
@@ -343,11 +405,13 @@ const MP4: &[&str] = &[
     "-pix_fmt",
     "yuv420p",
     "-movflags",
-    "frag_keyframe+empty_moov",
+    "write_colr",
     "-f",
     "mp4",
 ];
 const PRO_RES: &[&str] = &[
+    "-vf",
+    "scale=out_color_matrix=bt709:in_range=full:out_range=tv",
     "-c:v",
     "prores_ks",
     "-profile:v",
@@ -355,7 +419,7 @@ const PRO_RES: &[&str] = &[
     "-pix_fmt",
     "yuva444p10le",
     "-movflags",
-    "frag_keyframe+empty_moov",
+    "write_colr",
     "-f",
     "mov",
 ];

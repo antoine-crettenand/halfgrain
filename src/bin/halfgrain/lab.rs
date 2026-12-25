@@ -5,8 +5,12 @@ use halfgrain::{
     params::Rgb,
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct Lab {
+    #[serde(skip)]
     pub(super) open: bool,
+    #[serde(skip)]
     pub(super) picking: bool,
     anchor: Rgb,
     other: Rgb,
@@ -20,6 +24,7 @@ pub(super) struct Lab {
     opacity: [f64; 3],
     paper: Rgb,
     mixing: bool,
+    #[serde(skip)]
     draft: Vec<Rgb>,
 }
 impl Default for Lab {
@@ -53,6 +58,19 @@ const HARMONIES: [&str; 7] = [
     "Temperature",
 ];
 impl Lab {
+    pub(super) fn restore(mut self) -> Self {
+        if self.harmony >= HARMONIES.len() {
+            self.harmony = Self::default().harmony;
+        }
+        self.count = self.count.clamp(2, 64);
+        self.hue = self.hue.clamp(-180., 180.);
+        self.chroma = self.chroma.clamp(0., 40.);
+        self.dark = self.dark.clamp(0., 100.);
+        self.light = self.light.clamp(0., 100.);
+        self.opacity = self.opacity.map(|v| v.clamp(0., 100.));
+        self
+    }
+
     fn generate(&self, locked: &[Rgb]) -> Vec<Rgb> {
         let hue = oklch(self.anchor)[2] + self.hue;
         let (a, b) = (oklch(self.anchor), oklch(self.other));
@@ -136,7 +154,7 @@ impl App {
             .resizable(false)
             .vscroll(true)
             .show(ctx, |ui| {
-                lab.draft_controls(ui, &self.params.locked);
+                lab.draft_controls(ui, &self.store.active.params.locked);
                 strip(ui, &lab.draft, 54.);
                 if ui
                     .add_sized(
@@ -149,11 +167,13 @@ impl App {
                 }
                 ui.separator();
                 let current: Vec<_> = self
+                    .store
+                    .active
                     .params
                     .palette
                     .as_ref()
                     .or(self.extracted.as_ref())
-                    .filter(|_| self.params.mode == Mode::Indexed)
+                    .filter(|_| self.store.active.params.mode == Mode::Indexed)
                     .into_iter()
                     .flatten()
                     .filter(|s| !s.off && s.merged.is_none())

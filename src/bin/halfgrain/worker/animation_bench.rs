@@ -83,7 +83,12 @@ fn animation_preview_benchmark() {
                             }),
                             adjusted: false,
                             image_drag: None,
-                            steady: (smoothing > 0.).then_some((frame, smoothing / 100.)),
+                            steady: Some(PlaybackFrame {
+                                document: 0,
+                                start: timeline.start_frame,
+                                frame,
+                                smoothing: smoothing / 100.,
+                            }),
                         },
                         false,
                     );
@@ -118,6 +123,22 @@ fn animation_preview_benchmark() {
                     on_time(30.)
                 );
             }
+        }
+    }
+    // Check both initial playback and an accurate seek outside the timed section.
+    for first in [0, 63] {
+        let width = Quality::Standard.side().unwrap();
+        let size = (width, width * h / w);
+        let mut reference = motion::VideoReader::open(&path, size, 30, first, 8).unwrap();
+        let mut preview = motion::VideoReader::open_preview(&path, size, 30, first, 8).unwrap();
+        let (mut expected, mut actual) = (Vec::new(), Vec::new());
+        for frame in first..first + 8 {
+            reference.read(&mut expected).unwrap();
+            preview.read(&mut actual).unwrap();
+            assert!(
+                expected == actual,
+                "Preview decode differs at frame {frame}"
+            );
         }
     }
     std::fs::remove_file(path).unwrap();

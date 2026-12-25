@@ -1,4 +1,5 @@
 use eframe::egui::Context;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     ffi::{CStr, OsStr, c_char},
     os::unix::ffi::OsStrExt,
@@ -11,6 +12,15 @@ static CONTEXT: OnceLock<Context> = OnceLock::new();
 
 unsafe extern "C" {
     fn halfgrain_install_documents();
+    fn halfgrain_set_window_srgb(view: *mut std::ffi::c_void);
+}
+
+pub(super) fn set_window_srgb(cc: &eframe::CreationContext<'_>) {
+    if let Ok(handle) = cc.window_handle()
+        && let RawWindowHandle::AppKit(view) = handle.as_raw()
+    {
+        unsafe { halfgrain_set_window_srgb(view.ns_view.as_ptr()) }
+    }
 }
 
 pub(super) fn install() {
