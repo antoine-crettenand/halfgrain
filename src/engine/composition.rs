@@ -50,34 +50,56 @@ fn sample_index(i: usize, pixels: usize, cells: usize) -> usize {
     (2 * i + 1) * cells / (2 * pixels)
 }
 
-fn expand(r: Rendered, plan: Layout, export: Layout, p: &Params) -> Vec<u32> {
+/// The sampling geometry of one printed axis, before the final texture fit.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct CellAxis {
+    raster: usize,
+    samples: usize,
+    pitch: f64,
+    source: usize,
+    step: usize,
+}
+
+impl CellAxis {
+    fn coordinate(self, i: usize) -> f64 {
+        let centre = i as f64 + 0.5;
+        if self.raster == self.samples {
+            centre / self.pitch
+        } else {
+            ((centre * self.samples as f64 / self.raster as f64).floor() + 0.5) / self.pitch
+        }
+    }
+
+    /// Return the centre of the visible part of a cell in source coordinates, doubled.
+    pub(super) fn centre(self, i: usize, pixels: usize) -> (usize, usize) {
+        let raster = sample_index(i, pixels, self.raster);
+        let start = self.coordinate(raster) as usize * self.step;
+        (
+            start + (start + self.step).min(self.source),
+            2 * self.source,
+        )
+    }
+}
+
+fn expand(r: Rendered, plan: Layout, axes: [CellAxis; 2], shaped: bool, p: &Params) -> Vec<u32> {
     let Layout {
         size: (width, height),
         pitch,
         ..
     } = plan;
-    let shaped = export.draws_shapes(p);
     if r.fine || (!shaped && pitch == (1., 1.) && width == r.w && height == r.h) {
         return r.px;
     }
-    let coordinate = |i: usize, n: usize, full: usize, scale: f64, full_scale: f64| {
-        let centre = i as f64 + 0.5;
-        if shaped && n != full {
-            ((centre * full as f64 / n as f64).floor() + 0.5) / full_scale
-        } else {
-            centre / scale
-        }
-    };
     let mut out = vec![0u32; width * height];
     out.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
-        let v = coordinate(y, height, export.size.1, pitch.1, export.pitch.1);
+        let v = axes[1].coordinate(y);
         let gy = if plan.native {
             sample_index(y, height, r.h)
         } else {
             (v as usize).min(r.h - 1)
         };
         for (x, o) in row.iter_mut().enumerate() {
-            let u = coordinate(x, width, export.size.0, pitch.0, export.pitch.0);
+            let u = axes[0].coordinate(x);
             let gx = if plan.native {
                 sample_index(x, width, r.w)
             } else {
@@ -186,7 +208,21 @@ pub(super) fn compose(
     let cells = (r.w, r.h, r.step);
     let palette = r.palette.take();
     let cmyk = r.cmyk;
-    let mut px = expand(r, plan, export, p);
+    let shaped = export.draws_shapes(p);
+    let samples = if shaped { export } else { plan };
+    let axis = |raster, samples, pitch, source| CellAxis {
+        raster,
+        samples,
+        pitch,
+        source,
+        step: r.step,
+    };
+    let axes = [
+        axis(width, samples.size.0, samples.pitch.0, src.width),
+        axis(height, samples.size.1, samples.pitch.1, src.height),
+    ];
+    let cell_grid = (!r.fine && !plan.native).then_some(axes);
+    let mut px = expand(r, plan, axes, shaped, p);
     let mut masks = cmyk.map(|mixes| print_plates(&mut px, &mixes));
     if let Some(a) = alpha {
         if plan.native {
@@ -209,6 +245,7 @@ pub(super) fn compose(
         masks,
         cmyk,
         spot_inks: 0,
+        cell_grid,
         palette,
         cover: export.size,
         coverage: Vec::new(),

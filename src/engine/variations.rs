@@ -81,7 +81,11 @@ impl VariationCache {
                 Order::new(source, size, frame.settings),
             ));
         }
-        let (_, _, order) = self.order.as_ref().unwrap();
+        if result.cell_grid != second.cell_grid {
+            result.cell_grid = None;
+        }
+        let (_, _, order) = self.order.as_mut().unwrap();
+        order.align(result.cell_grid);
         order.apply(&mut result.px, &second.px, frame.progress);
         Ok(result)
     }

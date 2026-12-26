@@ -69,6 +69,7 @@ impl App {
         let doc_id = doc.id;
         let name = doc.name.clone();
         let video = doc.book.timeline.clip.is_some();
+        let show_source = video || self.studio.player.previewing();
         if video {
             self.studio.player.playing = false;
         }
@@ -80,8 +81,8 @@ impl App {
         let mut print_output = None;
         let r = dialog(ctx, "export").show(ctx, |ui| {
             header(ui, "Export", &name);
-            if video {
-                ui.small("Exports the base picture. Use Render in Timeline for video.");
+            if show_source {
+                ui.small("Exports the live picture. Use Timeline → Render for the sequence.");
             }
             ui.separator();
             row(ui, "Format", |ui| {

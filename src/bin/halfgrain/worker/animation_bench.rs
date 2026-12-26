@@ -75,6 +75,8 @@ fn animation_preview_benchmark() {
                             proxy: proxy.clone(),
                             quality,
                             video: video.then(|| VideoRequest {
+                                document: 0,
+                                identity: None,
                                 path: path.clone(),
                                 fps: timeline.fps,
                                 frame,

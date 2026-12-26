@@ -298,6 +298,72 @@ fn phosphor_history_is_optional_and_independent_of_smoothing() {
 }
 
 #[test]
+fn separation_slots_follow_visible_owners_and_the_union_of_split_pairs() {
+    use halfgrain::engine::effects::separation_slots;
+    let mut p = base();
+    let mut palette = p.palette.take().unwrap();
+    let active = |p: &Params, inks: &[Swatch]| {
+        separation_slots(p, Some(inks))
+            .iter()
+            .map(Option::is_some)
+            .collect::<Vec<_>>()
+    };
+    palette[1].off = true;
+    assert_eq!(active(&p, &palette), [true, false, true, true]);
+    palette[1].off = false;
+    palette[1].merged = Some(2);
+    palette[1].print = palette[2].print;
+    assert_eq!(active(&p, &palette), [true, false, true, true]);
+    p.algorithm = Algorithm::MosaicSquare;
+    p.ink_pair = Some([0, 2]);
+    assert_eq!(active(&p, &palette), [true, false, true, false]);
+    p.split.enabled = true;
+    p.split.colours[0].ink_pair = Some([0, 2]);
+    p.split.colours[1].ink_pair = Some([2, 3]);
+    p.set_pattern_for(
+        0,
+        true,
+        &Params {
+            algorithm: Algorithm::CustomAscii,
+            ..Default::default()
+        },
+    );
+    assert_eq!(active(&p, &palette), [true, false, true, true]);
+    palette[1].merged = None;
+    assert_eq!(active(&p, &palette), [true, false, true, true]);
+    p.set_pattern_for(0, true, &Params::default());
+    assert_eq!(active(&p, &palette), [true; 4]);
+    for s in &mut palette {
+        s.off = true;
+    }
+    assert_eq!(active(&p, &palette), [true; 4]);
+}
+
+#[test]
+fn disabled_separation_slot_cannot_shift_its_printed_twin() {
+    let mut p = base();
+    let palette = p.palette.as_mut().unwrap();
+    palette[1].off = true;
+    palette[1].print = palette[2].print;
+    let src = picture();
+    let draw = |p: &Params| {
+        RenderRequest::production(&src, p, Output::Source)
+            .render()
+            .unwrap()
+            .px
+    };
+    let original = draw(&p);
+    p.effects.push(Effect {
+        ink: 2,
+        amount: 1.,
+        ..Effect::new(EffectKind::Separation)
+    });
+    assert!(draw(&p) == original);
+    p.effects[0].ink = 3;
+    assert!(draw(&p) != original);
+}
+
+#[test]
 fn selected_ink_moves_one_cell_and_survives_serialisation() {
     let palette = [[0, 0, 0], [255, 0, 0], [255, 255, 255]];
     let pixels: Vec<_> = [2, 1, 2, 0, 2]
@@ -331,39 +397,103 @@ fn selected_ink_moves_one_cell_and_survives_serialisation() {
 
 #[test]
 fn vertical_separation_and_erosion_leave_transparent_paper() {
+    use halfgrain::engine::Quality;
+    use halfgrain::files::{ExportKind, export_batch};
+    use halfgrain::motion::{Format, Timeline};
+    use std::{fs, sync::Arc};
+
     let mut pixels = [255; 5 * 5 * 4];
+    pixels[3] = 0;
     pixels[48..51].fill(0);
-    let src = Source::new(5, 5, 5, 5, &pixels);
-    let render = |effects| {
-        let p = Params {
-            mode: Mode::Tonal,
+    let src = Arc::new(Source::new(5, 5, 5, 5, &pixels));
+    let dir = std::env::temp_dir().join(format!("hg-paper-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for mode in [Mode::Tonal, Mode::Cmyk, Mode::Overprint] {
+        let mut p = Params {
+            mode,
             knockout: true,
-            effects,
+            output: Output::Source,
             ..Default::default()
         };
-        RenderRequest::production(&src, &p, Output::Source)
-            .render()
-            .unwrap()
-            .px
-    };
-    let original = render(vec![]);
-    assert_eq!(original[12] >> 24, 255);
-    assert_eq!(original.iter().filter(|&&px| px != 0).count(), 1);
-    for (angle, target) in [(90., 17), (270., 7)] {
-        let shifted = render(vec![Effect {
-            angle,
-            amount: 1.,
-            ..Effect::new(EffectKind::Separation)
-        }]);
-        let mut expected = original.clone();
-        expected.swap(12, target);
-        assert_eq!(shifted, expected);
+        let render = |p: &Params| {
+            RenderRequest::production(&src, p, Output::Source)
+                .render()
+                .unwrap()
+        };
+        let original = render(&p);
+        assert_eq!(original.px[12] >> 24, 255);
+        assert_eq!(original.px.iter().filter(|&&px| px != 0).count(), 1);
+        for (angle, target) in [(90., 17), (270., 7)] {
+            p.effects = vec![Effect {
+                angle,
+                amount: 1.,
+                ..Effect::new(EffectKind::Separation)
+            }];
+            let mut expected = original.px.clone();
+            expected.swap(12, target);
+            let shifted = render(&p);
+            assert_eq!(shifted.px, expected, "{mode:?} at {angle}");
+            assert_eq!(shifted.masks, original.masks);
+            let preview = RenderRequest::preview(&src, &p, Quality::Full, 1024)
+                .render()
+                .unwrap();
+            assert_eq!(preview.px, expected);
+            let still = dir.join(format!("{mode:?}-{target}.png"));
+            export_batch(
+                &[(src.clone(), ExportKind::Image(still.clone()), p.clone())],
+                |_| {},
+            )
+            .unwrap();
+            let frames = dir.join(format!("{mode:?}-{target}"));
+            Timeline {
+                frames: 2,
+                format: Format::Frames,
+                ..Default::default()
+            }
+            .export_until(&src, &p, &frames, |_| {}, || false)
+            .unwrap();
+            for path in [still, frames.join("000001.png")] {
+                let rgba = image::open(path).unwrap().into_rgba8();
+                assert!(
+                    rgba.pixels()
+                        .map(|px| u32::from_le_bytes(px.0))
+                        .eq(expected.iter().copied())
+                );
+            }
+        }
+        p.effects = vec![Effect {
+            amount: 100.,
+            ..Effect::new(EffectKind::Erosion)
+        }];
+        assert_eq!(render(&p).px, [0; 25], "{mode:?}");
     }
-    let worn = render(vec![Effect {
-        amount: 100.,
-        ..Effect::new(EffectKind::Erosion)
-    }]);
-    assert_eq!(worn, [0; 25]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opaque_paper_and_dormant_knockout_preserve_alpha() {
+    let src = picture();
+    for (mode, _) in Mode::ALL {
+        for kind in [EffectKind::Separation, EffectKind::Erosion] {
+            let mut p = Params {
+                mode,
+                effects: vec![Effect::new(kind)],
+                ..base()
+            };
+            let render = |p: &Params| {
+                RenderRequest::production(&src, p, Output::Source)
+                    .render()
+                    .unwrap()
+                    .px
+            };
+            let opaque = render(&p);
+            assert!(opaque.iter().all(|px| px >> 24 == 255));
+            if matches!(mode, Mode::Indexed | Mode::Rgb) {
+                p.knockout = true;
+                assert_eq!(render(&p), opaque);
+            }
+        }
+    }
 }
 
 #[test]

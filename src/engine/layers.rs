@@ -6,7 +6,7 @@ pub(super) fn render(
     p: &mut Params,
     export: Layout,
     preview: Option<(Quality, usize)>,
-    history: Option<(f64, &mut Memory)>,
+    history: Option<PatternHistory<'_>>,
     split_field: &[f32],
 ) -> RenderedFrame {
     if p.split_enabled() && p.mode == Mode::Indexed && p.palette.is_none() {
@@ -45,18 +45,15 @@ struct Patterns<'a> {
     p: &'a Params,
     export: Layout,
     preview: Option<(Quality, usize)>,
-    history: Option<(f64, &'a mut Memory)>,
+    history: Option<PatternHistory<'a>>,
 }
 
 impl Patterns<'_> {
     fn pass(&mut self, adj: &Adjusted, p: &Params, index: usize) -> RenderedFrame {
         let plan = RenderPlan::new(self.src, p, self.export, self.preview);
-        let previous = self
-            .history
-            .as_ref()
-            .and_then(|(amount, m)| m.previous(index, *amount));
+        let previous = self.history.as_ref().and_then(|m| m.previous(index));
         let mut raster = dither(self.src, adj, p, &plan, previous);
-        if let Some((_, m)) = &mut self.history {
+        if let Some(m) = &mut self.history {
             m.keep(index, &raster);
         }
         // The last plate carries the composite alpha. Empty cells mean no ink
@@ -83,6 +80,13 @@ impl Patterns<'_> {
 
     fn plate(&mut self, adj: &Adjusted, plate: usize) -> RenderedFrame {
         let mut p = self.p.pattern_for(plate, false);
+        // Without fill marks the plates are independent. Screen each just once.
+        if self.p.overprint.coverage == 0.
+            && p.temporal.inks.filtered(Mode::Overprint)
+            && !p.temporal.inks.selected(Mode::Overprint, plate)
+        {
+            p.use_remaining_motion();
+        }
         p.shape = p.shape.effective(p.algorithm);
         if p.algorithm == Algorithm::GrainTouch {
             p.shape.seed += 1000. * plate as f64;
@@ -131,13 +135,21 @@ impl Patterns<'_> {
     fn overprint(&mut self) -> RenderedFrame {
         let inks = &self.p.overprint.inks;
         let mut masks = Vec::new();
+        let mut cell_grid = None;
         // Keep only one screened plate in memory, even for four-ink prints.
         let mut i = 0;
         let mut frame = loop {
             let adj = overprint::separate(self.adj, inks, i);
             let plate = self.plate(&adj, i);
+            let ink = inks[i];
+            if i == 0 {
+                cell_grid = plate.cell_grid;
+            }
+            if plate.cell_grid != cell_grid || (ink.x, ink.y, ink.angle) != (0., 0., 0.) {
+                cell_grid = None;
+            }
             masks.resize(plate.px.len(), 0);
-            overprint::register(&mut masks, &plate, inks[i], 1 << i);
+            overprint::register(&mut masks, &plate, ink, 1 << i);
             if i + 1 == inks.len() {
                 break plate;
             }
@@ -151,6 +163,7 @@ impl Patterns<'_> {
         frame.masks = Some(masks);
         frame.cmyk = Some(mixes);
         frame.spot_inks = inks.len();
+        frame.cell_grid = cell_grid;
         frame
     }
 }
@@ -179,6 +192,9 @@ fn merge_patterns(
             )
         }
     };
+    if first.cell_grid != second.cell_grid {
+        first.cell_grid = None;
+    }
     let select = |i: usize| {
         let (x, y) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
         let value = if (w, h) == (adj.w, adj.h) {

@@ -16,6 +16,8 @@ pub struct StandardColours {
     colours: usize,
     palette: Option<Vec<Swatch>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    indexed_motion: Option<[u32; 8]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     recolour_reference: Option<Vec<Rgb>>,
     locked: Vec<Rgb>,
     disabled_inks: Vec<Rgb>,
@@ -35,6 +37,7 @@ impl StandardColours {
             coverage: p.overprint.coverage,
             colours: p.colours,
             palette: p.palette.clone(),
+            indexed_motion: (p.temporal.inks.indexed != [0; 8]).then_some(p.temporal.inks.indexed),
             recolour_reference: p.recolour_reference.clone(),
             locked: p.locked.clone(),
             disabled_inks: p.disabled_inks.clone(),
@@ -65,6 +68,7 @@ impl StandardColours {
         p.knockout = self.knockout;
         p.overprint.coverage = self.coverage;
         if !self.same_palette(p) {
+            p.temporal.inks.indexed = self.indexed_motion.unwrap_or_default();
             for side in &mut p.split.colours {
                 side.ink_pair = None;
             }

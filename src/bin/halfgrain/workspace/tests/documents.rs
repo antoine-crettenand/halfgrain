@@ -22,6 +22,36 @@ fn click(desk: &mut Desk, label: &str) {
 }
 
 #[test]
+fn export_explains_the_source_while_previewing_a_still_animation() {
+    use halfgrain::motion::{Property, Track};
+    let mut desk = Desk::new();
+    let mut track = Track::new(Property::Sharpen);
+    track.keys.insert(3, 70.);
+    desk.app
+        .store
+        .editing()
+        .unwrap()
+        .0
+        .book
+        .timeline
+        .tracks
+        .push(track);
+    desk.app.studio.player.open = true;
+    desk.app.studio.player.seek(3);
+    desk.app.export_open = true;
+    let notice = |d: &mut Desk| {
+        modal(d)
+            .iter()
+            .any(|(s, _)| s.contains("Exports the live picture"))
+    };
+    assert!(notice(&mut desk));
+    assert_eq!(desk.app.frame_params().sharpen, 70.);
+    assert_ne!(desk.app.store.active.params.sharpen, 70.);
+    desk.app.studio.player.edit_live();
+    assert!(!notice(&mut desk));
+}
+
+#[test]
 fn export_format_and_custom_size_controls() {
     let mut desk = Desk::new();
     desk.app.export_open = true;

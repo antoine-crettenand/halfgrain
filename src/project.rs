@@ -13,7 +13,6 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Variation {
     pub name: String,
-    pub created: u64,
     pub params: Params,
 }
 
@@ -35,7 +34,7 @@ pub struct PatternSettings {
     shape: Shape,
     glyph_chars: String,
     glyph_text: String,
-    screen: Option<ScreenMap>,
+    pub(crate) screen: Option<ScreenMap>,
 }
 
 impl PatternSettings {
@@ -125,10 +124,11 @@ impl PatternParameter {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+mod screens;
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(try_from = "screens::StoredSession")]
 pub struct Session {
-    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub pattern_locks: std::collections::HashMap<PatternParameter, f64>,
     pub pattern_choices: std::collections::HashMap<Algorithm, Algorithm>,
     pub patterns: std::collections::HashMap<Algorithm, PatternSettings>,
@@ -139,12 +139,12 @@ pub struct Session {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+struct Manifest<S = Session> {
     version: u32,
     name: String,
     link: Option<PathBuf>,
     source_crc: u32,
-    session: Session,
+    session: S,
 }
 
 #[derive(Clone)]
@@ -164,7 +164,7 @@ pub struct OpenedProject {
     pub relinked: bool,
 }
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 impl Manifest {
     fn decode(data: &[u8]) -> Result<Self> {
@@ -367,7 +367,7 @@ impl Project {
             name: self.source.name.clone(),
             link,
             source_crc: crc,
-            session: self.session.clone(),
+            session: &self.session,
         })?;
         if manifest.len() > MAX_MANIFEST {
             return Err("Project settings exceed 16 MB".into());
@@ -422,14 +422,26 @@ impl Project {
 }
 
 impl Session {
+    fn looks<'a>(
+        params: &'a mut Params,
+        variations: &'a mut [Variation],
+        timeline: &'a mut crate::motion::Timeline,
+    ) -> impl Iterator<Item = &'a mut Params> {
+        std::iter::once(params).chain(
+            variations
+                .iter_mut()
+                .chain(timeline.transitions.keys.values_mut())
+                .map(|v| &mut v.params),
+        )
+    }
+
+    pub fn looks_mut(&mut self) -> impl Iterator<Item = &mut Params> {
+        Self::looks(&mut self.params, &mut self.variations, &mut self.timeline)
+    }
+
     fn restored(mut self) -> Self {
-        self.params = self.params.sanitised();
-        for snap in self
-            .variations
-            .iter_mut()
-            .chain(self.timeline.transitions.keys.values_mut())
-        {
-            snap.params = std::mem::take(&mut snap.params).sanitised();
+        for p in self.looks_mut() {
+            *p = std::mem::take(p).sanitised();
         }
         self
     }

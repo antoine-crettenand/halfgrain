@@ -70,7 +70,7 @@ pub(super) fn ink(
         return;
     };
     let paper = match (p.mode, p.knockout) {
-        (Mode::Tonal, true) => [0.; 4],
+        (Mode::Tonal | Mode::Cmyk | Mode::Overprint, true) => [0.; 4],
         (Mode::Tonal, false) => rgba(p.background),
         _ => light,
     };
@@ -78,20 +78,20 @@ pub(super) fn ink(
         erode(e, l, pitch, paper);
         return;
     }
-    let inks = ink_choices(p, palette);
-    let selected = e
+    let inks = separation_slots(p, palette);
+    let slot = e
         .ink
         .checked_sub(1)
         .and_then(|i| inks.get(i))
         .copied()
-        .map(rgba)
-        .unwrap_or_else(|| {
-            if distance(dark, paper) >= distance(light, paper) {
-                dark
-            } else {
-                light
-            }
-        });
+        .flatten();
+    let selected = match slot {
+        Some(ink) => rgba(ink),
+        // A stored Indexed target can come back with a later palette or pass.
+        None if e.ink != 0 && p.mode == Mode::Indexed => return,
+        None if distance(dark, paper) >= distance(light, paper) => dark,
+        None => light,
+    };
     let fill = if paper[3] > 0. && distance(paper, selected) < 1. {
         dark
     } else {
@@ -158,7 +158,7 @@ fn extrema(l: &Layer) -> Option<(Pixel, Pixel)> {
     Some((dark, light))
 }
 
-fn matches_ink(v: Pixel, selected: Pixel, fill: Pixel, inks: &[Rgb]) -> bool {
+fn matches_ink(v: Pixel, selected: Pixel, fill: Pixel, inks: &[Option<Rgb>]) -> bool {
     if v[3] == 0. {
         return false;
     }
@@ -166,7 +166,10 @@ fn matches_ink(v: Pixel, selected: Pixel, fill: Pixel, inks: &[Rgb]) -> bool {
     d < 1.
         || (d < 4096.
             && d < distance(v, fill)
-            && inks.iter().all(|&ink| distance(v, rgba(ink)) >= d))
+            && inks
+                .iter()
+                .flatten()
+                .all(|&ink| distance(v, rgba(ink)) >= d))
 }
 
 fn separate(e: &Effect, l: &mut Layer, (sx, sy): (usize, usize), fill: Pixel, mask: &[bool]) {

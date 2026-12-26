@@ -8,10 +8,11 @@ impl App {
         let tile = catalogue::tile_for(a);
         if tile.key() == Algorithm::Lines45 {
             field(ui, tile.selector, |ui| {
-                segments(
+                widgets::segments_with_help(
                     ui,
                     &mut next,
                     &[(Algorithm::Lines45, "45°"), (Algorithm::LinesFlat, "0°")],
+                    Some(catalogue::hint),
                 );
             });
         } else if tile.members.len() > 1 {
@@ -20,7 +21,8 @@ impl App {
                     if let Some(title) = catalogue::menu_heading(variant) {
                         ui.weak(title);
                     }
-                    ui.selectable_value(&mut next, variant, catalogue::variant_name(variant));
+                    ui.selectable_value(&mut next, variant, catalogue::variant_name(variant))
+                        .on_hover_text(catalogue::hint(variant));
                 }
             });
             if a.is_dot_shape() {
@@ -195,11 +197,22 @@ fn screen_map(ui: &mut Ui, p: &mut Params, status: &mut String) {
     });
 }
 
+fn uses_control(p: &Params, id: &str) -> bool {
+    match id {
+        "beam_blur" => p.mode != Mode::Rgb,
+        "calibrate" if p.algorithm == Algorithm::Stochastic => {
+            !matches!(p.mode, Mode::Rgb | Mode::Indexed)
+        }
+        "row_shift" => p.shape.hex < 0.5,
+        _ => true,
+    }
+}
+
 fn shape_groups(ui: &mut Ui, p: &mut Params, d: &Params, mut softness: Option<&mut f64>) {
     let a = p.algorithm;
     let controls: Vec<_> = a
         .controls(p.mode == Mode::Cmyk)
-        .filter(|c| p.mode != Mode::Rgb || c.id != "beam_blur")
+        .filter(|c| uses_control(p, c.id))
         .collect();
     for (key, title) in [
         ("main", ""),
@@ -300,7 +313,7 @@ fn control(ui: &mut Ui, p: &mut Params, c: &halfgrain::params::Control) {
     let value = c.value(&mut p.shape);
     if matches!(
         c.id,
-        "calibrate" | "rotate_tile" | "glyph_negative" | "glyph_typed" | "density_limit"
+        "calibrate" | "hex" | "rotate_tile" | "glyph_negative" | "glyph_typed" | "density_limit"
     ) {
         let mut enabled = *value >= 0.5;
         if ui
@@ -343,6 +356,43 @@ fn control(ui: &mut Ui, p: &mut Params, c: &halfgrain::params::Control) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inactive_shape_controls_return_with_their_values() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(("fold", "advanced")), true));
+        let shown = |p: &mut Params, label: &str| {
+            let defaults = crate::patterns::defaults(p.algorithm);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(300.);
+                shape_groups(ui, p, &defaults, None);
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+        };
+        let mut p = crate::patterns::defaults(Algorithm::Stochastic);
+        p.shape.calibrate = 0.;
+        for mode in [Mode::Tonal, Mode::Rgb, Mode::Indexed, Mode::Cmyk] {
+            p.mode = mode;
+            assert_eq!(
+                shown(&mut p, "Calibrate tones"),
+                matches!(mode, Mode::Tonal | Mode::Cmyk)
+            );
+            assert_eq!(p.shape.calibrate, 0.);
+        }
+        p.mode = Mode::Indexed;
+        p.algorithm = Algorithm::RoundDot;
+        assert!(shown(&mut p, "Calibrate tones"));
+        p.algorithm = Algorithm::Circle;
+        p.shape.row_shift = 23.;
+        for hex in [0., 1., 0.] {
+            p.shape.hex = hex;
+            assert_eq!(shown(&mut p, "Row offset %"), hex == 0.);
+            assert_eq!(p.shape.row_shift, 23.);
+        }
+    }
 
     #[test]
     fn beam_blur_is_hidden_in_rgb_without_losing_its_value() {

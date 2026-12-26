@@ -6,8 +6,8 @@ use halfgrain::{
 };
 use std::{fs, path::Path};
 
-const EMBEDDED: &str = "tests/fixtures/v2-embedded.halfgrain";
-const LINKED: &str = "tests/fixtures/v2-linked.halfgrain";
+const EMBEDDED: &str = "tests/fixtures/v3-embedded.halfgrain";
+const LINKED: &str = "tests/fixtures/v3-linked.halfgrain";
 
 fn sandbox(name: &str, test: impl FnOnce(&Path)) {
     let dir = std::env::temp_dir().join(format!("halfgrain-{name}-{}", std::process::id()));
@@ -62,6 +62,32 @@ fn linked_and_embedded_projects_preserve_treatments_and_pixels() {
 }
 
 #[test]
+fn live_print_and_variations_keep_independent_motion_targets() {
+    use halfgrain::{engine::temporal::MotionKind, params::Mode};
+    sandbox("motion-targets", |dir| {
+        let mut project = Project::open(Path::new(EMBEDDED), None).unwrap();
+        let session = &mut project.session;
+        session.params.temporal.kind = MotionKind::Shimmer;
+        session.params.temporal.other.kind = MotionKind::Drift;
+        session.params.temporal.other.speed = -1.6;
+        session.params.temporal.other.angle = 62.;
+        session.params.temporal.inks.toggle(Mode::Indexed, 1);
+        session.params.temporal.inks.toggle(Mode::Cmyk, 2);
+        let variation = &mut session.variations[0];
+        variation.params.temporal.inks.toggle(Mode::Overprint, 0);
+        session
+            .timeline
+            .transitions
+            .keys
+            .insert(0, variation.clone());
+        let path = dir.join("motion.halfgrain");
+        project.save(&path, false, false).unwrap();
+        let reopened = Project::open(&path, None).unwrap();
+        assert_eq!(reopened.session, project.session);
+    });
+}
+
+#[test]
 fn full_size_custom_screen_variations_and_transition_keys_survive_save() {
     sandbox("screen-variations", |dir| {
         let screen = dir.join("screen.png");
@@ -79,7 +105,6 @@ fn full_size_custom_screen_variations_and_transition_keys_survive_save() {
             s.params.pixel = f64::from(pixel);
             s.variations.push(Variation {
                 name: format!("Screen {pixel}"),
-                created: 0,
                 params: s.params.clone(),
             });
         }
@@ -96,11 +121,29 @@ fn full_size_custom_screen_variations_and_transition_keys_survive_save() {
         let reopened = Project::open(&path, None).unwrap();
         assert_eq!(reopened.session, project.session);
 
-        let before = fs::read(&path).unwrap();
         let s = &mut project.session;
         for frame in 0..s.timeline.frames {
             let look = &s.variations[frame % s.variations.len()];
             s.timeline.transitions.keys.insert(frame, look.clone());
+        }
+        project.save(&path, false, true).unwrap();
+        let mut reopened = Project::open(&path, None).unwrap();
+        assert_eq!(reopened.session, project.session);
+        assert!(fs::metadata(&path).unwrap().len() < 1_000_000);
+        let key = reopened.session.timeline.transitions.keys[&0].clone();
+        reopened.session.variations[0].params.screen = None;
+        reopened.session.variations.remove(0);
+        assert_eq!(reopened.session.timeline.transitions.keys[&0], key);
+
+        // Distinct screens still count against the archive budget.
+        let before = fs::read(&path).unwrap();
+        for (&frame, look) in &mut project.session.timeline.transitions.keys {
+            image::GrayImage::from_fn(256, 256, |x, y| {
+                image::Luma([(x + 3 * y + frame as u32) as u8])
+            })
+            .save(&screen)
+            .unwrap();
+            look.params.screen = Some(ScreenMap::read(&screen).unwrap());
         }
         let error = project.save(&path, false, true).unwrap_err();
         assert!(error.to_string().contains("exceed 16 MB"), "{error}");

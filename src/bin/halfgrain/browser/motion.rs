@@ -36,7 +36,11 @@ impl App {
 
     pub(super) fn motion_browser(&mut self, ui: &mut Ui) {
         self.browser.update_motion_tiles(ui.ctx());
-        let current = self.store.active.params.temporal.kind;
+        let p = &self.store.active.params;
+        let mut motion = p.temporal;
+        let remaining = self.browser.motion_remaining && motion.inks.filtered(p.mode);
+        let mut settings = motion.settings(remaining);
+        let current = settings.kind;
         let mut choice = None;
         let mut focused = None;
         let rows: Vec<_> = MotionKind::ALL.chunks(2).collect();
@@ -76,10 +80,9 @@ impl App {
             self.browser.reveal_motion = true;
         }
         if let Some(kind) = choice {
-            self.set_motion(halfgrain::engine::temporal::Temporal {
-                kind,
-                ..self.store.active.params.temporal
-            });
+            settings.kind = kind;
+            motion.set_settings(remaining, settings);
+            self.set_motion(motion);
             reveal_group(ui, "motion");
         }
     }

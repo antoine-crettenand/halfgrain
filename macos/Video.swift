@@ -17,10 +17,11 @@ func asset(_ path: String) throws -> (AVURLAsset, AVAssetTrack) {
 
 func decode(_ args: [String]) throws {
     let (movie, track) = try asset(args[2])
-    let duration = track.timeRange.duration.seconds
+    let origin = pictureStart(track)
+    let duration = (track.timeRange.end - origin).seconds
     guard duration.isFinite, duration > 0 else { throw Failure("Invalid video duration") }
     if args[1] == "probe" {
-        print(track.nominalFrameRate, duration)
+        print(track.nominalFrameRate, duration, track.naturalSize.width, track.naturalSize.height, origin.seconds)
         return
     }
     guard let fps = Int32(args[3]), (1...120).contains(fps),
@@ -43,7 +44,6 @@ func decode(_ args: [String]) throws {
     ])
     output.alwaysCopiesSampleData = false
     reader.add(output)
-    let origin = track.timeRange.start
     let seek = max(0, Double(first) / Double(fps) - 1)
     reader.timeRange = CMTimeRange(start: origin + CMTime(seconds: seek, preferredTimescale: 60000),
                                    end: track.timeRange.end)
@@ -53,17 +53,12 @@ func decode(_ args: [String]) throws {
     let canvas = CGRect(x: 0, y: 0, width: width, height: height)
     let poster = args[1] == "poster"
     var bytes = poster ? Data() : Data(count: width * height * 4)
-    var current: CMSampleBuffer?
-    var next = output.copyNextSampleBuffer()
+    var cursor = PictureCursor(output)
     for index in 0..<count {
         try autoreleasepool {
             let time = origin + CMTime(value: first + Int64(index), timescale: fps)
-            while let sample = next, sample.presentationTimeStamp <= time {
-                current = sample
-                next = output.copyNextSampleBuffer()
-            }
-            guard time < track.timeRange.end, reader.status != .failed,
-                  let buffer = (current ?? next)?.imageBuffer else {
+            guard time < track.timeRange.end, let buffer = cursor.picture(at: time)?.imageBuffer,
+                  reader.status != .failed else {
                 throw reader.error ?? Failure("Video ended before the requested frame")
             }
             let input = CIImage(cvPixelBuffer: buffer)
@@ -154,11 +149,12 @@ func encode(_ args: [String]) throws {
     let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
     guard writer.canAdd(input) else { throw Failure("Video encoder unavailable") }
     writer.add(input)
-    let start = CMTime(value: first, timescale: fps)
+    var start = CMTime(value: first, timescale: fps)
     let duration = CMTime(value: Int64(frames), timescale: fps)
     var audio: (AVAssetReader, AVAssetReaderTrackOutput, AVAssetWriterInput)?
     if args.count == 9 {
-        let movie = AVURLAsset(url: URL(fileURLWithPath: args[8]))
+        let (movie, video) = try asset(args[8])
+        start = pictureStart(video) + start
         if let track = movie.tracks(withMediaType: .audio).first {
             let reader = try AVAssetReader(asset: movie)
             reader.timeRange = CMTimeRange(start: start, duration: duration)
@@ -219,18 +215,25 @@ func encode(_ args: [String]) throws {
     writer.endSession(atSourceTime: start + duration)
     let done = DispatchSemaphore(value: 0)
     writer.finishWriting { done.signal() }
-    done.wait()
+    guard done.wait(timeout: .now() + 60) == .success else {
+        throw writer.error ?? Failure("Movie finalization timed out")
+    }
     guard writer.status == .completed else { throw writer.error ?? Failure("Cannot finish movie") }
 }
 
-do {
-    let args = CommandLine.arguments
-    switch (args.dropFirst().first, args.count) {
-    case ("probe", 3), ("poster", 8), ("read", 8): try decode(args)
-    case ("mp4", 8...9), ("prores", 8...9): try encode(args)
-    default: throw Failure("Invalid video request")
+@main
+enum HalfgrainVideo {
+    static func main() {
+        do {
+            let args = CommandLine.arguments
+            switch (args.dropFirst().first, args.count) {
+            case ("probe", 3), ("poster", 8), ("read", 8): try decode(args)
+            case ("mp4", 8...9), ("prores", 8...9): try encode(args)
+            default: throw Failure("Invalid video request")
+            }
+        } catch {
+            fputs("\(error)\n", stderr)
+            exit(1)
+        }
     }
-} catch {
-    fputs("\(error)\n", stderr)
-    exit(1)
 }

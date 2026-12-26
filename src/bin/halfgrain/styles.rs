@@ -7,7 +7,6 @@ mod actions;
 mod grid;
 mod presets;
 use actions::{Action, Prompt};
-use halfgrain::engine::temporal::MotionKind;
 use presets::PRESETS;
 
 const COLUMNS: usize = 3;
@@ -23,6 +22,7 @@ impl App {
             doc.book.end_comparison(&mut self.workspace.mode);
         }
         let changed = self.apply(params);
+        self.rebase_pattern_locks();
         if preview && !changed {
             self.request_preview();
         }
@@ -197,7 +197,7 @@ impl StylePreview {
         name: &str,
         selected: bool,
         height: f32,
-        motion: MotionKind,
+        params: &Params,
     ) -> egui::Response {
         let chip_width = self.colours.len().min(MAX_CHIPS) as f32 * CHIP_STEP;
         let response = widgets::image_tile(
@@ -209,10 +209,10 @@ impl StylePreview {
             chip_width + design::GAP,
         );
         ink_strip(ui, response.rect, &self.colours);
-        if motion != MotionKind::Off {
+        if let Some(label) = crate::timeline::transitions::motion_label(params) {
             let pen = ui.painter();
             let text = pen.layout_no_wrap(
-                motion.label().into(),
+                label,
                 egui::FontId::proportional(design::CAPTION),
                 Color32::WHITE,
             );

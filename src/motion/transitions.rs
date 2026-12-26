@@ -105,7 +105,14 @@ impl Timeline {
             return None;
         }
         let (frame, period) = self.position(frame);
-        let (from, to, t) = segment(&track.keys, track.ease, track.repeat, frame, period)?;
+        let (from, to, t) = segment(
+            &track.keys,
+            track.ease,
+            track.repeat,
+            frame,
+            period,
+            |a, b| a.params == b.params,
+        )?;
         let progress = if t > 0. && from.params != to.params {
             t
         } else {
@@ -120,7 +127,7 @@ impl Timeline {
             let mut p = self.sample(&shot.params, frame);
             p.output = Self::variation_output(base.output);
             // Time affects only active motion. Keep still endpoints reusable across seeks.
-            if p.temporal.kind == crate::engine::temporal::MotionKind::Off {
+            if !p.temporal.enabled(p.mode) {
                 p.time = 0.;
             }
             p
@@ -164,7 +171,6 @@ mod tests {
             frame,
             Variation {
                 name: format!("Look {frame}"),
-                created: 0,
                 params,
             },
         );
@@ -180,7 +186,7 @@ mod tests {
             field: Field::Amount,
         }));
         let live = look(EffectKind::Crt, 3);
-        assert_eq!(timeline.next_effect_id(&live.effects), 4);
+        assert_eq!(Timeline::allocate_effect_id(&live.effects, [&timeline]), 4);
     }
 
     #[test]

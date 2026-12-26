@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalogue::{TILES, tile_for};
+use crate::catalogue::{TILES, hint, tile_for};
 
 impl App {
     pub(super) fn pattern_browser(&mut self, ui: &mut Ui) {
@@ -49,18 +49,18 @@ impl App {
                                 let image = self.tiles.get(&(id, a)).map(|t| t.id());
                                 let entry = tile_for(a);
                                 let r = tile(ui, image, entry.title, current == a, side);
-                                let r = if entry.members.len() > 1 {
-                                    r.on_hover_ui(|ui| {
-                                        ui.strong(a.label());
+                                let r = r.on_hover_ui(|ui| {
+                                    ui.set_max_width(260.);
+                                    ui.strong(a.label());
+                                    ui.label(hint(a));
+                                    if entry.members.len() > 1 {
                                         ui.weak(format!(
                                             "{} · {} options in the inspector",
                                             entry.selector,
                                             entry.members.len()
                                         ));
-                                    })
-                                } else {
-                                    r
-                                };
+                                    }
+                                });
                                 if ui.is_rect_visible(r.rect) {
                                     visible.push(a);
                                 }

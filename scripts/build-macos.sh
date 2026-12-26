@@ -20,7 +20,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$root/swift-cache"
 helper="$app/Contents/Helpers/HalfgrainVideo"
 arch=$(lipo -archs "$root/halfgrain")
 xcrun swiftc -O -target "$arch-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
-    -module-cache-path "$root/swift-cache" macos/Video.swift -o "$helper"
+    -module-cache-path "$root/swift-cache" macos/Video.swift macos/VideoTiming.swift -o "$helper"
 cp "$root/halfgrain" "$app/Contents/MacOS/Halfgrain"
 resources="$app/Contents/Resources"
 mkdir -p "$resources"

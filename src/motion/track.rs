@@ -1,6 +1,6 @@
 use super::Property;
 use crate::engine;
-use crate::params::{Mode, Params, Rgb, Swatch};
+use crate::params::{Mode, Params, Rgb, Swatch, sync_merged_swatches};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -94,7 +94,14 @@ impl Track {
     }
 
     pub(super) fn sample(&self, frame: usize, period: Option<(usize, usize)>) -> Option<f64> {
-        let (a, b, t) = segment(&self.keys, self.ease, self.repeat, frame, period)?;
+        let (a, b, t) = segment(
+            &self.keys,
+            self.ease,
+            self.repeat,
+            frame,
+            period,
+            PartialEq::eq,
+        )?;
         Some(a * (1. - t) + b * t)
     }
 }
@@ -117,53 +124,48 @@ impl Repeat {
     }
 }
 
-fn loop_segment<T: PartialEq>(
-    keys: &BTreeMap<usize, T>,
-    ease: Ease,
-    frame: usize,
-    (start, end): (usize, usize),
-) -> Option<(&T, &T, f64)> {
-    let mut active = keys.range(start..end);
-    let (&head, initial) = active.next()?;
-    let Some((&last, closing)) = active.next_back() else {
-        return Some((initial, initial, 0.));
-    };
-    // A matching closing key sits one tick beyond the last rendered frame.
-    if head == start && last + 1 == end && initial == closing {
-        let (&i, a) = active.next_back().unwrap_or((&head, initial));
-        return (frame >= i).then(|| {
-            (
-                a,
-                closing,
-                ease.apply((frame - i) as f64 / (end - i) as f64),
-            )
-        });
-    }
-    if (head..=last).contains(&frame) {
-        return None;
-    }
-    let n = end - start;
-    let elapsed = (frame + n - last) % n;
-    Some((
-        closing,
-        initial,
-        ease.apply(elapsed as f64 / (n + head - last) as f64),
-    ))
-}
-
-pub(super) fn segment<T: PartialEq>(
+pub(super) fn segment<T>(
     keys: &BTreeMap<usize, T>,
     ease: Ease,
     repeat: Repeat,
     frame: usize,
     period: Option<(usize, usize)>,
+    same: impl FnOnce(&T, &T) -> bool,
 ) -> Option<(&T, &T, f64)> {
-    if let Some(period) = period
-        && let Some(segment) = loop_segment(keys, ease, frame, period)
-    {
-        return Some(segment);
-    }
-    let frame = repeat.frame(frame, *keys.first_key_value()?.0, *keys.last_key_value()?.0);
+    let frame = if let Some((start, end)) = period {
+        let mut active = keys.range(start..end);
+        let Some((&head, initial)) = active.next() else {
+            // Repeat is inactive inside a seamless loop, even when trimmed
+            // past the last key. Hold the value left by that key.
+            let (_, prior) = keys.range(..start).next_back()?;
+            return Some((prior, prior, 0.));
+        };
+        let Some((&last, closing)) = active.next_back() else {
+            return Some((initial, initial, 0.));
+        };
+        // A matching closing key sits one tick beyond the last rendered frame.
+        if head == start && last + 1 == end && same(initial, closing) {
+            let (&i, a) = active.next_back().unwrap_or((&head, initial));
+            if frame >= i {
+                return Some((
+                    a,
+                    closing,
+                    ease.apply((frame - i) as f64 / (end - i) as f64),
+                ));
+            }
+        } else if !(head..=last).contains(&frame) {
+            let n = end - start;
+            let elapsed = (frame + n - last) % n;
+            return Some((
+                closing,
+                initial,
+                ease.apply(elapsed as f64 / (n + head - last) as f64),
+            ));
+        }
+        frame
+    } else {
+        repeat.frame(frame, *keys.first_key_value()?.0, *keys.last_key_value()?.0)
+    };
     let (&i, a) = keys.range(..=frame).next_back()?;
     if frame == i {
         return Some((a, a, 0.));
@@ -205,17 +207,23 @@ impl PaletteTrack {
     }
 
     fn sample(&self, frame: usize, period: Option<(usize, usize)>) -> Option<Vec<Swatch>> {
-        let (a, b, t) = segment(&self.keys, self.ease, self.repeat, frame, period)?;
-        if self.recolour {
+        let (a, b, t) = segment(
+            &self.keys,
+            self.ease,
+            self.repeat,
+            frame,
+            period,
+            PartialEq::eq,
+        )?;
+        let mut inks = if self.recolour {
             let mut inks = self.keys.first_key_value()?.1.clone();
             for (i, ink) in inks.iter_mut().enumerate() {
                 let colour = |key: &[Swatch]| key.get(i).map_or(ink.print, |s| s.print);
                 ink.print = engine::mix_oklab(colour(a), colour(b), t);
             }
-            return Some(inks);
-        }
-        let near = if t < 0.5 { a } else { b };
-        Some(
+            inks
+        } else {
+            let near = if t < 0.5 { a } else { b };
             near.iter()
                 .enumerate()
                 .map(|(i, s)| match (a.get(i), b.get(i)) {
@@ -226,7 +234,9 @@ impl PaletteTrack {
                     },
                     _ => s.clone(),
                 })
-                .collect(),
-        )
+                .collect()
+        };
+        sync_merged_swatches(&mut inks);
+        Some(inks)
     }
 }

@@ -110,28 +110,35 @@ fn advanced(ui: &mut Ui, modified: bool) -> bool {
     )
 }
 
-fn ink_picker(ui: &mut Ui, e: &mut Effect, inks: &[Rgb]) {
-    let selected = e
-        .ink
-        .checked_sub(1)
-        .and_then(|i| inks.get(i))
-        .map(|&c| halfgrain::params::hex(c))
-        .unwrap_or_else(|| "Auto".into());
+fn ink_label(inks: &[Option<Rgb>], slot: usize) -> String {
+    let Some(i) = slot.checked_sub(1) else {
+        return "Auto".into();
+    };
+    let Some(&Some(c)) = inks.get(i) else {
+        return format!("{slot}  Unavailable");
+    };
+    let shared = inks.iter().filter(|&&other| other == Some(c)).count() > 1;
+    let suffix = if shared { " (shared)" } else { "" };
+    format!("{slot}  {}{suffix}", halfgrain::params::hex(c))
+}
+
+fn ink_picker(ui: &mut Ui, e: &mut Effect, inks: &[Option<Rgb>]) {
+    let selected = ink_label(inks, e.ink);
     menu(ui, "Ink", &selected, |ui| {
         ui.selectable_value(&mut e.ink, 0, "Auto");
         for (i, &c) in inks.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(12., 12.), Sense::hover());
-                ui.painter()
-                    .rect_filled(r, design::CHIP, Color32::from_rgb(c[0], c[1], c[2]));
-                ui.selectable_value(
-                    &mut e.ink,
-                    i + 1,
-                    format!("{}  {}", i + 1, halfgrain::params::hex(c)),
-                );
+            ui.add_enabled_ui(c.is_some(), |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(12., 12.), Sense::hover());
+                    if let Some([r8, g8, b8]) = c {
+                        ui.painter().rect_filled(r, design::CHIP, Color32::from_rgb(r8, g8, b8));
+                    }
+                    ui.selectable_value(&mut e.ink, i + 1, ink_label(inks, i + 1))
+                        .on_disabled_hover_text("This slot is disabled, merged or outside the active ink pairs.");
+                });
             });
         }
-    });
+    }).on_hover_text("Ink separation moves all marks of the same printed colour. Unavailable slots keep their number until they can print again.");
 }
 
 fn effect_slider(ui: &mut Ui, value: &mut f64, c: &Control) {
@@ -146,7 +153,7 @@ fn effect_slider(ui: &mut Ui, value: &mut f64, c: &Control) {
     );
 }
 
-fn controls(ui: &mut Ui, e: &mut Effect, inks: &[Rgb]) {
+fn controls(ui: &mut Ui, e: &mut Effect, inks: &[Option<Rgb>]) {
     let kind = e.kind;
     if kind == EffectKind::Separation && !inks.is_empty() {
         ink_picker(ui, e, inks);
@@ -341,8 +348,13 @@ impl App {
             return;
         }
         let mut action = None;
-        let p = &self.store.active.params;
-        let inks = halfgrain::engine::effects::ink_choices(
+        let sampled = (self.studio.player.previewing()
+            && self.doc().is_some_and(|d| {
+                !d.book.timeline.palette.keys.is_empty() && !d.book.timeline.has_variations()
+            }))
+        .then(|| self.frame_params());
+        let p = sampled.as_ref().unwrap_or(&self.store.active.params);
+        let inks = halfgrain::engine::effects::separation_slots(
             p,
             p.palette.as_deref().or(self.extracted.as_deref()),
         );
@@ -525,7 +537,13 @@ impl EffectStage {
     }
 }
 
-fn effect_row(ui: &mut Ui, doc: Option<u64>, fold: egui::Id, e: &mut Effect, inks: &[Rgb]) -> bool {
+fn effect_row(
+    ui: &mut Ui,
+    doc: Option<u64>,
+    fold: egui::Id,
+    e: &mut Effect,
+    inks: &[Option<Rgb>],
+) -> bool {
     let mut remove = false;
     let open = ui
         .horizontal(|ui| {
@@ -617,6 +635,17 @@ fn drop_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separation_labels_keep_slot_numbers_and_identify_shared_colours() {
+        let inks = [Some([10; 3]), None, Some([10; 3]), Some([30; 3])];
+        assert_eq!(ink_label(&inks, 0), "Auto");
+        assert_eq!(ink_label(&inks, 2), "2  Unavailable");
+        assert_eq!(ink_label(&inks, 5), "5  Unavailable");
+        assert!(ink_label(&inks, 3).starts_with("3  "));
+        assert!(ink_label(&inks, 3).ends_with("(shared)"));
+        assert!(!ink_label(&inks, 4).ends_with("(shared)"));
+    }
 
     #[test]
     fn insertion_ignores_the_dragged_row_and_respects_stage_edges() {

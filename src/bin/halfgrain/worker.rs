@@ -32,6 +32,7 @@ pub(super) struct PreviewResult {
 }
 pub(super) enum Event {
     VideoImport(super::timeline::Import),
+    MovieRelinked(u64, Weak<()>, Result<(PathBuf, motion::MovieIdentity)>),
     Poster(u64, Result<ColorImage>),
     SaveFailed(u64, String),
     Saved(u64, PathBuf, Box<Session>, bool, Revision),
@@ -58,6 +59,8 @@ pub(super) enum Event {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct VideoRequest {
+    pub(super) document: u64,
+    pub(super) identity: Option<motion::MovieIdentity>,
     pub(super) path: PathBuf,
     pub(super) fps: usize,
     pub(super) frame: usize,
@@ -83,22 +86,35 @@ fn decode(stream: &mut Option<Stream>, job: &mut PreviewJob) -> Result<Option<Vi
     let side = job.quality.side().unwrap_or(w.max(h)).min(w.max(h));
     let dim = |n: usize| ((n as f64 * side as f64 / w.max(h) as f64).round() as usize).max(1);
     let size = (dim(w), dim(h));
-    let reuse = stream.as_ref().is_some_and(|s| {
-        s.request.path == req.path
-            && s.request.fps == req.fps
-            && s.request.end == req.end
-            && s.size == size
-            && s.source.size() == (w, h)
-            && (s.request.frame == req.frame || s.request.frame + 1 == req.frame)
+    let same_movie = stream.as_ref().is_some_and(|s| {
+        s.request.document == req.document
+            && s.request.path == req.path
+            && s.request.identity == req.identity
     });
+    let reuse = same_movie
+        && stream.as_ref().is_some_and(|s| {
+            s.request.fps == req.fps
+                && s.request.end == req.end
+                && s.size == size
+                && s.source.size() == (w, h)
+                && (s.request.frame == req.frame || s.request.frame + 1 == req.frame)
+        });
     if !reuse {
         *stream = None;
-        let reader = motion::VideoReader::open_preview(
+        let identity = if same_movie {
+            req.identity
+        } else {
+            let current = motion::MovieIdentity::inspect(&req.path)?;
+            current.check_timeline(req.identity, req.fps, req.end)?;
+            Some(current)
+        };
+        let reader = motion::VideoReader::open_preview_linked(
             &req.path,
             size,
             req.fps,
             req.frame,
             req.end - req.frame,
+            identity,
         )?;
         *stream = Some(Stream {
             request: req.clone(),
@@ -133,10 +149,10 @@ fn decode(stream: &mut Option<Stream>, job: &mut PreviewJob) -> Result<Option<Vi
 
 fn probe(path: PathBuf, target: Option<u64>) -> Result<Event> {
     let path = path.canonicalize()?;
-    let (fps, frames) = motion::video_timing(&path)?;
-    Ok(Event::VideoImport(super::timeline::Import::new(
-        path, target, fps, frames,
-    )))
+    let id = motion::MovieIdentity::inspect(&path)?;
+    Ok(Event::VideoImport(
+        super::timeline::Import::new(path, target, id.fps, id.frames).identified(id),
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -317,6 +333,7 @@ impl Worker {
                     Ok(j) => j,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         stream = None;
+                        cache.release_idle_scratch();
                         continue;
                     }
                     Err(_) => break,
@@ -429,10 +446,16 @@ impl Worker {
             send(probe(path, Some(id)).unwrap_or_else(|e| Event::Message(e.to_string())))
         })
     }
-    pub(super) fn poster(&self, clip: motion::Clip, id: u64) {
+    pub(super) fn poster(
+        &self,
+        clip: motion::Clip,
+        identity: Option<motion::MovieIdentity>,
+        id: u64,
+    ) {
         self.spawn(move |send| {
             let read = || -> Result<ColorImage> {
-                let img = image::load_from_memory(&motion::poster(&clip, true)?)?.into_rgba8();
+                let img = image::load_from_memory(&motion::linked_poster(&clip, true, identity)?)?
+                    .into_rgba8();
                 Ok(ColorImage::from_rgba_unmultiplied(
                     [img.width() as usize, img.height() as usize],
                     img.as_raw(),
@@ -445,7 +468,7 @@ impl Worker {
         self.spawn(move |send| {
             let read = || -> Result<Event> {
                 let clip = timeline.clip.as_ref().unwrap();
-                let bytes = motion::poster(clip, false)?;
+                let bytes = motion::linked_poster(clip, false, timeline.movie_identity)?;
                 let picture = files::open_bytes(&bytes)?;
                 let mut book = super::projects::Book::new(
                     SourceFile {

@@ -72,13 +72,8 @@ impl CloseDecision {
 }
 
 fn prepare_session(session: &mut Session) {
-    session.params.sync_pattern_colours();
-    for variation in session
-        .variations
-        .iter_mut()
-        .chain(session.timeline.transitions.keys.values_mut())
-    {
-        variation.params.sync_pattern_colours();
+    for p in session.looks_mut() {
+        p.sync_pattern_colours();
     }
 }
 
@@ -196,6 +191,14 @@ impl Book {
         }
     }
     fn recovery_path(&self) -> Option<&PathBuf> {
+        // Unsaved movie documents follow a moved source, including on undo.
+        if self.path.is_none()
+            && self.source.path.is_none()
+            && self.origin.is_some()
+            && let Some(clip) = &self.timeline.clip
+        {
+            return Some(&clip.path);
+        }
         self.path.as_ref().or(self.origin.as_ref())
     }
     pub(super) fn owns(&self, path: &std::path::Path) -> bool {
@@ -296,6 +299,7 @@ pub(super) struct Studio {
     unreadable_recovery: Option<String>,
 
     pub(super) player: timeline::Player,
+    pub(super) movie_encoders: timeline::Encoders,
     pub(super) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(target_os = "macos")]
     events: Option<Receiver<muda::MenuEvent>>,
@@ -327,19 +331,8 @@ impl Studio {
         }
     }
 
-    pub(super) fn preserve_recovery(&mut self, storage: &mut dyn eframe::Storage) {
-        let Some(raw) = self.unreadable_recovery.take() else {
-            return;
-        };
-        let mut key = String::from("recovery_unreadable");
-        for n in 2.. {
-            match storage.get_string(&key) {
-                None => break,
-                Some(previous) if previous == raw => return,
-                Some(_) => key = format!("recovery_unreadable_{n}"),
-            }
-        }
-        storage.set_string(&key, raw);
+    pub(super) fn preserve_recovery(&mut self, storage: &mut dyn eframe::Storage) -> bool {
+        library::preserve(storage, "recovery", &mut self.unreadable_recovery)
     }
     fn take_draft(&mut self, book: &Book) -> Option<Recovery> {
         let path = book.recovery_path()?;
@@ -426,10 +419,17 @@ impl App {
         result: Result<(PathBuf, Session, bool, Revision), String>,
     ) {
         let previous = self.store.active.params.clone();
+        let movie = result
+            .as_ref()
+            .is_ok_and(|(_, session, _, _)| session.timeline.clip.is_some());
         match self.store.finish_save(id, result) {
             Some(Ok(path)) => {
                 self.studio.remember(&path);
-                self.status = format!("Saved {}", path.display());
+                self.status = if movie {
+                    format!("Movie stays linked · Saved {}", path.display())
+                } else {
+                    format!("Saved {}", path.display())
+                };
             }
             Some(Err(error)) => self.status = error,
             None => {}
@@ -520,7 +520,18 @@ impl App {
             ui.close();
             self.dispatch(ui.ctx(), Command::Save(SaveMode::Current));
         }
-        if ui.button("Save embedded copy…").clicked() {
+        let movie = self.doc().is_some_and(|d| d.book.timeline.clip.is_some());
+        if movie {
+            ui.weak("Movie stays linked");
+        }
+        if ui
+            .button(if movie {
+                "Save copy with image…"
+            } else {
+                "Save embedded copy…"
+            })
+            .clicked()
+        {
             ui.close();
             self.dispatch(ui.ctx(), Command::Save(SaveMode::Embedded));
         }
@@ -649,7 +660,7 @@ mod tests {
     use super::*;
 
     fn fixture_revision() -> Revision {
-        Revision::read(std::path::Path::new("tests/fixtures/v2-embedded.halfgrain"))
+        Revision::read(std::path::Path::new("tests/fixtures/v3-embedded.halfgrain"))
             .unwrap()
             .unwrap()
     }

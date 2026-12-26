@@ -340,6 +340,7 @@ pub(super) struct Field<'a> {
     pub(super) algo: Algorithm,
     pub(super) adj: &'a Adjusted,
     pub(super) soft: Option<&'a Plane>,
+    pub(super) contour_frequency: Option<&'a Plane>,
     pub(super) matrix: Option<&'static Matrix>,
     pub(super) ranks: Vec<Ranks>,
     pub(super) screen: Option<(&'static Screen, f64, f64)>,
@@ -713,7 +714,19 @@ impl Field<'_> {
                         * self.depth
                     + (band as i64 & 1) as f64 * shape.stagger / 100.)
             }
-            Contour => tri(self.soft(x, y) * contour_cycles(self.depth) + off),
+            Contour => {
+                let phase = self.soft(x, y) * contour_cycles(self.depth) + off;
+                let Some(frequency) = self.contour_frequency else {
+                    return tri(phase);
+                };
+                let rate = self.adj.sample(
+                    frequency,
+                    x * self.adj.w as f64 / self.span.0,
+                    y * self.adj.h as f64 / self.span.1,
+                );
+                let share = tone.min(1. - tone).clamp(0.0625, 0.25);
+                shape.contour_profile(phase, 2. * rate / share)
+            }
             Ripple => tri(polar().0 + self.soft(x, y) * 9.0 * self.depth + off),
             Spiral => {
                 let (radius, turn) = polar();
@@ -937,6 +950,7 @@ mod tests {
                         algo,
                         adj: &dummy,
                         soft: None,
+                        contour_frequency: None,
                         matrix: None,
                         ranks: vec![],
                         screen,

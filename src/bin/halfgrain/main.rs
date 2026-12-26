@@ -125,6 +125,9 @@ impl App {
         params.sync_pattern_colours();
         let saved_settings =
             saved("user_settings").map_or_else(Library::default, |s| Library::read(&s));
+        let palettes = saved("palettes")
+            .as_deref()
+            .map_or_else(Library::default, read_palettes);
         let (worker, events) = Worker::new(cc.egui_ctx.clone());
         let sample = paths.is_empty();
         if sample {
@@ -133,8 +136,15 @@ impl App {
             worker.open(paths);
         }
         let studio = projects::Studio::new(saved("recent_projects"), saved("recovery"));
+        let mut status = studio.recovery_warning().to_owned();
+        if palettes.damaged() || saved_settings.damaged() {
+            if !status.is_empty() {
+                status.push(' ');
+            }
+            status.push_str("Unreadable library data will be kept in preferences.");
+        }
         Self {
-            status: studio.recovery_warning().into(),
+            status,
             studio,
             worker,
             events,
@@ -145,9 +155,7 @@ impl App {
                 preference(saved("pattern_defaults")),
             ),
             palettes: palettes::Palettes {
-                saved: saved("palettes")
-                    .as_deref()
-                    .map_or_else(Library::default, read_palettes),
+                saved: palettes,
                 ..Default::default()
             },
             saved_settings,
@@ -378,8 +386,12 @@ impl App {
                 }
                 self.accept_variation(ctx, id, key, reference.is_some(), img);
             }
+            Event::MovieRelinked(id, token, result) => self.accept_movie_relink(id, token, result),
             Event::VideoImport(mut import) => {
-                import.restore_range(self.store.docs());
+                if let Err(message) = import.restore_range(self.store.docs()) {
+                    self.status = message.into();
+                    return;
+                }
                 self.studio.player.playing = false;
                 self.studio.imports.push_back(import);
             }
@@ -602,7 +614,7 @@ impl App {
         } else if !self.studio.switch && self.store.active.params != before {
             let mut edit = history::SettingsEdit::new(before);
             if let (Some(locks), Some(doc)) = (locks, self.doc()) {
-                edit = edit.with_new_link(doc, locks);
+                edit = edit.with_lock_changes(doc, locks);
             }
             self.record_edit(ctx, edit, typed);
         } else if finish_image
@@ -638,10 +650,7 @@ impl eframe::App for App {
             before = self.store.active.params.clone();
             self.studio.switch = false;
         }
-        let locks = self
-            .doc()
-            .filter(|_| before.multiple_patterns())
-            .map(history::HeldLocks::capture);
+        let locks = self.doc().map(history::HeldLocks::capture);
         self.workspace_input(&ctx);
         self.panels(ui);
         self.workspace_windows(&ctx);
@@ -657,14 +666,19 @@ impl eframe::App for App {
         std::time::Duration::from_secs(30)
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.studio.preserve_recovery(storage);
+        self.palettes.saved.save(storage, "palettes");
+        self.saved_settings.save(storage, "user_settings");
+        if self.studio.preserve_recovery(storage)
+            && let Ok(data) = self.recovery_data()
+        {
+            storage.set_string("recovery", data);
+        }
         storage.set_string("show_tooltips", self.show_tooltips.to_string());
         for (key, value) in [
             (
                 "recent_projects",
                 serde_json::to_string(&self.studio.recent),
             ),
-            ("recovery", self.recovery_data()),
             ("params", serde_json::to_string(self.store.batch_params())),
             (
                 "pattern_defaults",
@@ -683,8 +697,6 @@ impl eframe::App for App {
                 "preview_quality",
                 serde_json::to_string(&self.preview.quality()),
             ),
-            ("palettes", self.palettes.saved.write()),
-            ("user_settings", self.saved_settings.write()),
         ] {
             if let Ok(v) = value {
                 storage.set_string(key, v);
@@ -719,22 +731,13 @@ fn toggle(pal: &mut [Swatch], i: usize) -> bool {
 }
 
 fn merge(pal: &mut [Swatch], from: &[usize], into: usize) {
-    let print = pal[into].print;
-    for (i, s) in pal.iter_mut().enumerate() {
-        if i == into || s.merged == Some(into) {
-            s.off = false;
-        }
-    }
+    pal[into].off = false;
     for (i, s) in pal.iter_mut().enumerate() {
         if i != into && (from.contains(&i) || s.merged.is_some_and(|m| from.contains(&m))) {
-            *s = Swatch {
-                source: s.source,
-                print,
-                off: false,
-                merged: Some(into),
-            };
+            s.merged = Some(into);
         }
     }
+    halfgrain::params::sync_merged_swatches(pal);
 }
 
 fn fit_texture(img: egui::ColorImage, max: usize) -> egui::ColorImage {

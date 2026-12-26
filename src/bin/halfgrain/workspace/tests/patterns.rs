@@ -9,6 +9,48 @@ fn click_lock(desk: &mut Desk, name: &str) {
 }
 
 #[test]
+fn pattern_hints_follow_the_preview_and_the_hovered_option() {
+    let mut desk = Desk::new();
+    let hover = |desk: &mut Desk, at: Pos2, expected: &str| {
+        desk.draw(vec![Event::PointerMoved(at)]);
+        assert!(
+            (0..60).any(|_| desk.draw(vec![]).iter().any(|(s, _)| s == expected)),
+            "Missing tooltip at {at:?} for {expected}"
+        );
+    };
+
+    desk.app.select_pattern(Algorithm::FastFloyd);
+    desk.app.select_pattern(Algorithm::Jarvis);
+    desk.app.refresh();
+    desk.settle();
+    let atkinson = desk.left_text("Atkinson");
+    hover(&mut desk, atkinson, catalogue::hint(Algorithm::Atkinson));
+    let floyd = desk.left_text("Floyd–Steinberg");
+    hover(&mut desk, floyd, catalogue::hint(Algorithm::FastFloyd));
+    let header = desk.inspector_label("Pattern").center();
+    hover(&mut desk, header, catalogue::hint(Algorithm::Jarvis));
+    desk.open_controls("Jarvis");
+    let stucki = desk.inspector_label("Stucki").center();
+    hover(&mut desk, stucki, catalogue::hint(Algorithm::Stucki));
+    assert_eq!(desk.app.active_algorithm(), Algorithm::Jarvis);
+
+    desk.key(Key::Escape);
+    desk.app.select_pattern(Algorithm::Lines45);
+    desk.app.refresh();
+    desk.settle();
+    let flat = desk.inspector_label("0°").center();
+    hover(&mut desk, flat, catalogue::hint(Algorithm::LinesFlat));
+    assert_eq!(desk.app.active_algorithm(), Algorithm::Lines45);
+    desk.app.store.active.params.pixel = 25.;
+    let warning = desk.inspector_label("Too coarse").center();
+    hover(
+        &mut desk,
+        warning,
+        "Lower Pixel size or increase pattern spacing to reveal the pattern.",
+    );
+}
+
+#[test]
 fn active_split_disables_overprint_until_the_split_is_turned_off() {
     for (kind, dark, light) in [
         ("Tone", Algorithm::FloydSteinberg, Algorithm::Atkinson),
@@ -203,6 +245,64 @@ fn overprint_ink_locks_link_only_the_active_patterns_until_unlocked() {
     assert_eq!(p.pattern_for(1, false).pixel, 7.);
     assert_eq!(p.size, 5.);
     assert_eq!(p.split, split);
+}
+
+#[test]
+fn applying_a_complete_look_rebases_or_releases_links_as_one_edit() {
+    use crate::patterns::Parameter::{Angle, Depth, Pixel, Size};
+    for (mode, split) in [
+        (Mode::Tonal, Some(SplitKind::Tone)),
+        (Mode::Tonal, Some(SplitKind::Detail)),
+        (Mode::Overprint, None),
+    ] {
+        let mut desk = Desk::new();
+        let app = &mut desk.app;
+        app.store.active.params.size = 6.;
+        let old = app.store.active.params.clone();
+        let original = HashMap::from([(Pixel, 6.), (Size, 3.), (Angle, 18.), (Depth, -23.)]);
+        app.store.editing().unwrap().0.book.pattern_locks = original.clone();
+        let locks = crate::history::HeldLocks::capture(app.doc().unwrap());
+        let mut look = Params {
+            mode,
+            algorithm: Algorithm::Circle,
+            pixel: 2.,
+            size: 5.,
+            angle: 12.,
+            ..Default::default()
+        };
+        if let Some(kind) = split {
+            look.split.enabled = true;
+            look.split.kind = kind;
+        }
+        let second = Params {
+            size: 4.,
+            angle: 33.,
+            ..look.clone()
+        };
+        look.set_pattern_for(usize::from(split.is_none()), split.is_some(), &second);
+        app.apply_look(look.clone());
+        app.finish_edits(&desk.ctx, old.clone(), Some(locks), false);
+        let expected = HashMap::from([(Pixel, 2.), (Depth, -23.)]);
+        assert_eq!(app.doc().unwrap().book.pattern_locks, expected);
+        assert_eq!(app.store.active.params, look);
+        app.step_history(Step::Back);
+        assert_eq!(app.store.active.params, old);
+        assert_eq!(app.doc().unwrap().book.pattern_locks, original);
+        app.step_history(Step::Forward);
+        assert_eq!(app.store.active.params, look);
+        assert_eq!(app.doc().unwrap().book.pattern_locks, expected);
+        if mode == Mode::Overprint {
+            assert!(app.store.active.params.add_ink());
+            app.sync_pattern_locks();
+            assert_eq!(app.store.active.params.pattern_for(2, false).pixel, 2.);
+            assert!(app.store.active.params.remove_ink(2));
+        }
+        app.select_pattern(Algorithm::Ellipse);
+        let p = &app.store.active.params;
+        assert_eq!(p.pixel, 2.);
+        let other = p.pattern_for(usize::from(split.is_none()), split.is_some());
+        assert_eq!((other.size, other.angle, other.pixel), (4., 33., 2.));
+    }
 }
 
 #[test]

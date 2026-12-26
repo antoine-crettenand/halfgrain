@@ -1,5 +1,6 @@
 use super::*;
 mod effects;
+mod motion;
 mod pattern;
 mod print_patterns;
 
@@ -9,49 +10,58 @@ use halfgrain::params::image_controls::{BLUR, HUE, SATURATION};
 const INSET: i8 = design::PANEL_PADDING;
 const GROUPS: [&str; 5] = ["pattern", "colour", "image", "motion", "effects"];
 
-fn motion_controls(ui: &mut Ui, t: &mut Temporal) {
-    let d = Temporal::default();
-    widgets::slider_with_help(
-        ui,
-        ("Strength", "%"),
-        None,
-        &mut t.amount,
-        0.0..=100.,
-        1.,
-        d.amount,
-    );
-    widgets::slider_with_help(
-        ui,
-        ("Speed", "/s"),
-        Some("Cycles per second. Negative runs backwards."),
-        &mut t.speed,
-        -4.0..=4.,
-        0.01,
-        d.speed,
-    );
-    if t.kind == MotionKind::Pulse || !disclosure(ui, "motion advanced", "Advanced", "", None) {
-        return;
-    }
-    widgets::slider_with_help(
-        ui,
-        ("Scale", "%"),
-        Some("Size of the pattern relative to the picture."),
-        &mut t.scale,
-        0.5..=100.,
-        0.1,
-        d.scale,
-    );
-    if t.kind.has_angle() {
-        widgets::slider_with_help(
-            ui,
-            ("Angle", "°"),
-            None,
-            &mut t.angle,
-            -180.0..=180.,
-            1.,
-            d.angle,
-        );
-    }
+fn split_selector(
+    ui: &mut Ui,
+    labels: [&str; 2],
+    second: bool,
+    describe: impl Fn(bool) -> (&'static str, &'static str),
+) -> Option<bool> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = design::SEGMENT_GAP;
+        let size = vec2((ui.available_width() - design::SEGMENT_GAP) / 2., 40.);
+        for (is_second, label) in [false, true].into_iter().zip(labels) {
+            let (title, hint) = describe(is_second);
+            let selected = second == is_second;
+            let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+            if selected {
+                let (fill, edge) = design::selected_segment(ui.visuals());
+                ui.painter()
+                    .rect(rect, design::CONTROL, fill, edge, StrokeKind::Inside);
+                design::focus(ui, &r, rect);
+            } else {
+                design::hover(ui, &r, rect);
+            }
+            let pen = ui.painter().with_clip_rect(rect.shrink(2.));
+            let colour = if selected {
+                ui.visuals().selection.bg_fill
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            pen.text(
+                rect.center() - vec2(0., 8.),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(design::SMALL),
+                colour,
+            );
+            pen.text(
+                rect.center() + vec2(0., 8.),
+                egui::Align2::CENTER_CENTER,
+                title,
+                egui::FontId::proportional(design::BODY),
+                ui.visuals().text_color(),
+            );
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                clicked = Some(is_second);
+            }
+        }
+    });
+    clicked
 }
 
 fn field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) -> egui::Response {
@@ -159,19 +169,24 @@ impl App {
         divider(ui);
         self.image_section(ui, &d);
         divider(ui);
-        if self.timeline_visible() && self.store.active.params.temporal.kind != MotionKind::Off {
-            let mut t = self.store.active.params.temporal;
+        let p = &self.store.active.params;
+        let split = p.temporal.inks.filtered(p.mode);
+        if self.timeline_visible()
+            && (p.temporal.kind != MotionKind::Off || p.temporal.inks.has_slots(p.mode))
+        {
+            let summary = if split {
+                "Split by ink"
+            } else {
+                p.temporal.kind.label()
+            };
             if disclosure(
                 ui,
                 "motion",
                 "Motion",
-                t.kind.label(),
+                summary,
                 Some("Animate the pattern over time. Strength can be keyframed."),
             ) {
-                ui.push_id("motion controls", |ui| motion_controls(ui, &mut t));
-                if t != self.store.active.params.temporal {
-                    self.set_motion(t);
-                }
+                ui.push_id("motion controls", |ui| self.motion_controls(ui));
             }
             divider(ui);
         }
@@ -205,7 +220,8 @@ impl App {
                 if help.is_some() {
                     ui.visuals_mut().weak_text_color = Some(ui.visuals().warn_fg_color);
                 }
-                disclosure(ui, "pattern", "Pattern", detail, help)
+                let hint = help.unwrap_or_else(|| catalogue::hint(a));
+                disclosure(ui, "pattern", "Pattern", detail, Some(hint))
             })
             .inner;
         if open {

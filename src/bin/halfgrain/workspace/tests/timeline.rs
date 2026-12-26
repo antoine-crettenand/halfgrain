@@ -454,7 +454,6 @@ fn adjusted_view_uses_the_live_image_during_variation_playback() {
         0,
         halfgrain::project::Variation {
             name: "Original".into(),
-            created: 0,
             params: Params::default(),
         },
     );
@@ -518,6 +517,55 @@ fn variation_timeline_and_recovery() {
     );
     assert!(data["test.halfgrain"][0]["draft"]["timeline"]["tracks"][0]["keys"]["0"].is_number());
 }
+#[test]
+fn palette_keys_snapshot_automatic_inks_without_freezing_shared_settings() {
+    let mut d = Desk::new();
+    let path = std::env::current_dir().unwrap().join("assets/sample.jpg");
+    d.app.worker.open(vec![path.clone(), path]);
+    d.wait_for("opening two pictures", |a| a.store.docs().len() == 2);
+    d.app.choose_palette(None);
+    d.app.store.active.params.locked.push([15, 20, 45]);
+    d.app.store.active.params.colours = 4;
+    d.app.studio.player.open = true;
+    d.app.workspace.hide_right = true;
+    d.app.refresh();
+    d.settle();
+    let first = d.app.current_palette().unwrap().to_vec();
+    let live = d.app.store.active.params.clone();
+    d.app.studio.player.seek(0);
+    d.app.request_preview();
+    d.wait_for("finding the sequence inks", |a| {
+        a.current_palette().is_some()
+    });
+    click_control(&mut d, "Animate");
+    click_control(&mut d, "Palette");
+    assert!(d.app.doc().unwrap().book.timeline.palette.keys.is_empty());
+    d.key(Key::Escape);
+    click_control(&mut d, "Edit live");
+    d.settle();
+    click_control(&mut d, "Animate");
+    click_control(&mut d, "Palette");
+    assert_eq!(d.app.doc().unwrap().book.timeline.palette.keys[&0], first);
+    assert_eq!(d.app.store.active.params, live);
+    d.app.step_history(Step::Back);
+    assert!(d.app.doc().unwrap().book.timeline.palette.keys.is_empty());
+    assert_eq!(d.app.store.active.params, live);
+    d.app.step_history(Step::Forward);
+    assert_eq!(d.app.doc().unwrap().book.timeline.palette.keys[&0], first);
+    d.app.studio.player.frame = 5;
+    d.app.store.active.params.colours = 6;
+    d.app.refresh();
+    d.settle();
+    let next = d.app.current_palette().unwrap().to_vec();
+    assert_ne!(first, next);
+    click_control(&mut d, "Set key");
+    assert_eq!(d.app.doc().unwrap().book.timeline.palette.keys[&5], next);
+    let other = 1 - d.app.store.current_index();
+    d.app.select(other);
+    assert!(d.app.store.active.params.palette.is_none());
+    assert!(d.app.doc().unwrap().book.timeline.palette.keys.is_empty());
+}
+
 #[test]
 fn timeline_adds_a_track_from_animate() {
     let mut d = Desk::new();
@@ -719,7 +767,10 @@ fn timeline_render_modal_shares_size_and_blocks_background_shortcuts() {
     }
     d.key(Key::Space);
     assert!(!d.app.studio.player.playing);
-    if halfgrain::motion::lossless_mp4_available() {
+    d.wait_for("checking movie encoders", |a| {
+        a.studio.movie_encoders.resolved().is_some()
+    });
+    if let Some((true, true)) = d.app.studio.movie_encoders.resolved() {
         click(&mut d, "Lossless");
         assert!(d.app.doc().unwrap().book.timeline.lossless_mp4());
         let labels = modal(&mut d);
@@ -821,6 +872,143 @@ fn motion_browser_selects_and_inspector_only_adjusts() {
     assert!(!d.inspector_shows("Motion"));
     assert!(!d.inspector_shows("Speed"));
     assert_eq!(d.app.store.active.params, original);
+}
+
+#[test]
+fn motion_split_uses_printed_inks_without_editing_the_palette() {
+    use halfgrain::engine::temporal::MotionKind;
+    let mut d = Desk::new();
+    d.app.studio.player.open = true;
+    for section in ["Pattern", "Colour", "Image"] {
+        d.open_controls(section);
+    }
+    let red = [218, 34, 60];
+    let blue = [34, 75, 181];
+    let mut inks = [[37; 3], [87; 3], blue, [220; 3]].map(Swatch::new);
+    inks[0].print = red;
+    inks[1].off = true;
+    d.app.choose_palette(Some(inks.to_vec()));
+    d.app.store.active.params.temporal.kind = MotionKind::Pulse;
+    d.app.refresh();
+    d.settle();
+    d.open_controls("Ink");
+    let target = d.inspector_label("Inks");
+    let frame = d.frame_at(vec![], vec2(1380., 880.));
+    let swatch = |[r, g, b]: [u8; 3]| {
+        frame.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(chip)
+                if chip.fill == Color32::from_rgb(r, g, b)
+                    && chip.rect.left() > target.right()
+                    && chip.rect.y_range().contains(target.center().y) =>
+            {
+                Some(chip.rect.center())
+            }
+            _ => None,
+        })
+    };
+    assert!(swatch(inks[1].print).is_none());
+    let click = |d: &mut Desk, ink| {
+        let at = swatch(ink).unwrap();
+        d.press(at, true);
+        d.press(at, false);
+        d.draw(vec![]);
+    };
+    let selected = |d: &Desk, i| {
+        d.app
+            .store
+            .active
+            .params
+            .temporal
+            .inks
+            .selected(Mode::Indexed, i)
+    };
+    assert!(selected(&d, 0) && !selected(&d, 2));
+    click(&mut d, red); // Keep the last active swatch.
+    assert!(selected(&d, 0) && !selected(&d, 2));
+    click(&mut d, blue);
+    assert!(selected(&d, 0) && selected(&d, 2));
+    assert!(d.app.selected.is_empty());
+    d.app.step_history(Step::Back);
+    assert!(selected(&d, 0) && !selected(&d, 2));
+    d.app.step_history(Step::Forward);
+    click(&mut d, red);
+    assert!(!selected(&d, 0) && selected(&d, 2));
+    let split = d.app.store.active.params.clone();
+    assert_eq!(split.palette.as_deref(), Some(inks.as_slice()));
+    d.open_controls("Off");
+    assert!(!d.inspector_shows("Remaining"));
+    d.open_controls("Ink");
+    assert_eq!(d.app.store.active.params, split);
+    d.app.set_colour_mode(Mode::Rgb);
+    assert!(!d.inspector_shows("Split by"));
+    assert!(d.inspector_shows("Speed"));
+}
+
+#[test]
+fn motion_split_edits_either_group_even_when_both_are_off() {
+    use halfgrain::engine::temporal::MotionKind;
+    let mut d = Desk::new();
+    d.app.studio.player.open = true;
+    for section in ["Pattern", "Colour", "Image"] {
+        d.open_controls(section);
+    }
+    d.click_left("Motion");
+    d.click_left("Drift");
+    d.open_controls("Ink");
+    assert!(d.inspector_shows("Speed"));
+    let initial = d.app.store.active.params.temporal;
+    assert_eq!(initial.other.kind, MotionKind::Off);
+    d.click_left("Patterns");
+    d.open_controls("Remaining");
+    assert_eq!(d.app.workspace.tab, Tab::Motion);
+    assert!(!d.inspector_shows("Speed"));
+    d.click_left("Roll");
+    let (_, strength) = d.row("Strength");
+    d.type_into(strength, "78");
+    d.key(Key::Enter);
+    assert_eq!(d.app.store.active.params.temporal.other.amount, 78.);
+    d.click_left("Roll");
+    d.key(Key::ArrowRight);
+    let split = d.app.store.active.params.temporal;
+    assert_eq!(split.settings(false), initial.settings(false));
+    assert_eq!(split.other.kind, MotionKind::Drift);
+    d.open_controls("Selected");
+    d.app.step_history(Step::Back);
+    assert_eq!(
+        d.app.store.active.params.temporal.other.kind,
+        MotionKind::Roll
+    );
+    d.app.step_history(Step::Forward);
+    d.click_left("Off");
+    assert!(!d.inspector_shows("Strength"));
+    assert_eq!(d.app.store.active.params.temporal.other, split.other);
+    d.open_controls("Remaining");
+    assert!(d.inspector_shows("Strength"));
+    d.click_left("Off");
+    assert!(d.inspector_shows("Selected"));
+    assert!(d.inspector_shows("Remaining"));
+    assert!(!d.inspector_shows("Speed"));
+    d.click_left("Ripple");
+    d.open_controls("Off");
+    assert!(d.inspector_shows("Split by"));
+    assert!(!d.inspector_shows("Remaining"));
+    d.open_controls("Ink");
+    assert_eq!(
+        d.app.store.active.params.temporal.other.kind,
+        MotionKind::Ripple
+    );
+    assert!(!d.inspector_shows("Speed"));
+    d.open_controls("Selected");
+    d.click_left("Drift");
+    d.open_controls("Remaining");
+    let restored = d.app.store.active.params.temporal;
+    assert_eq!(restored.kind, MotionKind::Drift);
+    assert_eq!(restored.other.kind, MotionKind::Ripple);
+    d.open_controls("Off");
+    assert!(!d.inspector_shows("Remaining"));
+    assert!(d.inspector_shows("Drift"));
+    d.open_controls("Ink");
+    assert_eq!(d.app.store.active.params.temporal, restored);
 }
 
 fn click_control(desk: &mut Desk, label: &str) {

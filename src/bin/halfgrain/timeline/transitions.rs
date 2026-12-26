@@ -12,12 +12,23 @@ pub(crate) fn name(variation: &Variation) -> String {
 }
 
 pub(super) fn with_motion(name: &str, params: &Params) -> String {
-    let motion = params.temporal.kind;
-    if motion == halfgrain::engine::temporal::MotionKind::Off {
-        name.to_owned()
-    } else {
-        format!("{name} · {}", motion.label())
+    match motion_label(params) {
+        Some(label) => format!("{name} · {label}"),
+        None => name.to_owned(),
     }
+}
+
+pub(crate) fn motion_label(params: &Params) -> Option<String> {
+    let motion = &params.temporal;
+    if !motion.enabled(params.mode) {
+        return None;
+    }
+    let selected = motion.kind.label();
+    Some(if motion.inks.filtered(params.mode) {
+        format!("{selected} / {}", motion.other.kind.label())
+    } else {
+        selected.to_owned()
+    })
 }
 
 // A ComboBox would replace the enclosing popup in egui's popup memory.
@@ -274,6 +285,20 @@ pub(super) fn row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use halfgrain::engine::temporal::MotionKind;
+
+    #[test]
+    fn variation_label_lists_selected_then_remaining_while_split_is_active() {
+        let mut p = Params::default();
+        p.temporal.other.kind = MotionKind::Shimmer;
+        assert_eq!(with_motion("Copper", &p), "Copper");
+        p.temporal.inks.toggle(p.mode, 0);
+        assert_eq!(with_motion("Copper", &p), "Copper · Off / Shimmer");
+        p.temporal.kind = MotionKind::Drift;
+        assert_eq!(with_motion("Copper", &p), "Copper · Drift / Shimmer");
+        p.temporal.inks.clear(p.mode);
+        assert_eq!(with_motion("Copper", &p), "Copper · Drift");
+    }
 
     #[test]
     fn popup_edits_transition_and_copies_or_removes_just_the_variation() {
@@ -282,11 +307,10 @@ mod tests {
             thumb: None,
             data: Variation {
                 name: name.into(),
-                created: 0,
                 params: Params::default(),
             },
         });
-        variations[1].data.params.temporal.kind = halfgrain::engine::temporal::MotionKind::Drift;
+        variations[1].data.params.temporal.kind = MotionKind::Drift;
         let mut original = Timeline::default();
         original
             .transitions

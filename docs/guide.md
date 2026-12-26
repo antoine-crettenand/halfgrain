@@ -20,6 +20,8 @@ Select a tile and open **Actions**, or right-click it. **Add to variations** cop
 
 ## Pattern size and pixel size
 
+Hover over a tile in **Patterns** to see how its preview is made. Hover over the options in the **Pattern** inspector to compare variants before choosing one. You can turn these hints on or off with **File → Show tooltips**.
+
 **Pixel size** controls the pixel grid for every pattern. Click its padlock to keep the same grid when switching patterns. **Pattern size** adjusts the spacing of marks independently where available. Its lock carries through patterns without that control. Option-click a padlock to release all locks. Halftones start at Pattern size 3 with Pixel size 1. Remembered settings and locks take precedence.
 
 ## Palette collections
@@ -156,7 +158,7 @@ Try **Dots** at Pattern size 10 on the sample still life. Choose **Detail**, cli
 
 Switching between Tone and Detail keeps both patterns, the selected side, locks and inks. Each mode remembers its own slider value. **Pattern → Advanced → Softness** scatters the transition between patterns while keeping individual ink colours intact. Set it to zero for a hard boundary. Choose **Off** to use only the first pattern and keep the second for later.
 
-Lock a parameter to link its value across both patterns wherever they support it. Edits on either side update the other. Unlock it to adjust each side independently. If linking changes the other pattern, Undo restores both previous values and removes the link. This also applies to Overprint. A lock click that leaves the values unchanged stays out of undo history.
+Lock a parameter to link its value across both patterns wherever they support it. Edits on either side update the other. Unlock it to adjust each side independently. If linking changes the other pattern, Undo restores both previous values and removes the link. This also applies to Overprint. A lock click that leaves the values unchanged stays out of undo history. Applying a style or variation keeps its settings. A lock follows the new value when the patterns agree and releases when they differ.
 
 Set the colours in **Colour**. Each side that uses a two-colour pattern gets its own row. You can edit either row while working on the other pattern.
 
@@ -181,8 +183,8 @@ Click an active effect’s name to fold its controls. The checkbox bypasses it w
 
 For a first pass, try **Floyd–Steinberg** with two inks. Add **Pixel erosion** after dithering and turn up Wear until single dots start to disappear. Add **Glow** underneath it to light the surviving dots.
 
-- **Light** includes Glow, Phosphor, Scanlines and Chromatic aberration. Phosphor shades the gaps between dots. Open **Advanced** for an RGB mask and Persistence. Persistence keeps light from preceding frames during sequential playback and animation export. It resets on a seek.
-- **Ink** includes Pixel erosion and Ink separation. In Tonal or Indexed, pick an ink slot to shift by whole pixels. The slot follows palette changes. For the cleanest edges, place these effects above the light effects. Phosphor and both ink effects stay after dithering.
+- **Light** includes Glow, Phosphor, Scanlines and Chromatic aberration. Phosphor shades the gaps between dots. Open **Advanced** for an RGB mask and Persistence. Persistence keeps light from preceding frames during sequential playback and animation export. Trails reset on a seek and at the start of every loop, including **Seamless loop**.
+- **Ink** includes Pixel erosion and Ink separation. In Tonal or Indexed, pick an ink slot to shift by whole pixels. The slot follows palette changes. Unavailable slots keep their number. If two slots print the same colour, both move together. For the cleanest edges, place these effects above the light effects. Phosphor and both ink effects stay after dithering.
 - **Distortion** is available on either side of the divider. Pixel sort starts with the full tonal range. Slice shift moves whole bands. Choose **Advanced → Shift → Channel** to tear a single colour channel instead. Block glitch repeats neighbouring blocks or samples a single pixel. Both choices keep the existing inks.
 
 Use **Image** for Blur, Sharpen and Denoise / noise. Open **Image → Advanced** for Median and Gaussian noise. Median removes isolated specks. Gaussian noise adds fine grain that stays fixed across equal-sized frames. When sharpening is active, Advanced also lets you adjust radius and threshold.
@@ -193,6 +195,8 @@ Grid offsets and scanline spacing count logical pixels on native exports. Phosph
 
 Press ⌘S to save a **.halfgrain** project with the original image embedded. **File → Save linked copy** keeps the source at its current absolute path. Use **Relink project** to locate a moved original. The source checksum has to match.
 
+For imported movies the project stores a still frame and a link to the original movie. If you move the movie, choose **Timeline → Advanced → Relink video…**, select the original and save the project. This keeps the trim and keys. Halfgrain checks movie details and samples the file at three points to flag changes. Keep the original file, as these checks can miss edits elsewhere in the movie.
+
 - In **Library → Project variations**, select a tile and choose **Actions → Compare** to see it alongside the current picture. For video, both sides show the paused frame. Moving to a different frame ends the comparison. **End comparison** returns to the dithered view. Thumbnails and **Export PNG…** use the base image even when the timeline is open.
 - Ordinary images share the batch settings. Projects and imported movies keep individual settings. Undo and redo cover settings, timeline edits, clip trims, variation creation, renaming and deletion. Saving records settings, variations, custom screens and timeline keys. Undo history ends when you close the project.
 - A dot beside File marks unsaved changes. Every 30 seconds the app stores local recovery settings for edited files, including those without a saved project. After an interruption, reopen the same project or source to recover the draft. For movies, select the same starting frame so the poster checksum matches. Recovery stores settings only. Keep the original media available.
@@ -200,7 +204,7 @@ Press ⌘S to save a **.halfgrain** project with the original image embedded. **
 
 ### Project format and safe saves
 
-This build reads and writes version 2 projects. Projects from earlier development builds may fail to open or render differently.
+This build reads and writes version 3 projects. Open older files in the build that saved them. A custom screen used by several variations or keys is stored once. Each key keeps its own settings even if you edit or delete the original variation.
 
 The app checks the file identity on macOS, modification time and size before replacing an open project. If the file has changed or disappeared, choose **Save As** and pick a different filename. Save As also lets you keep a symbolic link intact. These checks cannot coordinate simultaneous writers. Avoid editing the same project in two instances.
 
@@ -212,17 +216,33 @@ Open a video or choose **Video input…** in the timeline. Drag the amber handle
 
 Choose **Animate** to create a track at the current frame. The menu shows parameters used by the current look or by variations on the timeline. Switching patterns keeps existing tracks. Drag the ruler to preview, click a key to jump to it, or type a frame number beside the arrows. Space plays or pauses. The arrow keys step one frame at a time.
 
-Choose **Edit live** to use the inspector values. Change a setting and click **Set key** to record the animated values at this frame. **Remove key** clears this frame across all tracks. Click a track name to change interpolation, repeat playback or remove that track.
+Choose **Edit live** to use the inspector values. Change a setting and click **Set key** to record the animated values at this frame. Only tracks that apply to both the live settings and a rendered look are recorded. **Remove key** clears this frame across all tracks. Click a track name to change interpolation, repeat playback or remove that track.
 
-**Advanced** contains sequence length, starting frame, frame rate, smoothing, seed variation and seamless looping. Imported video sets the frame rate. Use **Trim…** to change the source range or **Advanced → Unlink video** to return to the still image. **Render…** opens the format and destination options.
+In Indexed mode, **Animate → Palette** and **Set key** copy the current inks. **Current image** stays automatic. If extraction is still running, wait for the palette before recording. Merged inks follow the printed colour of their visible swatch.
 
-**Vary seed** changes random marks on each frame, including seeded glyphs, both sides of a split, every Overprint ink and Gaussian noise. Returning to a frame gives the same marks. **Seamless loop** keeps the seeds fixed.
+**Advanced** contains sequence length, starting frame, frame rate, smoothing, seed variation and seamless looping. Imported video sets the frame rate. Use **Trim…** to change the source range or **Advanced → Unlink video** to return to the still image. **Render…** exports the sequence. **Export** in the top toolbar uses the live picture, even when playback is paused on a different look.
+
+**Vary seed** changes random marks on each frame, including seeded glyphs, both sides of a split, every Overprint ink and Gaussian noise. Returning to a frame gives the same marks. **Seamless loop** keeps the seeds fixed. If a track has no keys inside the loop, it holds its last earlier key. A closing variation with identical settings completes the return even if its name differs.
 
 For a still image, turn on **Seamless loop** and raise **Smoothing** to reduce flicker in diffusion patterns. Each frame uses the same reference print, made at **Starting frame** with Motion off. Try 50% first. Higher values hold more dots in place and can soften the movement. **0%** leaves the animation unchanged.
 
 Imported video and stills with **Seamless loop** off use the previous frame for smoothing. **Recolour** and variation transitions pause smoothing and keep your setting.
 
 For continuous grain, choose **Crawl** or **Shimmer** in **Motion**. Crawl moves the texture diagonally. Shimmer lets individual dots brighten and fade in place. Both work with **Seamless loop**. Adjust **Strength** for contrast and **Motion → Advanced → Scale** for grain size.
+
+### Split motion by ink
+
+Open **Timeline**, choose a motion in the left browser, then set **Motion → Split by → Ink** in the inspector. **Selected** keeps your current motion. **Remaining** starts on **Off**. Checked swatches belong to Selected. All other swatches belong to Remaining.
+
+Try **Shimmer** with the **Signal red** palette from **Small press** in Indexed mode. Check red, then uncheck navy. Leave Remaining on Off to keep the navy and cream dots still. To give them a slow wave, click **Remaining** and choose **Drift** in the left browser.
+
+Each side has its own Strength, Speed and advanced controls where applicable. Use **Animate → Selected strength** or **Remaining strength** to keyframe them separately. **Seamless loop** fits each speed to the playback range. Setting **Split by** to **Off** applies the Selected motion to the whole print and keeps both settings for later.
+
+- **Indexed** and **Tonal** use the colour each dot would print with Motion off, before finishing effects. Identical print colours share a swatch. Selections follow ink slots through colour edits and palette keyframes. Choosing a different Indexed palette clears the selection.
+- **Overprint** and **CMYK** assign each plate independently. Where two inks overlap, the mixed colour can change while a stationary plate holds its marks. Use **Solo** in Overprint to check one plate.
+- **RGB** has no ink selector. One motion covers the picture.
+
+The split only controls Motion. Video, keyframes, **Vary seed** and effects such as Glow can still change other parts of the picture.
 
 ### Variation transitions
 
@@ -232,7 +252,7 @@ With two or more looks, open **Library → Project variations → Transition…*
 
 - Right-click a variation and choose **Add to timeline** to place a copy at the playhead, or at the starting frame if the timeline is closed. Halfgrain asks before replacing an existing variation key. You can also choose **Animate → Variations** on the timeline. Renaming or deleting the original leaves the key intact.
 - Drag keys to change the timing. Click the **Variations** track name to change the reveal order, cell size, interpolation and repeat. **Darks first**, **Lights first** and **Detail first** follow the source image. **Scatter** uses a fixed random order. **Sweep** adds an angle and **Radial** adds a centre point.
-- Each cell switches between finished prints. Existing parameter and palette tracks still apply to both looks where supported. Smoothing and Phosphor persistence are inactive during these transitions so scrubbing gives the same result in either direction.
+- Each cell switches between finished prints. When both variations share a pixel grid, each dithered pixel switches as a whole, even if **Cell size** is smaller than **Pixel size**. Existing parameter and palette tracks still apply to both looks where supported. Smoothing and Phosphor persistence are inactive during these transitions so scrubbing gives the same result in either direction.
 - **Capture** and ⌘K save a single look, including a transition between identical stills. If the frame blends two different looks, choose **Edit live** or move to a variation key first. To keep the animation, save a **.halfgrain** project. **Render…** exports the sequence at **Source** or **Custom** size so every pattern uses one canvas.
 
 ## Video support

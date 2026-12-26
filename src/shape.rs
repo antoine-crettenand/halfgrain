@@ -367,6 +367,30 @@ impl Shape {
         r
     }
 
+    // Merge neighbouring contours gradually, keeping the threshold distribution
+    // uniform so thinning the screen doesn't wash out a plate.
+    pub(crate) fn contour_profile(&self, cycles: f64, scale: f64) -> f64 {
+        if scale <= 1. {
+            return self.profile(cycles);
+        }
+        let period = scale.log2().floor().exp2();
+        let t = scale / period - 1.;
+        let half = 0.5 * (1. - t * t * (3. - 2. * t));
+        let x = (cycles + (self.phase / 360.).fract()) / (2. * period);
+        let x = x - x.floor();
+        let low = 0.5 + self.skew / 100. * 0.49;
+        let left = low * (1. - half);
+        let right = left + half;
+        let distance = if x < left {
+            (left - x) / low
+        } else if x > right {
+            (x - right) / (1. - low)
+        } else {
+            ((x - left) / (1. - low)).min((right - x) / low)
+        };
+        (distance + distance.min(half)).clamp(0.004, 0.996)
+    }
+
     pub(crate) fn profile(&self, cycles: f64) -> f64 {
         let f = cycles + self.phase / 360.;
         let f = f - f.floor();

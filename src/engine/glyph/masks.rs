@@ -28,16 +28,22 @@ pub(super) struct Stamp {
 }
 impl Stamp {
     pub(super) fn new(g: &Cells, mut draw: impl FnMut(f64, f64) -> bool) -> Self {
+        Self::raster(g, |x, y| {
+            draw(
+                (x as f64 + 0.5) / g.mw as f64,
+                (y as f64 + 0.5) / g.mh as f64,
+            )
+        })
+    }
+
+    pub(super) fn raster(g: &Cells, mut draw: impl FnMut(usize, usize) -> bool) -> Self {
         let mut bits = Vec::with_capacity(g.mw * g.mh);
         let mut bins = [0f32; 64];
         let mut counts = [0f32; 64];
         let mut sum = 0;
         for y in 0..g.mh {
             for x in 0..g.mw {
-                let bit = u8::from(draw(
-                    (x as f64 + 0.5) / g.mw as f64,
-                    (y as f64 + 0.5) / g.mh as f64,
-                ));
+                let bit = u8::from(draw(x, y));
                 bits.push(bit);
                 sum += bit as usize;
                 let i = y * g.mh.min(8) / g.mh * g.mw.min(8) + x * g.mw.min(8) / g.mw;

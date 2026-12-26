@@ -23,6 +23,31 @@ fn shifted(w: usize, h: usize, red: i8) -> Source {
     Source::new(w, h, w, h, &data)
 }
 #[test]
+fn spread_strength_is_saturated_at_eighty_and_ignored_in_tonal() {
+    let src = picture(79, 53);
+    for algorithm in [Algorithm::Bayer4, Algorithm::FloydSteinberg] {
+        let render = |mode, spread| {
+            let p = Params {
+                mode,
+                algorithm,
+                spread,
+                ..Default::default()
+            };
+            RenderRequest::production(&src, &p, Output::Source)
+                .render()
+                .unwrap()
+                .px
+        };
+        let [zero, near, full, max] = [0., 79., 80., 100.].map(|s| render(Mode::Rgb, s));
+        assert!(zero != near && near != full && full == max, "{algorithm:?}");
+        let tonal = render(Mode::Tonal, 0.);
+        for spread in [79., 80., 100.] {
+            assert!(tonal == render(Mode::Tonal, spread));
+        }
+    }
+}
+
+#[test]
 fn production_fingerprints() {
     let src = picture(79, 53);
     let mut actual = String::new();

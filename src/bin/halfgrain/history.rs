@@ -34,48 +34,49 @@ pub(super) fn push<T>(stack: &mut Vec<Record<T>>, value: T) {
 #[derive(Clone)]
 pub(super) struct SettingsEdit {
     pub(super) params: Params,
-    link: Option<PatternLink>,
+    links: Vec<PatternLink>,
 }
 
 #[derive(Clone, Copy)]
 struct PatternLink {
     document: u64,
     key: patterns::Parameter,
-    value: f64,
+    before: Option<f64>,
+    after: Option<f64>,
 }
 
-// Record membership only. A slider drag changes a lock's value, not its state.
-pub(super) struct HeldLocks(u64);
+pub(super) struct HeldLocks(HashMap<patterns::Parameter, f64>);
 
 impl HeldLocks {
     pub(super) fn capture(doc: &Doc) -> Self {
-        let keys = doc.book.pattern_locks.keys();
-        Self(keys.fold(0, |mask, &key| mask | (1 << key as u8)))
-    }
-
-    fn contains(&self, key: patterns::Parameter) -> bool {
-        self.0 & (1 << key as u8) != 0
+        Self(doc.book.pattern_locks.clone())
     }
 }
 
 impl SettingsEdit {
     pub(super) fn new(params: Params) -> Self {
-        Self { params, link: None }
+        Self {
+            params,
+            links: Vec::new(),
+        }
     }
 
-    pub(super) fn with_new_link(mut self, doc: &Doc, previous: HeldLocks) -> Self {
-        // Only the lock that coupled two values belongs to this edit. Other
-        // padlock clicks are independent preferences and stay out of history.
-        self.link = doc
-            .book
-            .pattern_locks
-            .iter()
-            .find(|(key, _)| !previous.contains(**key))
-            .map(|(&key, &value)| PatternLink {
-                document: doc.id,
-                key,
-                value,
-            });
+    pub(super) fn with_lock_changes(mut self, doc: &Doc, previous: HeldLocks) -> Self {
+        // Keep unrelated padlock choices independent of this settings edit.
+        let current = &doc.book.pattern_locks;
+        let added = current.keys().filter(|k| !previous.0.contains_key(k));
+        for &key in previous.0.keys().chain(added) {
+            let before = previous.0.get(&key).copied();
+            let after = current.get(&key).copied();
+            if before != after {
+                self.links.push(PatternLink {
+                    document: doc.id,
+                    key,
+                    before,
+                    after,
+                });
+            }
+        }
         self
     }
 }
@@ -232,18 +233,29 @@ impl App {
     fn step_settings(&mut self, step: Step) {
         let editor = &mut self.store.active;
         let (from, to) = step.stacks(&mut editor.undo, &mut editor.redo);
-        let SettingsEdit { params, link } = from.pop().unwrap().value;
+        let SettingsEdit { params, links } = from.pop().unwrap().value;
         to.push(Record::new(SettingsEdit {
             params: editor.params.clone(),
-            link,
+            links: links.clone(),
         }));
-        if let Some(link) = link
-            && let Some(book) = self.store.settings_book_mut(link.document)
-        {
-            match step {
-                Step::Back => book.pattern_locks.remove(&link.key),
-                Step::Forward => book.pattern_locks.insert(link.key, link.value),
+        for link in links {
+            let Some(book) = self.store.settings_book_mut(link.document) else {
+                continue;
             };
+            let value = match step {
+                Step::Back => link.before,
+                Step::Forward => link.after,
+            };
+            if let Some(value) = value {
+                if link.before.is_none()
+                    || link.after.is_none()
+                    || book.pattern_locks.contains_key(&link.key)
+                {
+                    book.pattern_locks.insert(link.key, value);
+                }
+            } else {
+                book.pattern_locks.remove(&link.key);
+            }
         }
         self.apply(params);
         self.restore_pattern_lock_values();

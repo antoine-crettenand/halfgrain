@@ -43,7 +43,67 @@ fn contour(g: &Cells, i: usize) -> usize {
     code
 }
 
-fn tile(g: &Cells, code: usize, rows: usize) -> Stamp {
+// A stamp pixel can represent several marks on grids smaller than 2 × 4.
+// Bits follow the same row-major order as the diffusion pass.
+fn braille_masks(w: usize, h: usize, weight: f64) -> Vec<u8> {
+    let (dx, dy) = (w as f64 / 2., h as f64 / 4.);
+    let radius = (0.24 + 0.32 * (weight / 100.)) * dx.min(dy);
+    let mut masks = vec![0; w * h];
+    let mut sampled = 0;
+    for y in 0..h {
+        let b = (y as f64 + 0.5) / h as f64 * 4.;
+        let cy = (b.fract() - 0.5).abs() * dy;
+        for x in 0..w {
+            let a = (x as f64 + 0.5) / w as f64 * 2.;
+            let cx = (a.fract() - 0.5).abs() * dx;
+            if cx.hypot(cy) <= radius {
+                let bit = 1 << (b as usize * 2 + a as usize);
+                masks[y * w + x] = bit;
+                sampled |= bit;
+            }
+        }
+    }
+
+    // Only dots missed by every pixel centre need a nearest-pixel fallback.
+    for k in 0..8 {
+        let bit = 1 << k;
+        if sampled & bit == 0 {
+            let x = (2 * (k % 2) + 1) * w / 4;
+            let y = (2 * (k / 2) + 1) * h / 8;
+            masks[y * w + x] |= bit;
+        }
+    }
+    masks
+}
+
+fn teletext_masks(w: usize, h: usize, rows: usize, gap_percent: f64) -> Vec<u8> {
+    let gap = 0.0032 * gap_percent * (w as f64 / 2.).min(h as f64 / rows as f64);
+    // Resolve each axis independently so a missed row keeps the block's width.
+    let span = |pixels: usize, count: usize, index: usize| {
+        let pitch = pixels as f64 / count as f64;
+        let mut hits = (0..pixels).filter(|&i| {
+            let t = (i as f64 + 0.5) / pixels as f64 * count as f64;
+            t as usize == index && (t.fract() - 0.5).abs() * pitch <= pitch / 2. - gap
+        });
+        let centre = (2 * index + 1) * pixels / (2 * count);
+        let first = hits.next().unwrap_or(centre);
+        first..=hits.next_back().unwrap_or(first)
+    };
+    let columns = [span(w, 2, 0), span(w, 2, 1)];
+    let mut masks = vec![0; w * h];
+    for row in 0..rows {
+        for y in span(h, rows, row) {
+            for (col, xs) in columns.iter().enumerate() {
+                for x in xs.clone() {
+                    masks[y * w + x] |= 1 << (row * 2 + col);
+                }
+            }
+        }
+    }
+    masks
+}
+
+fn tile(g: &Cells, code: usize) -> Stamp {
     let (w, h) = (g.mw as f64, g.mh as f64);
     let side = w.min(h);
     let weight = g.s.glyph_weight / 100.;
@@ -51,20 +111,6 @@ fn tile(g: &Cells, code: usize, rows: usize) -> Stamp {
         let x = (u - 0.5) * w;
         let y = (v - 0.5) * h;
         match g.a {
-            Braille | Teletext => {
-                let (a, b) = (u * 2., v * rows as f64);
-                if code & (1 << (b as usize * 2 + a as usize)) == 0 {
-                    return false;
-                }
-                let (dx, dy) = (w / 2., h / rows as f64);
-                let (cx, cy) = ((a.fract() - 0.5).abs() * dx, (b.fract() - 0.5).abs() * dy);
-                if g.a == Braille {
-                    cx.hypot(cy) <= (0.24 + 0.32 * weight) * dx.min(dy)
-                } else {
-                    let gap = 0.0032 * g.s.glyph_gap * dx.min(dy);
-                    cx <= dx / 2. - gap && cy <= dy / 2. - gap
-                }
-            }
             GlyphCircuit => {
                 if code == 0 {
                     return false;
@@ -109,13 +155,13 @@ fn tile(g: &Cells, code: usize, rows: usize) -> Stamp {
 
 pub(super) fn build(g: &Cells) -> (Vec<Stamp>, Vec<usize>) {
     let mut ids = vec![0; g.ink.len()];
-    let rows = if g.a == Braille {
-        4
-    } else {
-        1 + g.s.glyph_grid.round() as usize
-    };
     match g.a {
         Braille | Teletext => {
+            let rows = if g.a == Braille {
+                4
+            } else {
+                1 + g.s.glyph_grid.round() as usize
+            };
             diffuse(g.cols * 2, g.rows * rows, g.s.glyph_dither, |j, e| {
                 let (x, y) = (j % (g.cols * 2), j / (g.cols * 2));
                 let i = y / rows * g.cols + x / 2;
@@ -123,6 +169,14 @@ pub(super) fn build(g: &Cells) -> (Vec<Stamp>, Vec<usize>) {
                 let v = g.bins[i * 2 * rows + k] as f64 + e;
                 ids[i] |= usize::from(v >= 0.5) << k;
                 v - f64::from(v >= 0.5)
+            });
+            let masks = if g.a == Braille {
+                braille_masks(g.mw, g.mh, g.s.glyph_weight)
+            } else {
+                teletext_masks(g.mw, g.mh, rows, g.s.glyph_gap)
+            };
+            return cached_stamps(ids, |code| {
+                Stamp::raster(g, |x, y| masks[y * g.mw + x] & code as u8 != 0)
             });
         }
         GlyphCircuit => {
@@ -152,7 +206,7 @@ pub(super) fn build(g: &Cells) -> (Vec<Stamp>, Vec<usize>) {
             }
         }
         Maze | Truchet => {
-            let mut stamps: Vec<_> = (0..32).map(|code| tile(g, code, rows)).collect();
+            let mut stamps: Vec<_> = (0..32).map(|code| tile(g, code)).collect();
             for set in stamps.chunks_mut(16) {
                 set.sort_by(|a, b| a.ink.total_cmp(&b.ink));
             }
@@ -174,12 +228,16 @@ pub(super) fn build(g: &Cells) -> (Vec<Stamp>, Vec<usize>) {
         }
         _ => unreachable!(),
     }
+    cached_stamps(ids, |code| tile(g, code))
+}
+
+fn cached_stamps(mut ids: Vec<usize>, draw: impl Fn(usize) -> Stamp) -> (Vec<Stamp>, Vec<usize>) {
     let mut cache = HashMap::new();
     let mut stamps = vec![];
     for id in &mut ids {
         let code = *id;
         *id = *cache.entry(code).or_insert_with(|| {
-            stamps.push(tile(g, code, rows));
+            stamps.push(draw(code));
             stamps.len() - 1
         });
     }
@@ -258,4 +316,50 @@ pub(super) fn typewriter(g: &Cells, w: usize, h: usize) -> Vec<u8> {
         v - ink
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_mark_can_print_even_when_the_stamp_is_smaller_than_the_grid() {
+        for w in 1..=16 {
+            for h in 2..=16 {
+                for weight in [0., 18., 50., 100.] {
+                    let dots = braille_masks(w, h, weight);
+                    assert_eq!(dots.iter().fold(0, |a, b| a | b), 0xff);
+                }
+                for rows in 2..=4 {
+                    for gap in [0., 52., 100.] {
+                        let blocks = teletext_masks(w, h, rows, gap);
+                        let expected = (1_u16 << (2 * rows)) - 1;
+                        assert_eq!(blocks.iter().fold(0, |a, b| a | b) as u16, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn braille_only_adds_a_single_pixel_for_each_missed_dot() {
+        assert_eq!(braille_masks(1, 2, 0.), [0x0f, 0xf0]);
+        let thin = braille_masks(4, 8, 18.);
+        let regular = braille_masks(4, 8, 50.);
+        for k in 0..8 {
+            let bit = 1 << k;
+            assert_eq!(thin.iter().filter(|&&m| m == bit).count(), 1);
+            assert_eq!(regular.iter().filter(|&&m| m == bit).count(), 4);
+        }
+    }
+
+    #[test]
+    fn teletext_restores_the_missing_middle_row_without_closing_the_gap() {
+        // Case 9361 has space for both columns but no centres in the middle row.
+        let masks = teletext_masks(9, 4, 3, 52.);
+        assert_eq!(masks[..9], [1, 1, 1, 1, 0, 2, 2, 2, 2]);
+        assert_eq!(masks[9..18], [0; 9]);
+        assert_eq!(masks[18..27], [4, 4, 4, 4, 0, 8, 8, 8, 8]);
+        assert_eq!(masks[27..], [16, 16, 16, 16, 0, 32, 32, 32, 32]);
+    }
 }

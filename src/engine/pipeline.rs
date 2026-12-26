@@ -110,7 +110,18 @@ pub struct RenderContext {
     planes: [Plane; 4],
 }
 
+// Keep ordinary preview frames and their finishing scratch warm between edits.
+const CACHED_PIXELS: usize = 5_000_000;
+
 impl RenderContext {
+    /// Discard oversized post-effect scratch without invalidating the cached
+    /// print, source adjustments or playback history.
+    pub fn release_idle_scratch(&mut self) {
+        if self.planes[0].capacity() > CACHED_PIXELS {
+            self.planes = Default::default();
+        }
+    }
+
     pub fn set_proxy(&mut self, source: &Arc<Source>, proxy: &Arc<Source>) {
         self.cache.select(source);
         if !Arc::ptr_eq(source, proxy)
@@ -208,6 +219,9 @@ impl RenderContext {
     }
 
     fn finish_frame(&mut self, job: PreparedRender<'_>, mut frame: RenderedFrame) -> RenderedFrame {
+        if job.preview.is_some() && self.planes[0].capacity() / 4 > frame.px.len() {
+            self.release_idle_scratch();
+        }
         if job.finishing {
             let pitch = job.effect_pitch(&frame);
             self.finish(&mut frame, &job.params, pitch, job.history.map(|(_, m)| m));
@@ -403,7 +417,11 @@ impl PreparedRender<'_> {
         {
             return None;
         }
-        Some((self.params.clone().without_finishing(), quality, side))
+        let mut params = self.params.clone().without_finishing();
+        if !params.temporal.enabled(params.mode) {
+            params.time = 0.;
+        }
+        Some((params, quality, side))
     }
 
     fn clean_frame(&mut self, cache: &mut PreviewCache) -> RenderedFrame {
@@ -421,7 +439,7 @@ impl PreparedRender<'_> {
             frame.coverage = coverage(&frame);
         }
         if self.finishing
-            && frame.px.len() <= 5_000_000
+            && frame.px.len() <= CACHED_PIXELS
             && let Some(key) = key
         {
             cache.clean = Some((key, frame.clone()));
@@ -430,6 +448,10 @@ impl PreparedRender<'_> {
     }
 
     fn rasterise(&mut self, cache: &mut PreviewCache) -> RenderedFrame {
+        #[cfg(test)]
+        {
+            cache.rasterisations += 1;
+        }
         let p = &mut self.params;
         let preview = self.preview;
         let mut history = self
@@ -468,13 +490,116 @@ impl PreparedRender<'_> {
             }
             return adjusted_frame(&adj, src.size(), p.palette.take());
         };
+        let split = p.temporal.inks.filtered(p.mode)
+            && p.temporal.enabled(p.mode)
+            && (p.mode != Mode::Overprint || p.overprint.coverage > 0.);
+        let cached = cache.motion_print.take();
         let field = cache.split_field(&adj, p, preview.is_some());
-        layers::render(src, &adj, p, export, preview, history, &field)
+        let render = |params: &mut Params, previous: Option<PatternHistory<'_>>| {
+            layers::render(src, &adj, params, export, preview, previous, &field)
+        };
+        let primary_off = p.temporal.kind == temporal::MotionKind::Off;
+        let mut frame = render(
+            p,
+            history
+                .as_mut()
+                .filter(|_| !split || !primary_off)
+                .map(|(amount, memory)| memory.patterns(*amount, false)),
+        );
+        if !split {
+            return frame;
+        }
+
+        let mut other = p.clone().without_finishing();
+        // Reuse the same automatic palette across the motion and reference passes.
+        if other.mode == Mode::Indexed && other.palette.is_none() {
+            other.palette.clone_from(&frame.palette);
+        }
+        let plates = frame.masks.is_some();
+        let remaining = if p.temporal.other.kind != temporal::MotionKind::Off {
+            other.use_remaining_motion();
+            let second = render(
+                &mut other,
+                history.map(|(amount, m)| m.patterns(amount, true)),
+            );
+            if plates {
+                frame.combine_plates(p, &second);
+                return frame;
+            }
+            if primary_off {
+                frame.combine_dots(p, None, &second);
+                return frame;
+            }
+            Some(second)
+        } else {
+            None
+        };
+
+        // For two moving colours a third, static print supplies the mask.
+        // If Remaining is off this print also supplies the stationary dots.
+        let reference =
+            MotionPrint::resolve(cached, other, &adj, preview, export.shared, |still| {
+                render(still, None)
+            });
+        if plates {
+            frame.combine_plates(p, &reference.frame);
+        } else {
+            frame.combine_dots(
+                p,
+                Some(&reference.frame),
+                remaining.as_ref().unwrap_or(&reference.frame),
+            );
+        }
+        if preview.is_some() && reference.frame.px.len() <= CACHED_PIXELS {
+            cache.motion_print = Some(reference);
+        }
+        frame
+    }
+}
+
+struct MotionPrint {
+    params: Params,
+    picture: Weak<Adjusted>,
+    preview: Option<(Quality, usize)>,
+    shared: bool,
+    frame: RenderedFrame,
+}
+
+impl MotionPrint {
+    fn resolve(
+        cached: Option<Self>,
+        mut params: Params,
+        adj: &Arc<Adjusted>,
+        preview: Option<(Quality, usize)>,
+        shared: bool,
+        render: impl FnOnce(&mut Params) -> RenderedFrame,
+    ) -> Self {
+        params.temporal = Default::default();
+        params.time = 0.;
+        let picture = Arc::downgrade(adj);
+        if let Some(saved) = cached
+            && saved.picture.ptr_eq(&picture)
+            && saved.params == params
+            && saved.preview == preview
+            && saved.shared == shared
+        {
+            return saved;
+        }
+        let frame = render(&mut params);
+        Self {
+            params,
+            picture,
+            preview,
+            shared,
+            frame,
+        }
     }
 }
 
 #[derive(Default)]
 struct PreviewCache {
+    #[cfg(test)]
+    rasterisations: usize,
     variations: VariationCache,
     source: Weak<Source>,
     scaled: [Option<Arc<Source>>; Quality::ALL.len()],
@@ -483,6 +608,7 @@ struct PreviewCache {
     palette: Option<PreviewPalette>,
     detail: (Weak<Adjusted>, Plane),
     clean: Option<(CleanKey, RenderedFrame)>,
+    motion_print: Option<MotionPrint>,
 }
 
 impl PreviewCache {
@@ -659,6 +785,7 @@ fn adjusted_frame(
         masks: None,
         cmyk: None,
         spot_inks: 0,
+        cell_grid: None,
     }
 }
 
@@ -666,6 +793,106 @@ fn adjusted_frame(
 mod tests {
     use super::*;
     use effects::{Effect, EffectKind};
+
+    #[test]
+    fn idle_and_downsized_previews_release_only_large_finishing_scratch() {
+        let src = Arc::new(Source::new(8, 8, 8, 8, &[255; 256]));
+        let p = Params {
+            effects: vec![Effect::new(EffectKind::Separation)],
+            output: Output::Source,
+            ..Default::default()
+        };
+        let mut ctx = RenderContext::default();
+        let draw = |ctx: &mut RenderContext| {
+            ctx.render(RenderRequest::preview(&src, &p, Quality::Full, 1024))
+                .unwrap()
+                .px
+        };
+        let pixels = draw(&mut ctx);
+        let warm = ctx.planes[0].capacity();
+        assert!(warm >= pixels.len());
+        ctx.release_idle_scratch();
+        assert_eq!(ctx.planes[0].capacity(), warm);
+
+        // Reserve without writing millions of pixels in a unit test.
+        ctx.planes = std::array::from_fn(|_| Vec::with_capacity(CACHED_PIXELS + 1));
+        ctx.release_idle_scratch();
+        assert!(ctx.planes.iter().all(|plane| plane.capacity() == 0));
+        assert_eq!(draw(&mut ctx), pixels);
+        assert_eq!(ctx.cache.rasterisations, 1);
+        ctx.planes = std::array::from_fn(|_| Vec::with_capacity(CACHED_PIXELS + 1));
+        ctx.render(RenderRequest::preview(
+            &src,
+            &Params::default(),
+            Quality::Full,
+            1024,
+        ))
+        .unwrap();
+        assert!(ctx.planes.iter().all(|plane| plane.capacity() == 0));
+    }
+
+    #[test]
+    fn finishing_animation_reuses_only_an_unchanged_still_print() {
+        let src = Arc::new(Source::new(
+            16,
+            16,
+            16,
+            16,
+            &[128, 128, 128, 255].repeat(256),
+        ));
+        let mut ctx = RenderContext::default();
+        let timeline = crate::motion::Timeline::default();
+        let mut p = Params {
+            algorithm: Algorithm::Dots45,
+            effects: vec![Effect::new(EffectKind::Chromatic)],
+            output: Output::Source,
+            ..Default::default()
+        };
+        let mut check = |p: &Params, expected| {
+            let request = || RenderRequest::preview(&src, p, Quality::Full, 1024);
+            assert_eq!(
+                ctx.render(request()).unwrap().px,
+                request().render().unwrap().px
+            );
+            assert_eq!(ctx.cache.rasterisations, expected);
+        };
+        for frame in 0..4 {
+            p.effects[0].amount = 10. + frame as f64;
+            check(&timeline.sample(&p, frame), 1);
+        }
+        p.temporal.kind = temporal::MotionKind::Crawl;
+        check(&timeline.sample(&p, 1), 2);
+        check(&timeline.sample(&p, 2), 3);
+        p.temporal.kind = temporal::MotionKind::Off;
+        p.gaussian = 15.;
+        check(&p, 4);
+        p.grain_seed += 1;
+        check(&p, 5);
+        p.effects.push(Effect {
+            before: true,
+            ..Effect::new(EffectKind::Glow)
+        });
+        check(&p, 6);
+        p.split.enabled = true;
+        check(&p, 7);
+        p.mode = Mode::Overprint;
+        check(&p, 8);
+        p.overprint.inks[0].colour = [45, 70, 99];
+        check(&p, 9);
+
+        let next = Arc::new(Source::new(16, 16, 16, 16, &[255; 1024]));
+        let request = || RenderRequest::preview(&next, &p, Quality::Full, 1024);
+        assert_eq!(
+            ctx.render(request()).unwrap().px,
+            request().render().unwrap().px
+        );
+        // A new source starts its own cache and animated history bypasses it.
+        assert_eq!(ctx.cache.rasterisations, 1);
+        let mut memory = Memory::default();
+        ctx.render(request().temporal(0.5, &mut memory)).unwrap();
+        assert_eq!(ctx.cache.rasterisations, 2);
+        assert!(ctx.cache.clean.is_none());
+    }
 
     #[test]
     fn finishing_and_positive_noise_reuse_adjusted_pixels() {

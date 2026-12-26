@@ -1,5 +1,6 @@
 mod drag;
 mod export;
+pub(super) use export::Encoders;
 mod import;
 mod tracks;
 pub(crate) mod transitions;
@@ -15,6 +16,7 @@ use std::time::Instant;
 pub(super) struct Player {
     pub(super) open: bool,
     pub(super) render_open: bool,
+    relinking: Option<import::PendingRelink>,
 
     preview: bool,
     pub(super) playing: bool,
@@ -26,6 +28,10 @@ pub(super) struct Player {
     inks_failed: Option<halfgrain::motion::PaletteKey<'static>>,
 }
 impl Player {
+    pub(super) fn previewing(&self) -> bool {
+        self.preview
+    }
+
     pub(super) fn extracting_inks(&self) -> bool {
         self.inks_pending.is_some()
     }
@@ -107,10 +113,13 @@ impl App {
         }
     }
     pub(super) fn video_request(&self) -> Option<worker::VideoRequest> {
-        let t = &self.doc()?.book.timeline;
+        let doc = self.doc()?;
+        let t = &doc.book.timeline;
         let c = t.clip.as_ref()?;
         let start = c.start(t.fps);
         Some(worker::VideoRequest {
+            document: doc.id,
+            identity: t.movie_identity,
             path: c.path.clone(),
             fps: t.fps,
             frame: start + self.studio.player.frame,
@@ -226,11 +235,17 @@ impl App {
             keys && !(browsing_motion && matches!(key, Key::ArrowLeft | Key::ArrowRight))
                 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key))
         };
+        // A sampled frame can have different automatic inks from the live picture.
+        let extracted = self
+            .extracted
+            .as_deref()
+            .filter(|_| !self.studio.player.preview && self.extraction_ready());
         let player = &mut self.studio.player;
         let Some((doc, editor)) = self.store.editing() else {
             return;
         };
         let mut timeline = Cow::Borrowed(&doc.book.timeline);
+        let inks = palettes::effective_palette(&editor.params, extracted);
         let old_player = (player.frame, player.preview);
         let mut capture = false;
 
@@ -247,12 +262,11 @@ impl App {
                     ui,
                     player,
                     &mut timeline,
-                    &mut editor.params,
-                    self.extracted.as_ref(),
-                    &mut self.status,
+                    &editor.params,
+                    inks,
                     &doc.book.variations,
                 );
-                tracks::keys(ui, player, &mut timeline, &editor.params);
+                tracks::keys(ui, player, &mut timeline, &editor.params, inks);
                 let tools = |ui: &mut Ui| {
                     ui.add_space(design::PANEL_BUTTON_WIDTH + design::BUTTON_GAP);
                     export::controls(ui, player, self.exporting, self.studio.cancel.as_deref());
@@ -263,7 +277,7 @@ impl App {
                         inspector::parameter_frame(ui).show(ui, |ui| {
                             transport::settings(ui, &mut timeline, editor.params.mode);
                         });
-                        import::clip_settings(ui, player, &mut timeline);
+                        import::clip_settings(ui, player, &mut timeline, &self.worker, doc.id);
                     });
                     import::controls(ui, player, &timeline, &self.worker, doc.id);
                     if ui.available_width() > 120. {
@@ -320,9 +334,9 @@ impl App {
                 player,
                 &mut timeline,
                 &mut self.export_options.render_stretch,
-                &doc.source,
-                &doc.name,
+                doc,
                 &mut editor.params,
+                self.studio.movie_encoders.get(&self.worker, &ctx),
             )
         } else {
             None

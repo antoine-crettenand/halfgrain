@@ -74,7 +74,7 @@ impl Styles {
         let placeholder = StylePreview::default();
         let preview = self.previews.get(item).unwrap_or(&placeholder);
         let response = preview
-            .tile(ui, entry.name, selected, height, entry.params.temporal.kind)
+            .tile(ui, entry.name, selected, height, entry.params)
             .on_hover_ui(|ui| {
                 if let Some(hint) = entry.hint {
                     ui.label(hint);

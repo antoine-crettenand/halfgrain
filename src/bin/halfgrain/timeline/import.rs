@@ -1,5 +1,5 @@
 use super::*;
-use halfgrain::motion::{Clip, Timeline};
+use halfgrain::motion::{Clip, MovieIdentity, Timeline};
 const MAX_FRAMES: usize = 36_000;
 
 #[derive(Clone, Copy)]
@@ -13,6 +13,7 @@ pub(crate) struct Import {
     drag: Option<(Drag, f32)>,
     target: Option<u64>,
     clip: Clip,
+    identity: Option<MovieIdentity>,
     total: usize,
     texture: Option<TextureHandle>,
     error: Option<String>,
@@ -74,6 +75,7 @@ impl Import {
     pub(crate) fn new(path: PathBuf, target: Option<u64>, fps: usize, total: usize) -> Self {
         Self {
             drag: None,
+            identity: None,
             target,
             clip: Clip {
                 path,
@@ -89,16 +91,30 @@ impl Import {
             requested: None,
         }
     }
-    pub(crate) fn restore_range(&mut self, docs: &[Doc]) {
-        if let Some(d) = docs.iter().find(|d| Some(d.id) == self.target)
-            && let Some(c) = &d.book.timeline.clip
-            && c.path == self.clip.path
-            && c.fps == self.clip.fps
-            && c.end <= self.total
-        {
+    pub(crate) fn identified(mut self, id: MovieIdentity) -> Self {
+        self.identity = Some(id);
+        self
+    }
+
+    pub(crate) fn restore_range(&mut self, docs: &[Doc]) -> Result<(), &'static str> {
+        let Some(id) = self.target else { return Ok(()) };
+        let Some(doc) = docs.iter().find(|d| d.id == id) else {
+            return Err("Video import target closed.");
+        };
+        let t = &doc.book.timeline;
+        if let Some(c) = &t.clip {
+            if c.path != self.clip.path
+                || c.fps != self.clip.fps
+                || c.end > self.total
+                || t.movie_identity
+                    .is_some_and(|saved| Some(saved) != self.identity)
+            {
+                return Err("Linked movie changed. Use Timeline → Advanced → Relink video…");
+            }
             self.clip = c.clone();
             self.desired = c.first;
         }
+        Ok(())
     }
     pub(crate) fn poster(
         &mut self,
@@ -398,6 +414,7 @@ impl App {
                 book.history
                     .record(history::Edit::Timeline(Box::new(t.clone())), editor);
                 t.clip = Some(clip);
+                t.movie_identity = import.identity;
                 t.frames = frames;
                 t.start_frame = 0;
                 t.fps = fps;
@@ -410,6 +427,7 @@ impl App {
             } else {
                 self.worker.open_movie(Timeline {
                     clip: Some(clip),
+                    movie_identity: import.identity,
                     frames,
                     fps,
                     ..Default::default()
@@ -424,12 +442,95 @@ impl App {
             state.requested = Some(state.desired);
             let mut frame = state.clip.clone();
             frame.first = state.desired;
-            self.worker.poster(frame, id);
+            self.worker.poster(frame, state.identity, id);
         }
     }
 }
 
-pub(super) fn clip_settings(ui: &mut Ui, player: &mut Player, timeline: &mut Cow<'_, Timeline>) {
+pub(super) struct PendingRelink {
+    clip: Clip,
+    identity: Option<MovieIdentity>,
+    token: Arc<()>,
+}
+
+impl Player {
+    fn relink(&mut self, worker: &Worker, doc: u64, timeline: &Timeline, path: PathBuf) {
+        let Some(clip) = timeline.clip.clone() else {
+            return;
+        };
+        let token = Arc::new(());
+        let request = Arc::downgrade(&token);
+        self.relinking = Some(PendingRelink {
+            clip,
+            identity: timeline.movie_identity,
+            token,
+        });
+        worker.spawn(move |send| {
+            let inspect = || -> files::Result<_> {
+                let path = path.canonicalize()?;
+                let id = MovieIdentity::inspect(&path)?;
+                Ok((path, id))
+            };
+            send(Event::MovieRelinked(doc, request, inspect()));
+        });
+    }
+}
+
+impl App {
+    pub(crate) fn accept_movie_relink(
+        &mut self,
+        id: u64,
+        token: std::sync::Weak<()>,
+        result: files::Result<(PathBuf, MovieIdentity)>,
+    ) {
+        let player = &mut self.studio.player;
+        if !player
+            .relinking
+            .as_ref()
+            .is_some_and(|pending| token.ptr_eq(&Arc::downgrade(&pending.token)))
+        {
+            return;
+        }
+        let pending = player.relinking.take().unwrap();
+        let Some((doc, editor)) = self.store.editing() else {
+            return;
+        };
+        let book = &mut doc.book;
+        let t = &mut book.timeline;
+        if doc.id != id
+            || t.clip.as_ref() != Some(&pending.clip)
+            || t.movie_identity != pending.identity
+        {
+            return;
+        }
+        match result.and_then(|(path, identity)| {
+            identity.check_relink(&pending.clip, pending.identity)?;
+            Ok((path, identity))
+        }) {
+            Err(error) => self.status = format!("Cannot relink video: {error}"),
+            Ok((path, identity)) => {
+                if path != pending.clip.path || t.movie_identity != Some(identity) {
+                    book.history
+                        .record(history::Edit::Timeline(Box::new(t.clone())), editor);
+                    t.clip.as_mut().unwrap().path = path;
+                    t.movie_identity = Some(identity);
+                }
+                player.original = None;
+                player.playing = false;
+                self.status = "Video linked. Save the project to keep this link.".into();
+                self.request_preview();
+            }
+        }
+    }
+}
+
+pub(super) fn clip_settings(
+    ui: &mut Ui,
+    player: &mut Player,
+    timeline: &mut Cow<'_, Timeline>,
+    worker: &Worker,
+    id: u64,
+) {
     if let Some(clip) = &timeline.clip {
         ui.separator();
         ui.strong("Video source");
@@ -438,14 +539,36 @@ pub(super) fn clip_settings(ui: &mut Ui, player: &mut Player, timeline: &mut Cow
                 .truncate(),
         )
         .on_hover_text(clip.path.display().to_string());
-        if ui.button("Unlink video").clicked() {
-            timeline.to_mut().clip = None;
-            player.original = None;
-            player.playing = false;
-            player.preview = false;
-            player.frame = 0;
-            ui.close();
+        if timeline.movie_identity.is_none() {
+            ui.weak("Relink to verify the source.");
         }
+        ui.horizontal(|ui| {
+            if player.relinking.is_some() {
+                if ui.button("Cancel relink").clicked() {
+                    player.relinking = None;
+                }
+            } else if ui
+                .button("Relink video…")
+                .on_hover_text("Find the original movie without changing trim or keys.")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Video", VIDEO_TYPES)
+                    .pick_file()
+            {
+                player.relink(worker, id, timeline, path);
+                ui.close();
+            }
+            if ui.button("Unlink video").clicked() {
+                timeline.to_mut().clip = None;
+                timeline.to_mut().movie_identity = None;
+                player.relinking = None;
+                player.original = None;
+                player.playing = false;
+                player.preview = false;
+                player.frame = 0;
+                ui.close();
+            }
+        });
     }
 }
 
@@ -556,6 +679,59 @@ mod tests {
         for invalid in ["", "-1", "0:60", "2:3:4:5", "nan"] {
             assert!(parse_time(invalid, 24).is_none());
         }
+    }
+
+    #[test]
+    fn cancelled_relink_is_ignored_and_relink_preserves_edits_and_frame() {
+        use halfgrain::motion::{Property, Track};
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), vec![]);
+        app.wait_for(&ctx, "opening the sample", |a| a.doc().is_some());
+        let doc = app.store.editing().unwrap().0;
+        let id = doc.id;
+        let poster = doc.source.clone();
+        let identity: MovieIdentity = serde_json::from_value(serde_json::json!({
+            "bytes":12, "modified_ns":4, "samples":3, "width":96, "height":64,
+            "origin_us":0, "fps":24, "frames":100
+        }))
+        .unwrap();
+        let clip = Clip {
+            path: "/missing/original.mov".into(),
+            fps: 24,
+            first: 10,
+            end: 90,
+        };
+        let mut track = Track::new(Property::Hue);
+        track.keys.insert(8, 30.);
+        doc.book.timeline = Timeline {
+            clip: Some(clip.clone()),
+            movie_identity: Some(identity),
+            start_frame: 5,
+            tracks: vec![track],
+            ..Default::default()
+        };
+        let before = doc.book.timeline.clone();
+        app.studio.player.frame = 20;
+        let path = PathBuf::from("/moved/copy.mov");
+        let token = Arc::new(());
+        app.studio.player.relinking = Some(PendingRelink {
+            clip,
+            identity: Some(identity),
+            token: token.clone(),
+        });
+        let stale = Arc::new(());
+        app.accept_movie_relink(id, Arc::downgrade(&stale), Ok((path.clone(), identity)));
+        assert_eq!(app.doc().unwrap().book.timeline, before);
+        app.accept_movie_relink(id, Arc::downgrade(&token), Ok((path.clone(), identity)));
+        let mut expected = before.clone();
+        expected.clip.as_mut().unwrap().path = path;
+        assert_eq!(app.doc().unwrap().book.timeline, expected);
+        assert!(Arc::ptr_eq(&app.doc().unwrap().source, &poster));
+        assert_eq!(app.studio.player.frame, 20);
+        app.step_history(Step::Back);
+        assert_eq!(app.doc().unwrap().book.timeline, before);
+        app.step_history(Step::Forward);
+        assert_eq!(app.doc().unwrap().book.timeline, expected);
     }
 
     #[test]

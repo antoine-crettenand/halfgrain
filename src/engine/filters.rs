@@ -51,7 +51,7 @@ pub(super) fn limit_contours(
     adj: &Adjusted,
     samples: (usize, usize),
     cycles: f64,
-) {
+) -> Option<Plane> {
     let (w, h) = (adj.w, adj.h);
     // The guide can be smaller than an enlarged export, or larger than a
     // preview. Measure frequency on the grid that will actually be drawn.
@@ -78,17 +78,39 @@ pub(super) fn limit_contours(
         }
     });
     if weight.iter().all(|&v| v == 0.) {
-        return;
+        return None;
     }
-    feather(&mut weight, w, (3. * sigma) as f32);
+    feather(&mut weight, w, (2. * sigma) as f32);
     let smooth = weighted_filter(guide, adj.alpha.as_deref(), |p| blur(p, w, h, sigma));
     guide
         .par_iter_mut()
         .zip(smooth)
-        .zip(weight)
-        .for_each(|((v, soft), t)| {
+        .zip(&weight)
+        .for_each(|((v, soft), &t)| {
             *v += (soft - *v) * t * t * (3. - 2. * t);
         });
+    // Measure the remaining cycles per output pixel perpendicular to the
+    // lines. Reuse the feather buffer and leave untouched regions alone.
+    weight.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, v) in row.iter_mut().enumerate() {
+            if *v == 0. {
+                continue;
+            }
+            let i = y * w + x;
+            let at = |j| {
+                if adj.alpha.as_ref().is_some_and(|a| a[j] == 0.) {
+                    guide[i]
+                } else {
+                    guide[j]
+                }
+            };
+            let dx = at(y * w + (x + 1).min(w - 1)) - at(y * w + x.saturating_sub(1));
+            let dy = at((y + 1).min(h - 1) * w + x) - at(y.saturating_sub(1) * w + x);
+            let rate = (dx * sx as f32).hypot(dy * sy as f32) / (2. * 255.);
+            *v = rate * (4. * *v).min(1.);
+        }
+    });
+    Some(weight)
 }
 
 // Fade the correction out across the blur footprint to avoid a new edge.

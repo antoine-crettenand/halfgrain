@@ -245,11 +245,7 @@ fn diffuse(
     let lighter = if p.mode == Mode::Cmyk { -128. } else { 128. };
     let alpha = adj.alpha.as_ref().map(|a| grid.average(adj, a));
     let visible = |i: usize| alpha.as_ref().is_none_or(|a| a[i] > 0.);
-    let strength = if p.mode == Mode::Tonal {
-        1.0
-    } else {
-        (p.spread / 100.0 * 1.25).min(1.0)
-    } / div;
+    let strength = spread_strength(p) / div;
     let mut px = vec![0u32; w * h];
     for y in 0..h {
         let reverse = p.serpentine && !p.algorithm.fixed_scan() && y % 2 == 1;

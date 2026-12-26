@@ -49,7 +49,12 @@ impl App {
                 }
             }
         } else if p.split_enabled() {
-            target.highlights = split_selector(ui, p, target.highlights);
+            if let Some(side) = split_selector(ui, p.split.labels(), target.highlights, |side| {
+                let algorithm = p.algorithm_for(0, side);
+                (catalogue::tile_for(algorithm).title, algorithm.label())
+            }) {
+                target.highlights = side;
+            }
             let (label, help, value) = match p.split.kind {
                 SplitKind::Tone => (
                     "Split point",
@@ -110,54 +115,6 @@ fn plate_selector(ui: &mut Ui, inks: &[SpotInk], plate: usize) -> Option<usize> 
         }
     });
     clicked
-}
-
-fn split_selector(ui: &mut Ui, p: &Params, mut second: bool) -> bool {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = design::SEGMENT_GAP;
-        let size = vec2((ui.available_width() - design::SEGMENT_GAP) / 2., 40.);
-        for (is_second, label) in [false, true].into_iter().zip(p.split.labels()) {
-            let a = p.algorithm_for(0, is_second);
-            let selected = second == is_second;
-            let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
-            if selected {
-                let (fill, edge) = design::selected_segment(ui.visuals());
-                ui.painter()
-                    .rect(rect, design::CONTROL, fill, edge, StrokeKind::Inside);
-                design::focus(ui, &r, rect);
-            } else {
-                design::hover(ui, &r, rect);
-            }
-            let pen = ui.painter().with_clip_rect(rect.shrink(2.));
-            let colour = if selected {
-                ui.visuals().selection.bg_fill
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            pen.text(
-                rect.center() - vec2(0., 8.),
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(design::SMALL),
-                colour,
-            );
-            pen.text(
-                rect.center() + vec2(0., 8.),
-                egui::Align2::CENTER_CENTER,
-                catalogue::tile_for(a).title,
-                egui::FontId::proportional(design::BODY),
-                ui.visuals().text_color(),
-            );
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(a.label())
-                .clicked()
-            {
-                second = is_second;
-            }
-        }
-    });
-    second
 }
 
 impl App {

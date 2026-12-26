@@ -2,6 +2,9 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
+mod inks;
+pub use inks::MotionInks;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MotionKind {
@@ -39,7 +42,7 @@ impl MotionKind {
             Self::Ripple => ("Ripple", "Rings spread out from the centre"),
             Self::Crawl => ("Crawl", "Fine grain travels diagonally through the dots"),
             Self::Shimmer => ("Shimmer", "Fine grain glints and fades in place"),
-            Self::Pulse => ("Pulse", "The whole picture breathes lighter and darker"),
+            Self::Pulse => ("Pulse", "The dots pulse lighter and darker together"),
             Self::Beam => (
                 "Beam",
                 "A bright scan line sweeps down, like a tube screen refreshing",
@@ -78,7 +81,7 @@ impl MotionKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Temporal {
+pub struct MotionSettings {
     pub kind: MotionKind,
     pub amount: f64,
     pub scale: f64,
@@ -86,7 +89,7 @@ pub struct Temporal {
     pub angle: f64,
 }
 
-impl Default for Temporal {
+impl Default for MotionSettings {
     fn default() -> Self {
         Self {
             kind: MotionKind::Off,
@@ -98,8 +101,12 @@ impl Default for Temporal {
     }
 }
 
-impl Temporal {
-    pub(crate) fn sanitise(&mut self) {
+impl MotionSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn sanitise(&mut self) {
         let fix = |v: &mut f64, lo: f64, hi: f64, d: f64| {
             *v = if v.is_finite() { v.clamp(lo, hi) } else { d };
         };
@@ -109,6 +116,86 @@ impl Temporal {
         fix(&mut self.speed, -4., 4., d.speed);
         fix(&mut self.angle, -360., 360., d.angle);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Temporal {
+    pub kind: MotionKind,
+    pub amount: f64,
+    pub scale: f64,
+    pub speed: f64,
+    pub angle: f64,
+    #[serde(skip_serializing_if = "MotionSettings::is_default")]
+    pub other: MotionSettings,
+    /// Fitted loop time for the second speed. Both sides share ordinary time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_time: Option<f64>,
+    #[serde(skip_serializing_if = "MotionInks::is_empty")]
+    pub inks: MotionInks,
+}
+
+impl Default for Temporal {
+    fn default() -> Self {
+        let MotionSettings {
+            kind,
+            amount,
+            scale,
+            speed,
+            angle,
+        } = MotionSettings::default();
+        Self {
+            kind,
+            amount,
+            scale,
+            speed,
+            angle,
+            other: Default::default(),
+            other_time: None,
+            inks: Default::default(),
+        }
+    }
+}
+
+impl Temporal {
+    pub fn settings(&self, second: bool) -> MotionSettings {
+        if second {
+            return self.other;
+        }
+        MotionSettings {
+            kind: self.kind,
+            amount: self.amount,
+            scale: self.scale,
+            speed: self.speed,
+            angle: self.angle,
+        }
+    }
+
+    pub fn set_settings(&mut self, second: bool, settings: MotionSettings) {
+        if second {
+            self.other = settings;
+        } else {
+            self.kind = settings.kind;
+            self.amount = settings.amount;
+            self.scale = settings.scale;
+            self.speed = settings.speed;
+            self.angle = settings.angle;
+        }
+    }
+
+    pub fn enabled(&self, mode: Mode) -> bool {
+        self.kind != MotionKind::Off
+            || (self.inks.filtered(mode) && self.other.kind != MotionKind::Off)
+    }
+
+    pub(crate) fn sanitise(&mut self) {
+        self.inks.sanitise();
+        let mut primary = self.settings(false);
+        primary.sanitise();
+        self.set_settings(false, primary);
+        self.other.sanitise();
+        self.other_time = self.other_time.filter(|v| v.is_finite() && *v >= 0.);
+    }
 
     fn active(&self) -> bool {
         self.kind != MotionKind::Off && self.amount > 0.
@@ -116,7 +203,7 @@ impl Temporal {
 }
 
 pub(super) struct Wobble {
-    t: Temporal,
+    t: MotionSettings,
     phase: f64,
     wavelength: f64,
     grain_frequency: f64,
@@ -136,6 +223,7 @@ impl Wobble {
     }
 
     fn field(t: Temporal, time: f64, w: usize, h: usize) -> Self {
+        let t = t.settings(false);
         let long = w.max(h) as f64;
         let wavelength = (t.scale / 100. * long).max(1.);
         let cycles = time * t.speed;

@@ -431,6 +431,52 @@ fn shaped(algorithm: Algorithm, edit: impl Fn(&mut Shape)) -> Params {
 }
 
 #[test]
+fn inactive_shape_controls_have_no_effect_on_the_print() {
+    let rgba: Vec<_> = (0..128 * 128)
+        .flat_map(|i| [(i / 64) as u8, i as u8, (i % 113) as u8, 255])
+        .collect();
+    let ramp = Source::new(128, 128, 128, 128, &rgba);
+    let small = sample().source.proxy_to(128);
+    for src in [ramp, small].map(std::sync::Arc::new).iter() {
+        let draw = |p: &Params| {
+            RenderRequest::preview(src, p, halfgrain::engine::Quality::Full, 128)
+                .render()
+                .unwrap()
+                .px
+        };
+        for mode in [Mode::Tonal, Mode::Rgb, Mode::Indexed, Mode::Cmyk] {
+            for cell_sampling in [false, true] {
+                let mut p = Params {
+                    algorithm: Algorithm::Stochastic,
+                    mode,
+                    cell_sampling,
+                    ..Default::default()
+                };
+                let calibrated = draw(&p);
+                p.shape.calibrate = 0.;
+                assert_eq!(
+                    draw(&p) == calibrated,
+                    matches!(mode, Mode::Rgb | Mode::Indexed),
+                    "{mode:?} cell={cell_sampling}"
+                );
+                p.algorithm = Algorithm::Circle;
+                for hex in [0., 1.] {
+                    p.shape.hex = hex;
+                    p.shape.row_shift = 0.;
+                    let aligned = draw(&p);
+                    p.shape.row_shift = 31.;
+                    assert_eq!(
+                        draw(&p) == aligned,
+                        hex == 1.,
+                        "{mode:?} cell={cell_sampling} hex={hex}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn every_shape_control_changes_its_pattern_and_no_other() {
     let pic = sample();
     let src = pic.source.proxy_to(160);

@@ -1,10 +1,11 @@
 use super::*;
 use drag::Lane;
-use halfgrain::engine::effects::Field;
+use halfgrain::engine::effects::{EffectKind, Field};
 use halfgrain::engine::temporal::MotionKind;
 use halfgrain::motion::{Ease, Property, Repeat, Track};
 use halfgrain::params::image_controls::{BLUR, HUE, SATURATION};
 use halfgrain::project::PatternParameter;
+use std::collections::HashSet;
 
 fn supports_property(params: &Params, property: Property) -> bool {
     match property {
@@ -22,6 +23,10 @@ fn supports_property(params: &Params, property: Property) -> bool {
         Property::Gain => params.print.enabled,
         Property::Drift => params.print.enabled && params.mode == Mode::Cmyk && !params.knockout,
         Property::Motion => params.temporal.kind != MotionKind::Off,
+        Property::RemainingMotion => {
+            params.temporal.inks.filtered(params.mode)
+                && params.temporal.other.kind != MotionKind::Off
+        }
         Property::Effect { field, .. } => params
             .effects
             .iter()
@@ -32,8 +37,37 @@ fn supports_property(params: &Params, property: Property) -> bool {
     }
 }
 
+fn rendered_looks<'a>(
+    live: &'a Params,
+    timeline: &'a Timeline,
+) -> impl Iterator<Item = &'a Params> + Clone {
+    timeline
+        .transitions
+        .keys
+        .values()
+        .map(|key| &key.params)
+        .chain((!timeline.has_variations()).then_some(live))
+}
+
+fn uses_property(live: &Params, timeline: &Timeline, property: Property) -> bool {
+    // Variation frames are independent prints with no persistence history.
+    if timeline.has_variations()
+        && matches!(
+            property,
+            Property::Effect {
+                kind: EffectKind::Phosphor,
+                field: Field::Angle,
+                ..
+            }
+        )
+    {
+        return false;
+    }
+    rendered_looks(live, timeline).any(|p| supports_property(p, property))
+}
+
 fn property_label(property: Property, live: &Params, timeline: &Timeline) -> String {
-    let mut looks = timeline.transitions.keys.values().map(|key| &key.params);
+    let mut looks = rendered_looks(live, timeline);
     match property {
         Property::Pixel if looks.clone().any(|p| p.algorithm.is_fine()) => {
             if looks.any(|p| !p.algorithm.is_fine()) {
@@ -41,7 +75,27 @@ fn property_label(property: Property, live: &Params, timeline: &Timeline) -> Str
             }
             return "Pixel size".into();
         }
-        Property::Size | Property::Effect { .. } => {
+        Property::Effect { id, kind, field } => {
+            // Count each instance once, even when it occurs in several looks.
+            let mut ids = HashSet::new();
+            let mut label = None;
+            for p in looks {
+                for e in &p.effects {
+                    if matches!(Property::effect(e, field), Property::Effect { kind: k, .. } if k == kind)
+                        && ids.insert(e.id)
+                        && id == e.id
+                    {
+                        label = Some((ids.len(), property.label(p)));
+                    }
+                }
+            }
+            return match label {
+                Some((i, text)) if ids.len() > 1 => format!("{i} · {text}"),
+                Some((_, text)) => text,
+                None => format!("Removed effect #{id}"),
+            };
+        }
+        Property::Size | Property::Motion => {
             if let Some(p) = looks.find(|p| supports_property(p, property)) {
                 return property.label(p);
             }
@@ -53,65 +107,78 @@ fn property_label(property: Property, live: &Params, timeline: &Timeline) -> Str
 
 fn available_properties(params: &Params, timeline: &Timeline) -> Vec<Property> {
     let mut choices = Property::BASIC.to_vec();
-    for e in &params.effects {
+    let mut seen = HashSet::new();
+    for e in rendered_looks(params, timeline).flat_map(|p| &p.effects) {
         for (field, control) in Field::ALL.into_iter().zip(e.kind.controls()) {
-            if control.is_some() {
-                choices.push(Property::effect(e, field));
+            let property = Property::effect(e, field);
+            if control.is_some() && seen.insert(property) {
+                choices.push(property);
             }
         }
     }
     choices.retain(|&property| {
-        if timeline.tracks.iter().any(|t| t.property == property) {
-            return false;
-        }
-        if timeline.has_variations() {
-            timeline
-                .transitions
-                .keys
-                .values()
-                .any(|look| supports_property(&look.params, property))
-        } else {
-            supports_property(params, property)
-        }
+        !timeline.tracks.iter().any(|t| t.property == property)
+            && uses_property(params, timeline, property)
     });
     choices
+}
+
+fn palette_snapshot<'a>(
+    params: &Params,
+    timeline: &Timeline,
+    inks: Option<&'a [Swatch]>,
+) -> Result<Option<&'a [Swatch]>, &'static str> {
+    if params.mode != Mode::Indexed
+        || !rendered_looks(params, timeline).any(|p| p.mode == Mode::Indexed)
+    {
+        return Ok(None);
+    }
+    inks.filter(|inks| !inks.is_empty())
+        .map(Some)
+        .ok_or("Choose Edit live and wait for the preview to find the inks.")
 }
 
 pub(super) fn animate(
     ui: &mut Ui,
     player: &mut Player,
     timeline: &mut Cow<'_, Timeline>,
-    params: &mut Params,
-    extracted: Option<&Vec<Swatch>>,
-    status: &mut String,
+    params: &Params,
+    inks: Option<&[Swatch]>,
     variations: &[projects::VariationEntry],
 ) {
     let frame = player.frame;
     ui.menu_button((Icon::Animate.atom(), "Animate"), |ui| {
         ui.set_max_height(420.);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let inks = params.mode == Mode::Indexed;
+            let snapshot = palette_snapshot(params, timeline, inks).and_then(|inks| {
+                inks.ok_or("Palette animation requires an Indexed live picture and an Indexed look on the timeline.")
+            });
             if timeline.palette.keys.is_empty()
                 && ui
-                    .add_enabled(inks, egui::Button::new("Palette"))
+                    .add_enabled(snapshot.is_ok(), egui::Button::new("Palette"))
                     .on_hover_text("Blend from one set of inks to another over time")
-                    .on_disabled_hover_text("Palettes animate in Indexed mode")
+                    .on_disabled_hover_text(snapshot.err().unwrap_or_default())
                     .clicked()
+                && let Ok(palette) = snapshot
             {
-                let current = params.palette.as_ref().or(extracted).cloned();
-                if let Some(p) = current {
-                    params.palette = Some(p.clone());
-                    timeline.to_mut().palette.keys.insert(frame, p);
-                } else {
-                    *status = "Wait for the preview to find the inks, then try again".into();
-                }
+                timeline
+                    .to_mut()
+                    .palette
+                    .keys
+                    .insert(frame, palette.to_vec());
                 ui.close();
             }
             transitions::animate(ui, player, timeline, variations);
             ui.separator();
             for property in available_properties(params, timeline) {
                 if ui
-                    .button(property_label(property, params, timeline))
+                    .add_enabled(
+                        supports_property(params, property),
+                        egui::Button::new(property_label(property, params, timeline)),
+                    )
+                    .on_disabled_hover_text(
+                        "Apply a variation with this setting to edit and record its value.",
+                    )
                     .clicked()
                 {
                     let mut track = Track::new(property);
@@ -126,14 +193,49 @@ pub(super) fn animate(
     .on_hover_text("Add a setting, palette or variation at this frame");
 }
 
-fn record(timeline: &mut Timeline, frame: usize, params: &Params) {
-    for t in &mut timeline.tracks {
-        t.record(params, frame);
+struct Recording<'a> {
+    properties: Vec<usize>,
+    palette: Option<&'a [Swatch]>,
+}
+
+impl<'a> Recording<'a> {
+    // Resolve every active lane before touching the timeline. A pending
+    // extraction must not leave new numeric keys behind without their inks.
+    fn prepare(
+        timeline: &Timeline,
+        params: &Params,
+        inks: Option<&'a [Swatch]>,
+    ) -> Result<Self, &'static str> {
+        let palette = if timeline.palette.keys.is_empty() {
+            None
+        } else {
+            palette_snapshot(params, timeline, inks)?
+        };
+        let properties: Vec<_> = timeline
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                supports_property(params, t.property) && uses_property(params, timeline, t.property)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if properties.is_empty() && palette.is_none() {
+            return Err("Choose a live look that supports an active track.");
+        }
+        Ok(Self {
+            properties,
+            palette,
+        })
     }
-    if !timeline.palette.keys.is_empty()
-        && let Some(p) = &params.palette
-    {
-        timeline.palette.keys.insert(frame, p.clone());
+
+    fn record(self, timeline: &mut Timeline, frame: usize, params: &Params) {
+        for i in self.properties {
+            timeline.tracks[i].record(params, frame);
+        }
+        if let Some(inks) = self.palette {
+            timeline.palette.keys.insert(frame, inks.to_vec());
+        }
     }
 }
 fn remove(timeline: &mut Timeline, frame: usize) {
@@ -149,22 +251,29 @@ pub(super) fn keys(
     player: &Player,
     timeline: &mut Cow<'_, Timeline>,
     params: &Params,
+    inks: Option<&[Swatch]>,
 ) {
     let recordable = !timeline.tracks.is_empty() || !timeline.palette.keys.is_empty();
     if !recordable && !timeline.has_variations() {
         return;
     }
+    let recording = if player.preview {
+        Err("Choose Edit live, change the settings, then set a key")
+    } else {
+        Recording::prepare(timeline, params, inks)
+    };
     if recordable
         && ui
             .add_enabled(
-                !player.preview,
+                recording.is_ok(),
                 egui::Button::new((Icon::SetKey.atom(), "Set key")),
             )
-            .on_hover_text("Record animated settings and inks at this frame")
-            .on_disabled_hover_text("Choose Edit live, change the settings, then set a key")
+            .on_hover_text("Record active settings and inks from the live picture at this frame")
+            .on_disabled_hover_text(recording.as_ref().err().copied().unwrap_or_default())
             .clicked()
+        && let Ok(recording) = recording
     {
-        record(timeline.to_mut(), player.frame, params);
+        recording.record(timeline.to_mut(), player.frame, params);
     }
     let here = timeline
         .tracks
@@ -428,7 +537,6 @@ mod tests {
     fn variation() -> Variation {
         Variation {
             name: "Newsprint".into(),
-            created: 0,
             params: Params::default(),
         }
     }
@@ -463,6 +571,45 @@ mod tests {
         other.params.algorithm = Algorithm::Dots45;
         t.transitions.keys.insert(5, other);
         assert!(available_properties(&live, &t).contains(&Angle));
+    }
+
+    #[test]
+    fn split_motion_strengths_are_independent_and_record_only_active_groups() {
+        use Property::{Motion, RemainingMotion};
+        let mut p = Params::default();
+        let mut t = Timeline::default();
+        p.temporal.kind = MotionKind::Pulse;
+        p.temporal.other.kind = MotionKind::Shimmer;
+        assert_eq!(property_label(Motion, &p, &t), "Motion strength");
+        assert!(!available_properties(&p, &t).contains(&RemainingMotion));
+        p.temporal.inks.toggle(p.mode, 0);
+        p.temporal.other.kind = MotionKind::Off;
+        assert!(!available_properties(&p, &t).contains(&RemainingMotion));
+        p.temporal.other.kind = MotionKind::Shimmer;
+        p.temporal.other.amount = 0.;
+        let choices = available_properties(&p, &t);
+        assert!(choices.contains(&Motion) && choices.contains(&RemainingMotion));
+        assert_eq!(property_label(Motion, &p, &t), "Selected strength");
+        assert_eq!(
+            property_label(RemainingMotion, &p, &t),
+            "Remaining strength"
+        );
+        t.tracks = vec![Track::new(Motion), Track::new(RemainingMotion)];
+        for (frame, selected, remaining) in [(0, 20., 0.), (2, 60., 40.)] {
+            p.temporal.amount = selected;
+            p.temporal.other.amount = remaining;
+            Recording::prepare(&t, &p, None)
+                .unwrap()
+                .record(&mut t, frame, &p);
+        }
+        let mid = t.sample(&p, 1).temporal;
+        assert_eq!((mid.amount, mid.other.amount), (40., 20.));
+        p.temporal.kind = MotionKind::Off;
+        Recording::prepare(&t, &p, None)
+            .unwrap()
+            .record(&mut t, 3, &p);
+        assert!(!t.tracks[0].keys.contains_key(&3));
+        assert_eq!(t.tracks[1].keys[&3], 40.);
     }
 
     #[test]
@@ -548,20 +695,123 @@ mod tests {
     }
 
     #[test]
+    fn variation_tracks_require_a_matching_live_control_and_keep_effect_identity() {
+        use halfgrain::engine::effects::Effect;
+        let glow = |id, amount| Effect {
+            id,
+            amount,
+            ..Effect::new(EffectKind::Glow)
+        };
+        let mut live = Params {
+            mode: Mode::Indexed,
+            effects: vec![
+                glow(1, 21.),
+                Effect {
+                    id: 2,
+                    ..Effect::new(EffectKind::Crt)
+                },
+            ],
+            ..Default::default()
+        };
+        let mut t = Timeline::default();
+        let mut first = variation();
+        first.params.effects = vec![glow(1, 42.), glow(2, 73.)];
+        let a = Property::effect(&first.params.effects[0], Field::Amount);
+        let b = Property::effect(&first.params.effects[1], Field::Amount);
+        let unrelated = Property::effect(&live.effects[1], Field::Amount);
+        t.transitions.keys.insert(0, first.clone());
+        let inks = [Swatch::new([1; 3])];
+        assert_eq!(palette_snapshot(&live, &t, Some(&inks)), Ok(None));
+        let mut second = first.clone();
+        second.params.mode = Mode::Indexed;
+        second.params.effects.reverse();
+        t.transitions.keys.insert(3, second);
+        assert_eq!(
+            palette_snapshot(&live, &t, Some(&inks)),
+            Ok(Some(inks.as_slice()))
+        );
+        let choices = available_properties(&live, &t);
+        assert_eq!(choices.iter().filter(|&&p| p == a).count(), 1);
+        assert!(choices.contains(&b));
+        assert!(!choices.contains(&unrelated));
+        assert!(!supports_property(&live, b));
+        assert_ne!(property_label(a, &live, &t), property_label(b, &live, &t));
+        t.tracks.push(Track::new(b));
+        assert!(Recording::prepare(&t, &live, None).is_err());
+        live.effects.insert(0, glow(2, 67.));
+        live.effects.pop();
+        Recording::prepare(&t, &live, None)
+            .unwrap()
+            .record(&mut t, 3, &live);
+        assert_eq!(t.tracks[0].keys[&3], 67.);
+        let reopened: Timeline = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        let frame = reopened
+            .variation_frame(&live, 3)
+            .unwrap()
+            .single_look()
+            .unwrap();
+        assert_eq!(frame.effects[0].id, 2);
+        assert_eq!(frame.effects[0].amount, 67.);
+        assert_eq!(frame.effects[1].amount, 42.);
+    }
+
+    #[test]
+    fn pending_palette_blocks_all_active_keys_and_dormant_palettes_are_untouched() {
+        let mut t = Timeline::default();
+        t.tracks.push(Track::new(Property::Black));
+        let mut live = Params {
+            mode: Mode::Indexed,
+            black: 12.,
+            ..Default::default()
+        };
+        let mut inks = [[0; 3], [64; 3], [128; 3], [255; 3]].map(Swatch::new);
+        inks[1].off = true;
+        inks[2].merged = Some(0);
+        inks[2].print = inks[0].print;
+        let first = palette_snapshot(&live, &t, Some(&inks)).unwrap().unwrap();
+        t.palette.keys.insert(0, first.to_vec());
+        assert!(Recording::prepare(&t, &live, None).is_err());
+        assert!(t.tracks[0].keys.is_empty());
+        inks[0].print = [20; 3];
+        inks[2].print = inks[0].print;
+        Recording::prepare(&t, &live, Some(&inks))
+            .unwrap()
+            .record(&mut t, 5, &live);
+        assert_eq!(t.palette.keys[&5], inks);
+        assert_ne!(t.palette.keys[&0], inks);
+        assert!(live.palette.is_none());
+        live.mode = Mode::Tonal;
+        live.palette = Some(vec![Swatch::new([200; 3])]);
+        live.black = 18.;
+        Recording::prepare(&t, &live, live.palette.as_deref())
+            .unwrap()
+            .record(&mut t, 5, &live);
+        assert_eq!(t.palette.keys[&5], inks);
+        assert_eq!(t.tracks[0].keys[&5], 18.);
+    }
+
+    #[test]
     fn set_key_only_records_parameters_while_remove_key_clears_all_lanes_here() {
         let mut t = Timeline::default();
         t.tracks.push(Track::new(Property::Angle));
-        t.transitions.keys.insert(3, variation());
         t.palette.keys.insert(3, vec![]);
         let params = Params {
+            mode: Mode::Indexed,
+            algorithm: Algorithm::Dots45,
             angle: 12.,
             palette: Some(vec![Swatch::new([127; 3])]),
             ..Default::default()
         };
-        record(&mut t, 3, &params);
-        record(&mut t, 4, &params);
+        let mut look = variation();
+        look.params = params.clone();
+        t.transitions.keys.insert(3, look.clone());
+        for frame in [3, 4] {
+            Recording::prepare(&t, &params, params.palette.as_deref())
+                .unwrap()
+                .record(&mut t, frame, &params);
+        }
         assert_eq!(t.transitions.keys.len(), 1);
-        assert_eq!(t.transitions.keys[&3], variation());
+        assert_eq!(t.transitions.keys[&3], look);
         remove(&mut t, 3);
         assert!(t.transitions.keys.is_empty());
         assert!(!t.tracks[0].keys.contains_key(&3));

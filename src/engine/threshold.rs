@@ -171,11 +171,7 @@ fn reading_point(field: &Field, x: usize, y: usize, (fx, fy): (f64, f64)) -> (f6
 }
 
 fn response(p: &Params, dark_ink: bool) -> (f64, f64) {
-    let scale = if p.mode == Mode::Tonal {
-        1.0
-    } else {
-        (p.spread / 100.0 * 1.25).clamp(0.0, 1.0)
-    };
+    let scale = spread_strength(p);
     if !p.algorithm.is_fine() {
         return (0., scale);
     }

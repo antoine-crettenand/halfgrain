@@ -16,7 +16,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, path::Path};
 pub use video::{
-    VideoReader, lossless_mp4_available, movie_export_available, poster, video_timing,
+    MovieIdentity, VideoReader, linked_poster, lossless_mp4_available, movie_export_available,
+    poster, video_timing,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +89,8 @@ pub enum Mp4Quality {
 #[serde(default, deny_unknown_fields)]
 pub struct Timeline {
     pub clip: Option<Clip>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub movie_identity: Option<MovieIdentity>,
     pub frames: usize,
     pub start_frame: usize,
     pub fps: usize,
@@ -114,6 +117,7 @@ pub struct PaletteKey<'a> {
     animate_seed: bool,
     seamless: bool,
     clip: Option<Cow<'a, Clip>>,
+    movie_identity: Option<MovieIdentity>,
     tracks: Cow<'a, [Track]>,
 }
 impl PaletteKey<'_> {
@@ -129,6 +133,7 @@ impl PaletteKey<'_> {
             fps: self.fps,
             animate_seed: self.animate_seed,
             seamless: self.seamless,
+            movie_identity: self.movie_identity,
             clip: self.clip.map(|clip| Cow::Owned(clip.into_owned())),
             tracks: Cow::Owned(self.tracks.into_owned()),
         }
@@ -162,6 +167,7 @@ impl Default for Timeline {
     fn default() -> Self {
         Self {
             clip: None,
+            movie_identity: None,
             frames: 72,
             start_frame: 0,
             fps: 24,
@@ -275,10 +281,6 @@ impl Timeline {
         })
     }
 
-    pub fn next_effect_id(&self, effects: &[Effect]) -> u32 {
-        Self::allocate_effect_id(effects, [self])
-    }
-
     pub fn allocate_effect_id<'a>(
         effects: impl IntoIterator<Item = &'a Effect>,
         timelines: impl IntoIterator<Item = &'a Timeline>,
@@ -314,6 +316,11 @@ impl Timeline {
         }
         if !self.transitions.settings.valid() {
             return Err("Invalid variation transition settings".into());
+        }
+        if let Some(id) = self.movie_identity
+            && !self.clip.as_ref().is_some_and(|c| id.fits(c))
+        {
+            return Err("Invalid linked movie details".into());
         }
         if let Some(c) = &self.clip
             && (!(1..=120).contains(&c.fps)
@@ -376,18 +383,20 @@ impl Timeline {
         let (frame, period) = self.position(frame);
         let n = self.output_frames().max(1);
         let mut p = base.clone();
-        p.time = frame as f64 / self.fps.max(1) as f64;
-        if period.is_some() && p.temporal.kind != engine::temporal::MotionKind::Off {
-            let speed = p.temporal.speed;
-            if speed != 0. {
-                let cycles = (speed.abs() * n as f64 / self.fps.max(1) as f64)
-                    .round()
-                    .max(1.);
-                p.time = ((frame - self.start_frame) as f64 * cycles % n as f64)
-                    / n as f64
-                    / speed.abs();
+        let clock = |kind, speed: f64| {
+            let fps = self.fps.max(1) as f64;
+            if period.is_none() || kind == engine::temporal::MotionKind::Off || speed == 0. {
+                return frame as f64 / fps;
             }
-        }
+            let cycles = (speed.abs() * n as f64 / fps).round().max(1.);
+            ((frame - self.start_frame) as f64 * cycles % n as f64) / n as f64 / speed.abs()
+        };
+        let motion = &mut p.temporal;
+        p.time = clock(motion.kind, motion.speed);
+        motion.other_time = (period.is_some()
+            && motion.inks.filtered(p.mode)
+            && motion.other.kind != engine::temporal::MotionKind::Off)
+            .then(|| clock(motion.other.kind, motion.other.speed));
         for track in &self.tracks {
             if let Some(v) = track.sample(frame, period) {
                 track.property.set(&mut p, v);
@@ -462,6 +471,7 @@ impl Timeline {
             animate_seed: self.animate_seed,
             seamless: self.seamless,
             clip: self.clip.as_ref().map(Cow::Borrowed),
+            movie_identity: self.movie_identity,
             tracks: Cow::Borrowed(&self.tracks),
         })
     }
@@ -476,6 +486,14 @@ impl Timeline {
             return Ok(None);
         }
         let video = self.clip.as_ref().map(|c| c.path.as_path());
+        let identity = match (self.movie_identity, video) {
+            (Some(id), Some(path)) => {
+                id.check_file(path)?;
+                Some(id)
+            }
+            (None, Some(_)) => self.movie_for_export(&cancelled)?,
+            _ => None,
+        };
         let count = self.output_frames();
         let n = PALETTE_FRAMES.min(count).max(1);
         let picks: Vec<usize> = (0..n)
@@ -503,9 +521,10 @@ impl Timeline {
             let picture = match (&still, video) {
                 (Some(s), _) => s,
                 (None, Some(path)) => {
-                    let mut reader = VideoReader::open(path, size, self.fps, first + frame, 1)?;
+                    let mut reader =
+                        VideoReader::open_linked(path, size, self.fps, first + frame, 1, identity)?;
                     let mut bytes = Vec::new();
-                    reader.read(&mut bytes)?;
+                    reader.read_until(&mut bytes, &cancelled)?;
                     decoded = Source::new(src.width, src.height, size.0, size.1, &bytes);
                     &decoded
                 }

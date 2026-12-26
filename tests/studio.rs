@@ -77,7 +77,6 @@ fn projects_round_trip_and_detect_mismatches() {
             params: p,
             variations: vec![Variation {
                 name: "Before".into(),
-                created: 13,
                 params: Params {
                     algorithm: Algorithm::TypeHalftone,
                     glyph_text: "GENÈVE ".into(),
@@ -471,7 +470,7 @@ fn strict_parameters_and_effect_identity() {
         })],
         ..Default::default()
     };
-    assert_ne!(t.next_effect_id(&[]), 1);
+    assert_ne!(Timeline::allocate_effect_id([], [&t]), 1);
 }
 
 #[test]

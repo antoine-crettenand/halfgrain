@@ -1,4 +1,7 @@
-use super::{Adjusted, BASE_SIDE, Plane, Source, detail, filters, hash, lum, resample_with};
+use super::{
+    Adjusted, BASE_SIDE, Plane, Source, composition::CellAxis, detail, filters, hash, lum,
+    resample_with,
+};
 use crate::motion::{TransitionKind, TransitionSettings};
 use rayon::prelude::*;
 use std::ops::Range;
@@ -7,6 +10,7 @@ use std::ops::Range;
 pub(super) struct Order {
     size: (usize, usize),
     grid: (usize, usize),
+    aligned: Option<[CellAxis; 2]>,
     columns: Vec<(usize, Range<usize>)>,
     times: Vec<u16>,
 }
@@ -19,11 +23,6 @@ impl Order {
         let cells = |n: usize| (n as f64 / step).round().max(1.) as usize;
         let (cols, rows) = (cells(src.width), cells(src.height));
         let grid = (cols, rows);
-        let edge = |x: usize| (x * size.0 + cols / 2) / cols;
-        let columns = (0..cols)
-            .map(|x| (x, edge(x)..edge(x + 1)))
-            .filter(|(_, span)| !span.is_empty())
-            .collect();
         let tones = match settings.kind {
             Darks | Lights | Detail => percentiles(src, grid, settings.kind == Detail),
             _ => Plane::new(),
@@ -54,8 +53,17 @@ impl Order {
         Self {
             size,
             grid,
-            columns,
+            aligned: None,
+            columns: columns(size.0, cols, None),
             times,
+        }
+    }
+
+    // A Pixel size track can change the grid without changing the source or reveal order.
+    pub(super) fn align(&mut self, axes: Option<[CellAxis; 2]>) {
+        if self.aligned != axes {
+            self.columns = columns(self.size.0, self.grid.0, axes.map(|a| a[0]));
+            self.aligned = axes;
         }
     }
 
@@ -77,8 +85,7 @@ impl Order {
             .zip(second.par_chunks(w))
             .enumerate()
             .for_each(|(y, (a, b))| {
-                // Sample at pixel centres, rounding cell edges the same way on both axes.
-                let row = ((2 * y + 1) * rows - 1) / (2 * h);
+                let row = index(y, h, rows, self.aligned.map(|a| a[1]));
                 let times = &self.times[row * cols..][..cols];
                 for (x, span) in &self.columns {
                     if times[*x] < cutoff {
@@ -87,6 +94,29 @@ impl Order {
                 }
             });
     }
+}
+
+// Sample the reveal once per shared print cell. With unrelated grids keep
+// sampling at output pixel centres, including the original tie break.
+fn index(i: usize, pixels: usize, count: usize, axis: Option<CellAxis>) -> usize {
+    let (centre, extent) = axis.map_or((2 * i + 1, 2 * pixels), |a| a.centre(i, pixels));
+    (centre * count - 1) / extent
+}
+
+fn columns(width: usize, cols: usize, axis: Option<CellAxis>) -> Vec<(usize, Range<usize>)> {
+    let mut spans = Vec::with_capacity(cols.min(width));
+    let mut start = 0;
+    let mut column = index(0, width, cols, axis);
+    for x in 1..width {
+        let next = index(x, width, cols, axis);
+        if next != column {
+            spans.push((column, start..x));
+            start = x;
+            column = next;
+        }
+    }
+    spans.push((column, start..width));
+    spans
 }
 
 fn scatter(x: usize, y: usize) -> f64 {

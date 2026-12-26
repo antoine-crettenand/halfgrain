@@ -254,6 +254,106 @@ fn a_new_palette_track_supersedes_a_captured_reference() {
 }
 
 #[test]
+fn merged_palette_keys_keep_source_matching_and_print_the_owner() {
+    use halfgrain::engine::Quality;
+    use halfgrain::motion::Format;
+    use std::{fs, sync::Arc};
+
+    let red = [255, 0, 0];
+    let mut separate = [[0; 3], red, [255; 3]].map(Swatch::new).to_vec();
+    separate[1].print = [0, 0, 255];
+    let mut merged = separate.clone();
+    merged[1].merged = Some(0);
+    merged[1].print = [0; 3];
+    let src = Arc::new(Source::new(8, 8, 8, 8, &[255, 0, 0, 255].repeat(64)));
+    let mut base = Params {
+        mode: Mode::Indexed,
+        algorithm: Algorithm::Bayer4,
+        locked: vec![red],
+        output: Output::Source,
+        ..Default::default()
+    };
+    base.split.enabled = true;
+    base.split.kind = SplitKind::Detail;
+    base.split.sensitivity = 0.;
+    base.set_pattern_for(
+        0,
+        true,
+        &Params {
+            algorithm: Algorithm::Ascii,
+            ..Default::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("hg-merged-{}", std::process::id()));
+    for reverse in [false, true] {
+        for recolour in [false, true] {
+            let mut t = Timeline {
+                frames: 5,
+                format: Format::Frames,
+                ..Default::default()
+            };
+            t.palette.ease = Ease::Linear;
+            t.palette.recolour = recolour;
+            let key = if reverse { 4 } else { 0 };
+            t.palette.keys.insert(key, merged.clone());
+            t.palette.keys.insert(4 - key, separate.clone());
+            t.export_until(&src, &base, &dir, |_| {}, || false).unwrap();
+            for frame in 0..5 {
+                let p = t.sample(&base, frame);
+                let inks = t.palette.value(frame).unwrap();
+                assert_eq!(p.palette.as_ref().unwrap(), &inks);
+                assert_eq!(inks[1].source, red);
+                assert_eq!(p.locked, [red]);
+                let owner = if recolour {
+                    !reverse
+                } else {
+                    (frame < 2) != reverse
+                };
+                assert_eq!(inks[1].merged, owner.then_some(0));
+                if owner {
+                    assert_eq!(inks[1].print, inks[0].print);
+                    let mut binary = p.clone();
+                    binary.split.sensitivity = 100.;
+                    let glyphs = RenderRequest::production(&src, &binary, Output::Source)
+                        .render()
+                        .unwrap();
+                    assert!(
+                        glyphs
+                            .px
+                            .iter()
+                            .all(|&v| [[0; 3], [255; 3]].contains(&unpack(v)))
+                    );
+                } else if frame == 4 - key {
+                    assert_eq!(inks[1].print, [0, 0, 255]);
+                }
+                let expected = inks[1].print;
+                let preview = RenderRequest::preview(&src, &p, Quality::Full, 1024)
+                    .render()
+                    .unwrap();
+                assert!(preview.px.iter().all(|&px| unpack(px) == expected));
+                let png = image::open(dir.join(format!("{:06}.png", frame + 1)))
+                    .unwrap()
+                    .into_rgb8();
+                assert!(png.pixels().all(|px| px.0 == expected));
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    merged[0].off = true;
+    let mut track = halfgrain::motion::PaletteTrack::default();
+    track.keys.insert(0, merged);
+    track.keys.insert(4, vec![Swatch::new([89; 3])]);
+    for recolour in [false, true] {
+        track.recolour = recolour;
+        let inks = track.value(1).unwrap();
+        assert!(inks[1].off);
+        assert_eq!(inks[1].print, inks[0].print);
+        assert_eq!(track.value(4).unwrap().len(), if recolour { 3 } else { 1 });
+    }
+}
+
+#[test]
 fn recolour_keeps_first_slots_and_falls_back_for_short_palettes() {
     let mut t = palette_loop();
     t.palette.keys.get_mut(&0).unwrap()[1].off = true;
@@ -308,6 +408,12 @@ fn seamless_samples_wrap_tracks_and_fit_motion_without_changing_settings() {
 fn seamless_png_sequence_matches_preview_including_last_frame() {
     let t = palette_loop();
     check_png_range(&t, &grid_diffusion());
+    let mut ink_split = grid_diffusion();
+    ink_split.temporal.kind = MotionKind::Shimmer;
+    ink_split.temporal.inks.toggle(Mode::Indexed, 1);
+    ink_split.temporal.other.kind = MotionKind::Drift;
+    ink_split.temporal.other.speed = -2.;
+    check_png_range(&t, &ink_split);
     for kind in [SplitKind::Tone, SplitKind::Detail] {
         check_png_range(&t, &split_diffusion(kind, Algorithm::GridDiffusion, true));
     }
@@ -602,6 +708,53 @@ fn starting_frame_must_leave_at_least_one_output_frame() {
         t.start_frame = start;
         assert_eq!(t.validate().is_ok(), start < 72);
         assert_eq!(t.output_frames(), 72usize.saturating_sub(start));
+    }
+}
+
+#[test]
+fn trimmed_seamless_numeric_and_palette_tracks_hold_the_last_prior_key() {
+    let mut t = Timeline {
+        frames: 8,
+        start_frame: 4,
+        seamless: true,
+        smoothing: 50.,
+        ..Default::default()
+    };
+    let p = Params {
+        mode: Mode::Indexed,
+        ..Default::default()
+    };
+    let src = grey();
+    let mut track = Track::new(Property::Hue);
+    track.ease = Ease::Linear;
+    t.tracks.push(track);
+    assert_eq!(t.sample(&p, 4).palette, None);
+    t.tracks[0].keys.extend([(0, 0.), (3, 30.)]);
+    t.palette.ease = Ease::Linear;
+    let inks = |v| vec![Swatch::new([v; 3]), Swatch::new([255; 3])];
+    t.palette.keys.extend([(0, inks(0)), (3, inks(30))]);
+    let reference = t.smoothing_reference(&src, &p, None, None).unwrap();
+    assert_eq!(reference.hue, 30.);
+    for repeat in Repeat::ALL {
+        t.tracks[0].repeat = repeat;
+        t.palette.repeat = repeat;
+        let mut saved: Timeline = serde_json::from_slice(&serde_json::to_vec(&t).unwrap()).unwrap();
+        assert_eq!(saved.sample(&p, 1).hue, 10.);
+        assert_eq!(
+            saved.smoothing_reference(&src, &p, None, None).unwrap(),
+            reference
+        );
+        for frame in 4..12 {
+            let held = saved.sample(&p, frame);
+            assert_eq!(held.hue, 30.);
+            assert_eq!(held.palette, Some(inks(30)));
+        }
+        saved.palette.keys.insert(6, inks(60));
+        assert_eq!(saved.sample(&p, 4).palette, Some(inks(60)));
+        saved.palette.keys.insert(7, inks(90));
+        assert_eq!(saved.sample(&p, 4).palette, saved.sample(&p, 8).palette);
+        saved.seamless = false;
+        assert_eq!(saved.sample(&p, 4).hue, saved.tracks[0].value(4).unwrap());
     }
 }
 

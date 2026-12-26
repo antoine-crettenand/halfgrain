@@ -511,9 +511,29 @@ fn bounded(x: f64, min: f64, max: f64, fallback: f64) -> f64 {
 
 pub fn sanitise_swatches(palette: &mut Vec<Swatch>) {
     palette.truncate(256);
-    let visible: Vec<_> = palette.iter().map(|s| s.merged.is_none()).collect();
+    sync_merged_swatches(palette);
+}
+
+/// Keep each matching source in its own slot, but print it as its visible owner.
+pub fn sync_merged_swatches(palette: &mut [Swatch]) {
+    if palette.iter().all(|s| s.merged.is_none()) {
+        return;
+    }
+    // Snapshot ownership before removing invalid references, so chains and
+    // cycles cannot turn into valid merges just because of their slot order.
+    let owners: Vec<_> = palette
+        .iter()
+        .map(|s| s.merged.is_none().then_some((s.print, s.off)))
+        .collect();
     for s in palette {
-        s.merged = s.merged.filter(|&to| visible.get(to) == Some(&true));
+        if let Some(to) = s.merged {
+            if let Some(&Some((print, off))) = owners.get(to) {
+                s.print = print;
+                s.off = off;
+            } else {
+                s.merged = None;
+            }
+        }
     }
 }
 
@@ -527,7 +547,7 @@ pub fn hex([r, g, b]: Rgb) -> String {
     format!("{r:02x}{g:02x}{b:02x}")
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenMap {
     pub width: usize,

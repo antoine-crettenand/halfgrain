@@ -73,14 +73,20 @@ xcrun clang -fobjc-arc -framework AppKit macos/DocumentsTest.m -o "$work/Documen
 "$work/DocumentsTest"
 echo "Verified Halfgrain $version, icons, notices, document events and signed bundle"
 ffmpeg -nostdin -v error -f lavfi -i testsrc2=size=96x64:rate=10:duration=1 -c:v libx264 "$work/check.mp4"
-PATH=/usr/bin:/bin "$helper" probe "$work/check.mp4" | awk '$1 == 10 && $2 == 1 {ok=1} END{exit !ok}'
+PATH=/usr/bin:/bin "$helper" probe "$work/check.mp4" | awk '$1 == 10 && $2 == 1 && $3 == 96 && $4 == 64 && $5 == 0 {ok=1} END{exit !ok}'
+ffmpeg -nostdin -v error -itsoffset 0.5 -f lavfi -i testsrc2=size=96x64:rate=10:duration=1 \
+    -f lavfi -i anullsrc=r=48000:d=1.5 -c:v libx264 -bf 0 -fps_mode passthrough -c:a pcm_s16le "$work/delayed.mov"
+PATH=/usr/bin:/bin "$helper" probe "$work/delayed.mov" | awk '$1 == 10 && $2 == 1 && $5 == 0.5 {ok=1} END{exit !ok}'
+xcrun swiftc -target "$arch-apple-macosx11.0" -module-cache-path "$root/swift-cache" \
+    macos/VideoTiming.swift macos/VideoTimingTest.swift -o "$work/VideoTimingTest"
+"$work/VideoTimingTest" "$work/delayed.mov"
 echo "Verified AVFoundation timing without external video tools"
 if [[ "${1:-}" == "--probe-only" ]]; then exit 0; fi
-cargo test --locked --bin halfgrain --test studio --no-run --message-format=json > "$work/tests.jsonl"
+cargo test --locked --bin halfgrain --test studio --test movie_timing --no-run --message-format=json > "$work/tests.jsonl"
 python3 - "$work" <<'PY'
 import json, os, pathlib, shutil, subprocess, sys
 work = pathlib.Path(sys.argv[1])
-tests = {"studio": "movie_roundtrip", "halfgrain": "workspace::tests::timeline::trim_and_play_video"}
+tests = {"studio": "movie_roundtrip", "movie_timing": "trim_preserves_flash_and_click", "halfgrain": "workspace::tests::timeline::trim_and_play_video"}
 executables = {}
 for row in (work / "tests.jsonl").read_text().splitlines():
     item = json.loads(row)
@@ -103,13 +109,13 @@ for name, test in tests.items():
         if result.returncode or "1 passed" not in result.stdout:
             print(result.stderr, file=sys.stderr)
             failed = True
-            break
+            continue
         for line in result.stderr.splitlines():
             if name != "studio" or line != "Video ended before the requested frame":
                 print(line, file=sys.stderr)
 
 if not failed:
-    print("Verified native movie export, short-input rejection, trim and playback")
+    print("Verified native movie export, short-input rejection, track offsets, trim and playback")
     sys.exit(0)
 
 print("Native integration failed. Checking codecs independently with the packaged helper.", flush=True)

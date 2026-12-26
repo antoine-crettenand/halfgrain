@@ -23,6 +23,7 @@ pub enum Property {
     Gain,
     Drift,
     Motion,
+    RemainingMotion,
     Effect {
         id: u32,
         kind: EffectKind,
@@ -31,7 +32,7 @@ pub enum Property {
 }
 
 impl Property {
-    pub const BASIC: [Property; 17] = [
+    pub const BASIC: [Property; 18] = [
         Property::Size,
         Property::Pixel,
         Property::Angle,
@@ -49,6 +50,7 @@ impl Property {
         Property::Gain,
         Property::Drift,
         Property::Motion,
+        Property::RemainingMotion,
     ];
 
     pub fn effect(effect: &Effect, field: Field) -> Self {
@@ -84,7 +86,9 @@ impl Property {
             Self::Spread => "Spread",
             Self::Gain => "Ink gain",
             Self::Drift => "Ink drift",
+            Self::Motion if p.temporal.inks.filtered(p.mode) => "Selected strength",
             Self::Motion => "Motion strength",
+            Self::RemainingMotion => "Remaining strength",
             Self::Effect { field, .. } => {
                 return match p.effects.iter().find(|e| Self::effect(e, field) == self) {
                     Some(e) => {
@@ -118,6 +122,7 @@ impl Property {
             Self::Gain => p.print.gain,
             Self::Drift => p.print.drift,
             Self::Motion => p.temporal.amount,
+            Self::RemainingMotion => p.temporal.other.amount,
             Self::Effect { field, .. } => p
                 .effects
                 .iter()
@@ -145,6 +150,7 @@ impl Property {
             Self::Gain => &mut p.print.gain,
             Self::Drift => &mut p.print.drift,
             Self::Motion => &mut p.temporal.amount,
+            Self::RemainingMotion => &mut p.temporal.other.amount,
             Self::Effect { field, .. } => match p
                 .effects
                 .iter_mut()

@@ -401,7 +401,7 @@ mod tests {
         test.app.worker.open(vec![
             image.clone(),
             image,
-            "tests/fixtures/v2-embedded.halfgrain".into(),
+            "tests/fixtures/v3-embedded.halfgrain".into(),
         ]);
         test.wait("opening the image pair and project", |store| {
             store.docs.len() == 3
@@ -533,7 +533,7 @@ mod tests {
         app.sync_pattern_locks();
         app.record_edit(
             &test.ctx,
-            edit.with_new_link(app.doc().unwrap(), previous),
+            edit.with_lock_changes(app.doc().unwrap(), previous),
             true,
         );
 

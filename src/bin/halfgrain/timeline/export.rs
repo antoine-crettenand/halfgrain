@@ -24,8 +24,49 @@ pub(super) fn controls(
     }
 }
 
-fn format_controls(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>) -> bool {
-    let movies = movie_export_available();
+#[derive(Default)]
+pub(crate) struct Encoders(Option<Arc<std::sync::OnceLock<(bool, bool)>>>);
+
+impl Encoders {
+    #[cfg(test)]
+    pub(crate) fn resolved(&self) -> Option<(bool, bool)> {
+        self.0.as_ref()?.get().copied()
+    }
+
+    pub(crate) fn get(&mut self, worker: &Worker, ctx: &egui::Context) -> Option<(bool, bool)> {
+        self.probe(worker, ctx, || {
+            (movie_export_available(), lossless_mp4_available())
+        })
+    }
+
+    fn probe(
+        &mut self,
+        worker: &Worker,
+        ctx: &egui::Context,
+        check: impl FnOnce() -> (bool, bool) + Send + 'static,
+    ) -> Option<(bool, bool)> {
+        self.0
+            .get_or_insert_with(|| {
+                let result = Arc::new(std::sync::OnceLock::new());
+                let ready = result.clone();
+                let ctx = ctx.clone();
+                worker.spawn(move |_| {
+                    let _ = ready.set(check());
+                    ctx.request_repaint();
+                });
+                result
+            })
+            .get()
+            .copied()
+    }
+}
+
+fn format_controls(
+    ui: &mut Ui,
+    timeline: &mut Cow<'_, Timeline>,
+    encoders: Option<(bool, bool)>,
+) -> bool {
+    let (movies, available) = encoders.unwrap_or_default();
     let mut format = timeline.format;
     shared::row(ui, "Format", |ui| {
         ui.spacing_mut().item_spacing.x = design::SEGMENT_GAP;
@@ -41,7 +82,11 @@ fn format_controls(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>) -> bool {
             if ui
                 .add_enabled(movies || !kind.needs_movie_encoder(), button)
                 .on_hover_text(kind.hint())
-                .on_disabled_hover_text("Requires macOS video support or FFmpeg")
+                .on_disabled_hover_text(if encoders.is_none() {
+                    "Checking movie support…"
+                } else {
+                    "Requires macOS video support or FFmpeg"
+                })
                 .clicked()
             {
                 format = kind;
@@ -52,7 +97,6 @@ fn format_controls(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>) -> bool {
         timeline.to_mut().format = format;
     }
     if format == Format::Mp4 {
-        let available = lossless_mp4_available();
         shared::row(ui, "Quality", |ui| {
             ui.spacing_mut().item_spacing.x = design::SEGMENT_GAP;
             let width = (ui.available_width() - design::SEGMENT_GAP) / 2.;
@@ -67,9 +111,11 @@ fn format_controls(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>) -> bool {
                 );
                 if ui
                     .add_enabled(quality == Mp4Quality::Compatible || available, button)
-                    .on_disabled_hover_text(
-                        "Requires FFmpeg with libx264rgb. Restart after installation.",
-                    )
+                    .on_disabled_hover_text(if encoders.is_none() {
+                        "Checking movie support…"
+                    } else {
+                        "Requires FFmpeg with libx264rgb. Restart after installation."
+                    })
                     .clicked()
                     && quality != timeline.mp4_quality
                 {
@@ -78,7 +124,9 @@ fn format_controls(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>) -> bool {
             }
         });
     }
-    let warning = if timeline.lossless_mp4() && !lossless_mp4_available() {
+    let warning = if encoders.is_none() && format.needs_movie_encoder() {
+        Some("Checking movie support…")
+    } else if timeline.lossless_mp4() && !available {
         Some("Lossless requires FFmpeg with libx264rgb. Choose Compatible or PNG.")
     } else if !movies && format.needs_movie_encoder() {
         Some("Movie encoder unavailable. Choose GIF, WebP or PNG.")
@@ -106,15 +154,17 @@ pub(super) fn window(
     player: &mut Player,
     timeline: &mut Cow<'_, Timeline>,
     stretch: &mut bool,
-    source: &Source,
-    name: &str,
+    doc: &Doc,
     params: &mut Params,
+    encoders: Option<(bool, bool)>,
 ) -> Option<PathBuf> {
+    let source = &doc.source;
+    let name = &doc.name;
     let mut save = false;
     let modal = shared::dialog(ctx, "timeline render").show(ctx, |ui| {
         shared::header(ui, "Render", name);
         ui.separator();
-        let usable = format_controls(ui, timeline);
+        let usable = format_controls(ui, timeline, encoders);
         let mut first = timeline
             .variation_frame(params, timeline.start_frame)
             .and_then(|frame| frame.single_look())
@@ -239,6 +289,44 @@ impl App {
 mod tests {
     use super::render_status;
     use std::time::Duration;
+
+    #[test]
+    fn opening_render_queues_one_probe_and_keeps_stills_available() {
+        use super::*;
+        let ctx = egui::Context::default();
+        let (worker, _) = Worker::new(ctx.clone());
+        let mut state = Encoders::default();
+        let (send, receive) = std::sync::mpsc::channel();
+        let result = state.probe(&worker, &ctx, move || {
+            receive.recv_timeout(Duration::from_secs(5)).unwrap()
+        });
+        assert_eq!(result, None);
+        assert!(state.get(&worker, &ctx).is_none());
+        let timeline = Timeline {
+            mp4_quality: Mp4Quality::Lossless,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let mut t = Cow::Borrowed(&timeline);
+            for (capabilities, can_render) in [
+                (None, false),
+                (Some((false, false)), false),
+                (Some((true, false)), false),
+                (Some((true, true)), true),
+            ] {
+                assert_eq!(format_controls(ui, &mut t, capabilities), can_render);
+                assert_eq!(*t, timeline);
+            }
+            for format in [Format::Gif, Format::Webp, Format::Frames] {
+                t.to_mut().format = format;
+                assert!(format_controls(ui, &mut t, None));
+            }
+        });
+        output.textures_delta.clear();
+        send.send((true, false)).unwrap();
+        assert_eq!(state.0.as_ref().unwrap().wait(), &(true, false));
+        assert_eq!(state.get(&worker, &ctx), Some((true, false)));
+    }
 
     #[test]
     fn estimate_counts_the_current_frame_until_it_is_written() {

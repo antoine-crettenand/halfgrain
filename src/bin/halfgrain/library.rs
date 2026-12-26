@@ -6,6 +6,7 @@ use std::ops::{Deref, DerefMut};
 pub(super) struct Library<T> {
     entries: BTreeMap<String, T>,
     unread: BTreeMap<String, Value>,
+    damaged: Option<String>,
 }
 
 impl<T> Default for Library<T> {
@@ -13,6 +14,7 @@ impl<T> Default for Library<T> {
         Self {
             entries: BTreeMap::new(),
             unread: BTreeMap::new(),
+            damaged: None,
         }
     }
 }
@@ -30,6 +32,10 @@ impl<T> DerefMut for Library<T> {
 }
 
 impl<T> Library<T> {
+    pub(super) fn damaged(&self) -> bool {
+        self.damaged.is_some()
+    }
+
     pub(super) fn name_taken(&self, name: &str) -> bool {
         self.entries.contains_key(name) || self.unread.contains_key(name)
     }
@@ -37,7 +43,12 @@ impl<T> Library<T> {
 
 impl<T: Serialize + DeserializeOwned> Library<T> {
     pub(super) fn read(text: &str) -> Self {
-        let all: BTreeMap<String, Value> = serde_json::from_str(text).unwrap_or_default();
+        let Ok(all) = serde_json::from_str::<BTreeMap<String, Value>>(text) else {
+            return Self {
+                damaged: Some(text.to_owned()),
+                ..Self::default()
+            };
+        };
         let mut library = Self::default();
         for (name, value) in all {
             match T::deserialize(&value) {
@@ -55,6 +66,41 @@ impl<T: Serialize + DeserializeOwned> Library<T> {
         }
         serde_json::to_string(&all)
     }
+
+    pub(super) fn save(&mut self, storage: &mut dyn eframe::Storage, key: &str) {
+        if preserve(storage, key, &mut self.damaged)
+            && let Ok(text) = self.write()
+        {
+            storage.set_string(key, text);
+        }
+    }
+}
+
+// Storage has no error return. Verify the backup before replacing its source.
+pub(super) fn preserve(
+    storage: &mut dyn eframe::Storage,
+    key: &str,
+    damaged: &mut Option<String>,
+) -> bool {
+    let Some(raw) = damaged.as_deref() else {
+        return true;
+    };
+    let mut backup = format!("{key}_unreadable");
+    for n in 2.. {
+        match storage.get_string(&backup) {
+            Some(previous) if previous == raw => break,
+            Some(_) => backup = format!("{key}_unreadable_{n}"),
+            None => {
+                storage.set_string(&backup, raw.to_owned());
+                if storage.get_string(&backup).as_deref() != Some(raw) {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    *damaged = None;
+    true
 }
 
 pub(super) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {

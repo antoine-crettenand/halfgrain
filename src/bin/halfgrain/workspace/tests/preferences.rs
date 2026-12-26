@@ -28,6 +28,105 @@ fn launch(storage: &Memory, paths: Vec<PathBuf>) -> Desk {
 }
 
 #[test]
+fn malformed_libraries_are_archived_before_autosave_and_exit() {
+    let mut storage = Memory::default();
+    storage.set_string("palettes_unreadable", "existing".into());
+    storage.set_string("palettes", r#"{"Damaged":[ "#.into());
+    storage.set_string("user_settings", r#"["wrong shape"]"#.into());
+    let mut desk = launch(&storage, vec![]);
+    assert!(desk.app.status.contains("library"));
+    desk.app.palettes.saved.insert("New".into(), vec![]);
+    desk.app
+        .saved_settings
+        .insert("New".into(), Params::default());
+    desk.app.save(&mut storage);
+    desk.app.save(&mut storage);
+    for _ in 0..2 {
+        let mut next = launch(&storage, vec![]);
+        assert!(next.app.palettes.saved.contains_key("New"));
+        assert!(next.app.saved_settings.contains_key("New"));
+        assert!(!next.app.status.contains("library"));
+        next.app.save(&mut storage);
+    }
+    assert_eq!(
+        storage.get_string("palettes_unreadable").as_deref(),
+        Some("existing")
+    );
+    assert_eq!(
+        storage.get_string("palettes_unreadable_2").as_deref(),
+        Some(r#"{"Damaged":[ "#)
+    );
+    assert_eq!(
+        storage.get_string("user_settings_unreadable").as_deref(),
+        Some(r#"["wrong shape"]"#)
+    );
+    assert!(storage.get_string("palettes_unreadable_3").is_none());
+    assert!(storage.get_string("user_settings_unreadable_2").is_none());
+}
+
+#[test]
+fn failed_library_backup_blocks_only_the_damaged_key_and_can_retry() {
+    #[derive(Default)]
+    struct RejectBackup(Memory);
+    impl Storage for RejectBackup {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get_string(key)
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            if key != "palettes_unreadable" {
+                self.0.set_string(key, value);
+            }
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove_string(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    let mut storage = RejectBackup::default();
+    storage.set_string("palettes", "broken".into());
+    let mut desk = launch(&storage.0, vec![]);
+    desk.app.palettes.saved.insert("New".into(), vec![]);
+    desk.app
+        .saved_settings
+        .insert("Other".into(), Params::default());
+    desk.app.save(&mut storage);
+    assert_eq!(storage.get_string("palettes").as_deref(), Some("broken"));
+    assert!(
+        storage
+            .get_string("user_settings")
+            .unwrap()
+            .contains("Other")
+    );
+    desk.app.save(&mut storage.0);
+    assert_eq!(
+        storage.get_string("palettes_unreadable").as_deref(),
+        Some("broken")
+    );
+    assert!(storage.get_string("palettes").unwrap().contains("New"));
+}
+
+#[test]
+fn valid_and_partially_readable_libraries_need_no_backup() {
+    let mut storage = Memory::default();
+    storage.set_string("palettes", "{}".into());
+    storage.set_string(
+        "user_settings",
+        r#"{"Ink":{"invert":true},"Missing":{"future":1}}"#.into(),
+    );
+    let mut desk = launch(&storage, vec![]);
+    assert!(desk.app.saved_settings["Ink"].invert);
+    assert!(desk.app.saved_settings.name_taken("Missing"));
+    assert!(!desk.app.saved_settings.contains_key("Missing"));
+    desk.app.save(&mut storage);
+    assert!(storage.get_string("user_settings_unreadable").is_none());
+    assert!(storage.get_string("palettes_unreadable").is_none());
+    let saved: serde_json::Value =
+        serde_json::from_str(&storage.get_string("user_settings").unwrap()).unwrap();
+    assert_eq!(saved["Missing"]["future"], 1);
+}
+
+#[test]
 fn recovery_keeps_valid_neighbours_and_archives_the_rejected_input_once() {
     let mut storage = Memory::default();
     let raw = serde_json::json!({
@@ -261,7 +360,7 @@ fn pattern_defaults_survive_restart_and_an_intervening_project() {
     d.app.refresh();
     let mut project = launch(
         &save(&mut d),
-        vec!["tests/fixtures/v2-embedded.halfgrain".into()],
+        vec!["tests/fixtures/v3-embedded.halfgrain".into()],
     );
     let book = &mut project.app.store.editing().unwrap().0.book;
     assert!(book.pattern_locks.is_empty());

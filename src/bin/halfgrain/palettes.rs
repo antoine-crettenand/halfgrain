@@ -279,7 +279,7 @@ impl App {
         let p = &mut self.store.active.params;
         p.palette = palette;
         p.recolour_reference = None;
-        remap_ink_pairs(p, |_| None);
+        remap_ink_slots(p, |_| None);
     }
 
     pub(super) fn choose_palette(&mut self, pal: Option<Vec<Swatch>>) {
@@ -310,7 +310,8 @@ fn new_ink(pal: &[Swatch]) -> Swatch {
 }
 
 // All assignments refer to slots in the same palette, even while the split is off.
-fn remap_ink_pairs(p: &mut Params, remap: impl Fn(usize) -> Option<usize>) {
+fn remap_ink_slots(p: &mut Params, remap: impl Fn(usize) -> Option<usize>) {
+    p.temporal.inks.remap(Mode::Indexed, &remap);
     let [shadows, highlights] = &mut p.split.colours;
     for pair in [
         &mut p.ink_pair,
@@ -345,7 +346,7 @@ fn remove_ink(pal: &mut Vec<Swatch>, index: usize, p: &mut Params) -> bool {
     for s in &mut next {
         s.merged = s.merged.and_then(remap);
     }
-    remap_ink_pairs(p, remap);
+    remap_ink_slots(p, remap);
     *pal = next;
     true
 }
@@ -371,25 +372,33 @@ fn padlock(painter: &egui::Painter, swatch: Rect, rgb: Rgb) {
     painter.rect_stroke(shackle, 2.5, Stroke::new(1.2, ink), StrokeKind::Inside);
 }
 
+pub(super) fn effective_palette<'a>(
+    params: &'a Params,
+    extracted: Option<&'a [Swatch]>,
+) -> Option<&'a [Swatch]> {
+    if params.mode != Mode::Indexed {
+        return None;
+    }
+    params
+        .palette
+        .as_deref()
+        .or(extracted)
+        .filter(|inks| !inks.is_empty())
+}
+
 impl App {
+    pub(super) fn extraction_ready(&self) -> bool {
+        !self.preview.pending()
+            && !self.previewing_variations()
+            && !self.studio.player.extracting_inks()
+    }
+
     pub(crate) fn current_palette(&self) -> Option<&[Swatch]> {
-        let p = &self.store.active.params;
-        if p.mode != Mode::Indexed {
-            return None;
-        }
-        p.palette
+        let extracted = self
+            .extracted
             .as_deref()
-            .or_else(|| {
-                if self.preview.pending()
-                    || self.previewing_variations()
-                    || self.studio.player.extracting_inks()
-                {
-                    None
-                } else {
-                    self.extracted.as_deref()
-                }
-            })
-            .filter(|inks| !inks.is_empty())
+            .filter(|_| self.extraction_ready());
+        effective_palette(&self.store.active.params, extracted)
     }
 
     pub(super) fn palette_ui(&mut self, ui: &mut Ui) {
@@ -618,7 +627,7 @@ impl App {
                 return false;
             }
             merge(pal, &from, i);
-            remap_ink_pairs(&mut self.store.active.params, |slot| {
+            remap_ink_slots(&mut self.store.active.params, |slot| {
                 Some(if from.contains(&slot) { i } else { slot })
             });
             self.selected = vec![i];

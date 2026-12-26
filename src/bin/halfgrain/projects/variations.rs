@@ -1,8 +1,6 @@
 use super::*;
 use crate::timeline::transitions;
-use halfgrain::engine::temporal::MotionKind;
 use halfgrain::motion::{TransitionKind, TransitionTrack};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 impl Book {
     pub(crate) fn end_comparison(&mut self, mode: &mut Preview) {
@@ -28,16 +26,13 @@ impl App {
     }
 
     pub(crate) fn capture(&mut self, params: Params) -> Option<u64> {
-        let motion = params.temporal.kind;
+        let motion = transitions::motion_label(&params);
         let name = format!("{} {}", params.algorithm.label(), self.doc()?.book.next + 1);
         let key = self.add_variation(&name, params)?;
-        self.workspace
-            .feedback
-            .notify(if motion == MotionKind::Off {
-                "Variation captured".to_owned()
-            } else {
-                format!("Captured · {}", motion.label())
-            });
+        self.workspace.feedback.notify(match motion {
+            Some(label) => format!("Captured · {label}"),
+            None => "Variation captured".to_owned(),
+        });
         Some(key)
     }
 
@@ -52,14 +47,7 @@ impl App {
         b.variations.push(VariationEntry {
             key,
             thumb: None,
-            data: Variation {
-                name,
-                params,
-                created: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            },
+            data: Variation { name, params },
         });
         b.history.record(history::Edit::Remove(key), editor);
         Some(key)

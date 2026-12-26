@@ -508,19 +508,29 @@ pub(super) fn sized_segment<'a>(
 }
 
 pub(super) fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
+    segments_with_help(ui, value, options, None);
+}
+
+pub(super) fn segments_with_help<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    help: Option<fn(T) -> &'static str>,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = design::SEGMENT_GAP;
         let w = (ui.available_width() - design::SEGMENT_GAP * (options.len() - 1) as f32)
             / options.len() as f32;
         for (v, text) in options {
-            if ui
-                .add_sized(
-                    [w, ui.spacing().interact_size.y.max(24.)],
-                    segment(*value == *v, *text),
-                )
-                .clicked()
-            {
+            let response = ui.add_sized(
+                [w, ui.spacing().interact_size.y.max(24.)],
+                segment(*value == *v, *text),
+            );
+            if response.clicked() {
                 *value = *v;
+            }
+            if let Some(hint) = help {
+                response.on_hover_text(hint(*v));
             }
         }
     });

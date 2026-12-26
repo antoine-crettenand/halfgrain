@@ -14,7 +14,7 @@ If you like where it’s going, save a `.halfgrain` project with **⌘S**. You c
 
 ## Build it on your Mac
 
-You’ll need Rust 1.92 or newer and the Xcode Command Line Tools. Run these commands from the project folder.
+You’ll need Rust 1.95 or newer and the Xcode Command Line Tools. Run these commands from the project folder.
 
 ```sh
 ./scripts/build-macos.sh
@@ -23,6 +23,6 @@ open target/release/Halfgrain.app
 
 The app comes with native video support. If you have FFmpeg and ffprobe installed, Halfgrain will use them for a wider range of formats.
 
-**Development build** · This build reads and writes version 2 projects. Use an earlier build to open version 1 files.
+**Development build** · This build reads and writes version 3 projects. Use the matching earlier build to open version 1 or 2 files.
 
 [User guide](docs/guide.md) · [Development notes](docs/development.md) · [MIT license](LICENSE) · [Third-party notices](notices/README.md)

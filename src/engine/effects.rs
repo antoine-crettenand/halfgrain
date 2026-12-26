@@ -34,6 +34,36 @@ pub fn ink_choices(p: &Params, palette: Option<&[Swatch]>) -> Vec<Rgb> {
     }
 }
 
+/// Keep the original slot numbers, including inks that cannot print in this look.
+/// A split with one unrestricted pass can still print every active palette ink.
+pub fn separation_slots(p: &Params, palette: Option<&[Swatch]>) -> Vec<Option<Rgb>> {
+    if p.mode != Mode::Indexed {
+        return ink_choices(p, palette).into_iter().map(Some).collect();
+    }
+    let inks = palette.unwrap_or_default();
+    if p.two_colour() {
+        let mut slots = vec![None; inks.len()];
+        let mut add = |pair| {
+            if let Some(indices) = indexed_pair(inks, pair) {
+                for i in indices {
+                    slots[i] = Some(inks[i].print);
+                }
+            }
+        };
+        if p.split_enabled() {
+            add(p.split_ink_pair(false));
+            add(p.split_ink_pair(true));
+        } else {
+            add(p.ink_pair);
+        }
+        return slots;
+    }
+    let all_off = inks.iter().all(|s| s.off);
+    inks.iter()
+        .map(|s| (s.merged.is_none() && (all_off || !s.off)).then_some(s.print))
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EffectKind {
@@ -254,7 +284,7 @@ impl EffectKind {
                     95.,
                     0.,
                     "%",
-                    "Light retained from the previous frame during playback and animation export",
+                    "Retains light from the previous frame during playback and animation export. Trails reset on seek and at the start of each loop, even with Seamless loop on. Variation transitions pause persistence.",
                 ),
             ],
             Self::Erosion => [

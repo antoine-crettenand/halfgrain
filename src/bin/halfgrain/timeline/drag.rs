@@ -222,7 +222,6 @@ mod tests {
                 frame,
                 Variation {
                     name: name.into(),
-                    created: 0,
                     params: Params::default(),
                 },
             );

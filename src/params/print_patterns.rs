@@ -229,6 +229,19 @@ impl Algorithm {
 }
 
 impl Params {
+    pub(crate) fn screen_slots(&mut self) -> impl Iterator<Item = &mut Option<ScreenMap>> {
+        let o = &mut self.overprint;
+        let passes = [
+            &mut self.split.highlights,
+            &mut o.second,
+            &mut o.third,
+            &mut o.fourth,
+            &mut o.inactive_primary,
+        ];
+        std::iter::once(&mut self.screen)
+            .chain(passes.into_iter().flatten().map(|pass| &mut pass.screen))
+    }
+
     pub(super) fn sanitise_print_patterns(&mut self) {
         self.split.sanitise();
         self.overprint.sanitise();
@@ -328,6 +341,9 @@ impl Params {
         }
         *slots[count - 2] = None;
         self.overprint.inks.remove(index);
+        self.temporal.inks.remap(Mode::Overprint, |slot| {
+            (slot != index).then(|| slot - usize::from(slot > index))
+        });
         if let Some(previous) = &mut self.standard_colours
             && index < previous.spot_inks.len()
         {

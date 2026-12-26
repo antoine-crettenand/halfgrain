@@ -213,7 +213,7 @@ fn switching_modes_after_reopening_restores_both_pattern_pairs() {
     use halfgrain::project::Project;
     use std::path::Path;
     let mut project =
-        Project::open(Path::new("tests/fixtures/v2-embedded.halfgrain"), None).unwrap();
+        Project::open(Path::new("tests/fixtures/v3-embedded.halfgrain"), None).unwrap();
     let src = sample();
     let mut p = Params {
         algorithm: Algorithm::Bayer4,

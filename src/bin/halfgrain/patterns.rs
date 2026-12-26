@@ -102,6 +102,21 @@ fn remember_locks(locks: &mut HashMap<Parameter, f64>, p: &mut Params) {
     }
 }
 
+fn active_targets(p: &Params) -> impl Iterator<Item = Target> + use<> {
+    let split = p.split_enabled();
+    let count = if split {
+        2
+    } else if p.mode == Mode::Overprint {
+        p.overprint.inks.len()
+    } else {
+        1
+    };
+    (0..count).map(move |i| Target {
+        plate: if split { 0 } else { i },
+        highlights: split && i == 1,
+    })
+}
+
 fn settings_key(a: Algorithm) -> Algorithm {
     use Algorithm::*;
     match a {
@@ -201,17 +216,7 @@ impl App {
             && editor.params.multiple_patterns()
             && !doc.book.pattern_locks.is_empty()
         {
-            let split = editor.params.split_enabled();
-            let count = if split {
-                2
-            } else {
-                editor.params.overprint.inks.len()
-            };
-            for i in 0..count {
-                let target = Target {
-                    plate: if split { 0 } else { i },
-                    highlights: split && i == 1,
-                };
+            for target in active_targets(&editor.params) {
                 target.edit(&mut editor.params, |p| {
                     visit(&mut doc.book.pattern_locks, p)
                 });
@@ -225,6 +230,33 @@ impl App {
 
     pub(super) fn restore_pattern_lock_values(&mut self) {
         self.visit_linked_patterns(remember_locks);
+    }
+
+    /// Applying a complete look preserves its pixels. Keep a link only when all
+    /// applicable passes agree. A setting unsupported by every pass stays dormant.
+    pub(super) fn rebase_pattern_locks(&mut self) {
+        let Some((doc, editor)) = self.store.editing() else {
+            return;
+        };
+        let locks = &mut doc.book.pattern_locks;
+        if locks.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        for target in active_targets(&editor.params) {
+            target.edit(&mut editor.params, |p| {
+                locks.retain(|&key, value| {
+                    if !key.applies(p.algorithm) {
+                        return true;
+                    }
+                    let incoming = *key.value(p);
+                    if seen.insert(key) {
+                        *value = incoming;
+                    }
+                    *value == incoming
+                });
+            });
+        }
     }
 
     pub(super) fn remember_pattern(&mut self) {

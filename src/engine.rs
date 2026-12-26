@@ -45,6 +45,14 @@ use threshold::{Tones, binary_mark, grain};
 
 type Plane = Vec<f32>;
 
+fn spread_strength(p: &Params) -> f64 {
+    if p.mode == Mode::Tonal {
+        1.0
+    } else {
+        (p.spread / 100.0 * 1.25).clamp(0.0, 1.0)
+    }
+}
+
 fn lum(r: f64, g: f64, b: f64) -> f64 {
     0.299 * r + 0.587 * g + 0.114 * b
 }
@@ -728,6 +736,7 @@ fn dither(
     };
     let period = period(src, p);
     let depth = p.depth / 100.;
+    let mut contour_frequency = None;
     let soft = p.algorithm.follows_tone().then(|| {
         let mut guide = soft_tone(adj, p, span.0, period);
         if p.algorithm == Algorithm::Contour && p.shape.density_limit >= 0.5 {
@@ -735,7 +744,8 @@ fn dither(
                 grid.w.min(plan.raster.size.0),
                 grid.h.min(plan.raster.size.1),
             );
-            filters::limit_contours(&mut guide, adj, samples, patterns::contour_cycles(depth));
+            contour_frequency =
+                filters::limit_contours(&mut guide, adj, samples, patterns::contour_cycles(depth));
         }
         guide
     });
@@ -764,6 +774,7 @@ fn dither(
             algo: p.algorithm,
             adj,
             soft: soft.as_ref(),
+            contour_frequency: contour_frequency.as_ref(),
             matrix: matrix(p.algorithm, matches!(p.mode, Mode::Rgb | Mode::Indexed)),
             screen,
             scale: p.shape.scale(),
@@ -816,6 +827,7 @@ pub struct RenderedFrame {
     pub masks: Option<Vec<u8>>,
     pub cmyk: Option<[u32; 16]>,
     spot_inks: usize,
+    cell_grid: Option<[composition::CellAxis; 2]>,
 }
 
 impl RenderedFrame {
@@ -842,7 +854,7 @@ struct Cells {
 pub struct Memory {
     trails: Vec<effects::Trail>,
     picture: Option<Arc<Adjusted>>,
-    cells: [Option<Cells>; 4],
+    cells: [[Option<Cells>; 4]; 2],
     reference: Option<Box<pipeline::ReferenceKey>>,
 }
 
@@ -914,12 +926,31 @@ impl Memory {
             });
     }
 
-    fn previous(&self, index: usize, amount: f64) -> Option<(&Cells, f64)> {
-        self.cells[index].as_ref().map(|c| (c, amount))
+    fn patterns(&mut self, amount: f64, remaining: bool) -> PatternHistory<'_> {
+        // A loop reads the same unanimated print on both sides. Sequential
+        // playback instead remembers the preceding marks of each motion.
+        let fixed = self.reference.is_some();
+        PatternHistory {
+            cells: &mut self.cells[usize::from(remaining && !fixed)],
+            amount,
+            fixed,
+        }
+    }
+}
+
+struct PatternHistory<'a> {
+    cells: &'a mut [Option<Cells>; 4],
+    amount: f64,
+    fixed: bool,
+}
+
+impl PatternHistory<'_> {
+    fn previous(&self, index: usize) -> Option<(&Cells, f64)> {
+        self.cells[index].as_ref().map(|c| (c, self.amount))
     }
 
     fn keep(&mut self, index: usize, r: &Rendered) {
-        if self.reference.is_some() {
+        if self.fixed {
             return;
         }
         if r.fine {

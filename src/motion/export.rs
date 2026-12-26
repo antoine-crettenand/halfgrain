@@ -1,4 +1,4 @@
-use super::video::{Process, ffmpeg};
+use super::video::{Pipe, Process, ffmpeg};
 use super::{Format, FrameRaster, Timeline, VideoReader};
 use crate::{
     engine::{self, RenderedFrame, Source},
@@ -14,6 +14,7 @@ use std::{
 
 struct Sequence<'a> {
     timeline: &'a Timeline,
+    movie: Option<super::MovieIdentity>,
     src: &'a Source,
     base: &'a Params,
     inks: Option<&'a [Swatch]>,
@@ -42,6 +43,7 @@ impl Timeline {
             );
         }
         self.format.check_destination(dest)?;
+        let movie = self.movie_for_export(&cancelled)?;
         let raster = self.raster(src, base)?;
         let inks = self.sequence_palette_until(src, base, &cancelled)?;
         if cancelled() {
@@ -50,6 +52,7 @@ impl Timeline {
 
         Sequence {
             timeline: self,
+            movie,
             src,
             base,
             inks: inks.as_deref(),
@@ -121,12 +124,13 @@ impl Sequence<'_> {
             .clip
             .as_ref()
             .map(|clip| {
-                VideoReader::open(
+                VideoReader::open_linked(
                     &clip.path,
                     src.size(),
                     timeline.fps,
                     clip.start(timeline.fps) + timeline.start_frame,
                     timeline.output_frames(),
+                    self.movie,
                 )
             })
             .transpose()?;
@@ -143,7 +147,7 @@ impl Sequence<'_> {
             (self.progress)(frame);
             let decoded;
             let input = if let Some(dec) = &mut decoder {
-                dec.read(&mut bytes)?;
+                dec.read_until(&mut bytes, self.cancelled)?;
                 decoded = Source::new(src.width, src.height, src.width, src.height, &bytes);
                 &decoded
             } else {
@@ -172,7 +176,7 @@ impl Sequence<'_> {
             write(frame, image)?;
         }
         if let Some(dec) = &mut decoder {
-            dec.finish()?;
+            dec.finish(self.cancelled)?;
         }
         if (self.cancelled)() {
             return Err("Export cancelled".into());
@@ -311,22 +315,26 @@ impl Sequence<'_> {
         .args(["-colorspace", "rgb", "-color_range", "pc", "-i", "pipe:0"]);
         if let Some(clip) = &timeline.clip {
             let first = clip.start(timeline.fps) + timeline.start_frame;
-            cmd.args(["-ss", &format!("{:.9}", first as f64 / timeline.fps as f64)])
-                .arg("-i")
-                .arg(&clip.path)
-                .args([
-                    "-map",
-                    "0:v",
-                    "-map",
-                    "1:a:0?",
-                    "-c:a",
-                    "aac",
-                    "-t",
-                    &format!(
-                        "{:.9}",
-                        timeline.output_frames() as f64 / timeline.fps as f64
-                    ),
-                ]);
+            let origin = self.movie.map_or(0., super::MovieIdentity::origin);
+            cmd.args([
+                "-ss",
+                &format!("{:.9}", origin + first as f64 / timeline.fps as f64),
+            ])
+            .arg("-i")
+            .arg(&clip.path)
+            .args([
+                "-map",
+                "0:v",
+                "-map",
+                "1:a:0?",
+                "-c:a",
+                "aac",
+                "-t",
+                &format!(
+                    "{:.9}",
+                    timeline.output_frames() as f64 / timeline.fps as f64
+                ),
+            ]);
         }
         cmd.args(SRGB)
             .args(if timeline.lossless_mp4() {
@@ -348,7 +356,7 @@ impl Sequence<'_> {
         } else {
             "FFmpeg could not encode this movie. Check the codec and output size."
         };
-        let write_error = |e: std::io::Error| {
+        let write_error = move |e: std::io::Error| {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
                 std::io::Error::new(e.kind(), message)
             } else {
@@ -357,11 +365,12 @@ impl Sequence<'_> {
         };
         let mut enc = Process(cmd.stdin(Stdio::piped()).spawn()?);
         {
-            let mut input = std::io::BufWriter::new(enc.0.stdin.take().unwrap());
+            let mut input = BufWriter::new(enc.0.stdin.take().unwrap());
+            let cancelled = self.cancelled;
             let scale = self.raster.movie_scale();
             let width = self.raster.size.0;
             let mut row = Vec::with_capacity(width * scale * 4);
-            self.render(|_, image| {
+            let frames = Pipe::new(move |image: RenderedFrame| {
                 for pixels in image.px.chunks_exact(width) {
                     row.clear();
                     for pixel in pixels {
@@ -374,11 +383,11 @@ impl Sequence<'_> {
                         input.write_all(&row).map_err(write_error)?;
                     }
                 }
-                Ok(())
-            })?;
-            input.flush().map_err(write_error)?;
+                input.flush().map_err(write_error)
+            });
+            self.render(|_, image| frames.run(image, cancelled))?;
         }
-        if !enc.0.wait()?.success() {
+        if !enc.finish(self.cancelled)? {
             return Err(message.into());
         }
         Ok(())
