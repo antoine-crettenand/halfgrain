@@ -1,405 +1,23 @@
 mod export;
+mod property;
+pub use property::Property;
+mod track;
+use track::segment;
+pub use track::{Ease, PaletteTrack, Repeat, Track};
 mod transitions;
 pub use transitions::{TransitionKind, TransitionSettings, TransitionTrack, VariationFrame};
 mod video;
-use crate::params::image_controls::{BLUR, HUE, SATURATION};
 use crate::{
-    engine::effects::{Effect, EffectKind, Field},
+    engine::effects::Effect,
     engine::{self, Source},
     files::Result,
     params::{Mode, Output, Params, Rgb, Swatch},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    io::Read,
-    path::Path,
-    process::{Child, Command, Stdio},
+use std::{borrow::Cow, path::Path};
+pub use video::{
+    VideoReader, lossless_mp4_available, movie_export_available, poster, video_timing,
 };
-pub use video::{lossless_mp4_available, movie_export_available};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Property {
-    Size,
-    Pixel,
-    Angle,
-    Depth,
-    Bleed,
-    Hue,
-    Saturation,
-    Black,
-    Mid,
-    White,
-    Sharpen,
-    Noise,
-    Blur,
-    Spread,
-    Gain,
-    Drift,
-    Motion,
-    Effect {
-        id: u32,
-        kind: EffectKind,
-        field: Field,
-    },
-}
-
-impl Property {
-    pub const BASIC: [Property; 17] = [
-        Property::Size,
-        Property::Pixel,
-        Property::Angle,
-        Property::Depth,
-        Property::Bleed,
-        Property::Hue,
-        Property::Saturation,
-        Property::Black,
-        Property::Mid,
-        Property::White,
-        Property::Sharpen,
-        Property::Noise,
-        Property::Blur,
-        Property::Spread,
-        Property::Gain,
-        Property::Drift,
-        Property::Motion,
-    ];
-
-    pub fn effect(effect: &Effect, field: Field) -> Self {
-        // Channel shift is an in-place mode of Slice shift with the same controls.
-        let kind = match effect.kind {
-            EffectKind::Split => EffectKind::Slices,
-            kind => kind,
-        };
-        Self::Effect {
-            id: effect.id,
-            kind,
-            field,
-        }
-    }
-
-    pub fn label(self, p: &Params) -> String {
-        let name = match self {
-            Self::Size if p.algorithm.is_fine() => "Pattern size",
-            Self::Size => "Pixel size",
-            Self::Pixel if !p.algorithm.is_fine() => "Pixel size (inactive)",
-            Self::Pixel => "Pixel size",
-            Self::Angle => "Angle",
-            Self::Depth => "Depth",
-            Self::Bleed => "Bleed",
-            Self::Hue => HUE.label,
-            Self::Saturation => SATURATION.label,
-            Self::Black => "Black point",
-            Self::Mid => "Midtone",
-            Self::White => "White point",
-            Self::Sharpen => "Sharpen",
-            Self::Noise => "Noise",
-            Self::Blur => BLUR.label,
-            Self::Spread => "Spread",
-            Self::Gain => "Ink gain",
-            Self::Drift => "Ink drift",
-            Self::Motion => "Motion strength",
-            Self::Effect { field, .. } => {
-                return match p.effects.iter().find(|e| Self::effect(e, field) == self) {
-                    Some(e) => {
-                        let i = Field::ALL.iter().position(|f| *f == field).unwrap_or(0);
-                        let slider = e.kind.controls()[i].as_ref().map_or("", |c| c.label);
-                        format!("{} · {slider}", e.kind.label())
-                    }
-                    None => "Removed effect".into(),
-                };
-            }
-        };
-        name.into()
-    }
-
-    pub fn get(self, p: &Params) -> Option<f64> {
-        Some(match self {
-            Self::Size => p.size,
-            Self::Pixel => p.pixel,
-            Self::Angle => p.angle,
-            Self::Depth => p.depth,
-            Self::Bleed => p.bleed,
-            Self::Hue => HUE.get(p),
-            Self::Saturation => SATURATION.get(p),
-            Self::Black => p.black,
-            Self::Mid => p.mid,
-            Self::White => p.white,
-            Self::Sharpen => p.sharpen,
-            Self::Noise => p.noise,
-            Self::Blur => BLUR.get(p),
-            Self::Spread => p.spread,
-            Self::Gain => p.print.gain,
-            Self::Drift => p.print.drift,
-            Self::Motion => p.temporal.amount,
-            Self::Effect { field, .. } => p
-                .effects
-                .iter()
-                .find(|e| Self::effect(e, field) == self)?
-                .get(field),
-        })
-    }
-
-    fn set(self, p: &mut Params, v: f64) {
-        let slot = match self {
-            Self::Size => &mut p.size,
-            Self::Pixel => &mut p.pixel,
-            Self::Angle => &mut p.angle,
-            Self::Depth => &mut p.depth,
-            Self::Bleed => &mut p.bleed,
-            Self::Hue => HUE.value(p),
-            Self::Saturation => SATURATION.value(p),
-            Self::Black => &mut p.black,
-            Self::Mid => &mut p.mid,
-            Self::White => &mut p.white,
-            Self::Sharpen => &mut p.sharpen,
-            Self::Noise => &mut p.noise,
-            Self::Blur => BLUR.value(p),
-            Self::Spread => &mut p.spread,
-            Self::Gain => &mut p.print.gain,
-            Self::Drift => &mut p.print.drift,
-            Self::Motion => &mut p.temporal.amount,
-            Self::Effect { field, .. } => match p
-                .effects
-                .iter_mut()
-                .find(|e| Self::effect(e, field) == self)
-            {
-                Some(e) => e.get_mut(field),
-                None => return,
-            },
-        };
-        *slot = v;
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Ease {
-    Linear,
-    In,
-    Out,
-    #[default]
-    InOut,
-    Hold,
-}
-
-impl Ease {
-    pub const ALL: [Ease; 5] = [Ease::Linear, Ease::In, Ease::Out, Ease::InOut, Ease::Hold];
-    pub fn label(self) -> &'static str {
-        match self {
-            Ease::Linear => "Linear",
-            Ease::In => "Ease in",
-            Ease::Out => "Ease out",
-            Ease::InOut => "Ease in-out",
-            Ease::Hold => "Hold",
-        }
-    }
-    fn apply(self, t: f64) -> f64 {
-        match self {
-            Ease::Linear => t,
-            Ease::In => t * t * t,
-            Ease::Out => 1. - (1. - t).powi(3),
-            Ease::InOut => t * t * (3. - 2. * t),
-            Ease::Hold => 0.,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Repeat {
-    #[default]
-    Once,
-    Loop,
-    PingPong,
-}
-
-impl Repeat {
-    pub const ALL: [Repeat; 3] = [Repeat::Once, Repeat::Loop, Repeat::PingPong];
-    pub fn label(self) -> &'static str {
-        match self {
-            Repeat::Once => "Once",
-            Repeat::Loop => "Loop",
-            Repeat::PingPong => "Ping-pong",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Track {
-    pub property: Property,
-    pub ease: Ease,
-    pub repeat: Repeat,
-    pub keys: BTreeMap<usize, f64>,
-}
-
-impl Default for Track {
-    fn default() -> Self {
-        Self {
-            property: Property::Size,
-            ease: Ease::default(),
-            repeat: Repeat::Once,
-            keys: BTreeMap::new(),
-        }
-    }
-}
-
-impl Track {
-    pub fn new(property: Property) -> Self {
-        Self {
-            property,
-            ..Self::default()
-        }
-    }
-
-    pub fn record(&mut self, params: &Params, frame: usize) {
-        if let Some(value) = self.property.get(params) {
-            self.keys.insert(frame, value);
-        }
-    }
-
-    pub fn value(&self, frame: usize) -> Option<f64> {
-        self.sample(frame, None)
-    }
-
-    fn sample(&self, frame: usize, period: Option<(usize, usize)>) -> Option<f64> {
-        let (a, b, t) = segment(&self.keys, self.ease, self.repeat, frame, period)?;
-        Some(a * (1. - t) + b * t)
-    }
-}
-
-impl Repeat {
-    fn frame(self, frame: usize, first: usize, last: usize) -> usize {
-        if frame <= last || first == last {
-            return frame.clamp(first, last);
-        }
-        let span = last - first;
-        let elapsed = frame - first;
-        match self {
-            Self::Once => last,
-            Self::Loop => first + elapsed % span,
-            Self::PingPong => {
-                let phase = elapsed % (2 * span);
-                first + phase.min(2 * span - phase)
-            }
-        }
-    }
-}
-
-fn loop_segment<T: PartialEq>(
-    keys: &BTreeMap<usize, T>,
-    ease: Ease,
-    frame: usize,
-    (start, end): (usize, usize),
-) -> Option<(&T, &T, f64)> {
-    let mut active = keys.range(start..end);
-    let (&head, initial) = active.next()?;
-    let Some((&last, closing)) = active.next_back() else {
-        return Some((initial, initial, 0.));
-    };
-    // A matching closing key sits one tick beyond the last rendered frame.
-    if head == start && last + 1 == end && initial == closing {
-        let (&i, a) = active.next_back().unwrap_or((&head, initial));
-        return (frame >= i).then(|| {
-            (
-                a,
-                closing,
-                ease.apply((frame - i) as f64 / (end - i) as f64),
-            )
-        });
-    }
-    if (head..=last).contains(&frame) {
-        return None;
-    }
-    let n = end - start;
-    let elapsed = (frame + n - last) % n;
-    Some((
-        closing,
-        initial,
-        ease.apply(elapsed as f64 / (n + head - last) as f64),
-    ))
-}
-
-fn segment<T: PartialEq>(
-    keys: &BTreeMap<usize, T>,
-    ease: Ease,
-    repeat: Repeat,
-    frame: usize,
-    period: Option<(usize, usize)>,
-) -> Option<(&T, &T, f64)> {
-    if let Some(period) = period
-        && let Some(segment) = loop_segment(keys, ease, frame, period)
-    {
-        return Some(segment);
-    }
-    let frame = repeat.frame(frame, *keys.first_key_value()?.0, *keys.last_key_value()?.0);
-    let (&i, a) = keys.range(..=frame).next_back()?;
-    if frame == i {
-        return Some((a, a, 0.));
-    }
-    let (&j, b) = keys.range(frame..).next()?;
-    Some((a, b, ease.apply((frame - i) as f64 / (j - i) as f64)))
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PaletteTrack {
-    pub ease: Ease,
-    pub repeat: Repeat,
-    pub keys: BTreeMap<usize, Vec<Swatch>>,
-    pub recolour: bool,
-}
-
-impl PaletteTrack {
-    pub fn value(&self, frame: usize) -> Option<Vec<Swatch>> {
-        self.sample(frame, None)
-    }
-
-    fn reference(&self) -> Option<Vec<Rgb>> {
-        if !self.recolour {
-            return None;
-        }
-        let (_, first) = self.keys.first_key_value()?;
-        Some(first.iter().take(256).map(|s| s.print).collect())
-    }
-
-    fn apply(&self, p: &mut Params, frame: usize, period: Option<(usize, usize)>) {
-        if p.mode == Mode::Indexed
-            && let Some(inks) = self.sample(frame, period)
-        {
-            // Both split passes share the palette. Each resolves its own overlaps.
-            p.recolour_reference = self.reference();
-            p.palette = Some(inks);
-        }
-    }
-
-    fn sample(&self, frame: usize, period: Option<(usize, usize)>) -> Option<Vec<Swatch>> {
-        let (a, b, t) = segment(&self.keys, self.ease, self.repeat, frame, period)?;
-        if self.recolour {
-            let mut inks = self.keys.first_key_value()?.1.clone();
-            for (i, ink) in inks.iter_mut().enumerate() {
-                let colour = |key: &[Swatch]| key.get(i).map_or(ink.print, |s| s.print);
-                ink.print = engine::mix_oklab(colour(a), colour(b), t);
-            }
-            return Some(inks);
-        }
-        let near = if t < 0.5 { a } else { b };
-        Some(
-            near.iter()
-                .enumerate()
-                .map(|(i, s)| match (a.get(i), b.get(i)) {
-                    (Some(x), Some(y)) => Swatch {
-                        source: crate::engine::mix_oklab(x.source, y.source, t),
-                        print: crate::engine::mix_oklab(x.print, y.print, t),
-                        ..s.clone()
-                    },
-                    _ => s.clone(),
-                })
-                .collect(),
-        )
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Format {
@@ -716,12 +334,33 @@ impl Timeline {
         mode == Mode::Indexed && self.palette.recolour && !self.palette.keys.is_empty()
     }
 
+    pub fn allows_smoothing(&self, mode: Mode) -> bool {
+        !self.recolouring(mode) && !self.has_variations()
+    }
+
     pub fn smoothing_amount(&self, mode: Mode) -> f64 {
-        if self.looping() || self.recolouring(mode) || self.has_variations() {
-            0.
-        } else {
+        if self.allows_smoothing(mode) {
             self.smoothing / 100.
+        } else {
+            0.
         }
+    }
+
+    /// The unanimated print at the start of the selected range, independent of seek order.
+    pub fn smoothing_reference(
+        &self,
+        src: &Source,
+        base: &Params,
+        inks: Option<&[Swatch]>,
+        raster: Option<&FrameRaster>,
+    ) -> Option<Params> {
+        if !self.looping() || self.smoothing_amount(base.mode) == 0. {
+            return None;
+        }
+        let mut still = self.live_frame(src, base, inks, raster, self.start_frame);
+        still.temporal = Default::default();
+        still.time = 0.;
+        Some(still.without_finishing())
     }
 
     fn position(&self, frame: usize) -> (usize, Option<(usize, usize)>) {
@@ -760,6 +399,27 @@ impl Timeline {
         }
         p.sanitised()
     }
+    /// The live settings at one position, for playback and export alike. `inks` is
+    /// the palette shared by an automatic Indexed sequence, once it is extracted.
+    /// See [`Timeline::variation_frame`] for a timeline that has variations.
+    pub fn live_frame(
+        &self,
+        src: &Source,
+        base: &Params,
+        inks: Option<&[Swatch]>,
+        raster: Option<&FrameRaster>,
+        frame: usize,
+    ) -> Params {
+        let mut p = self.sample(base, frame);
+        if let Some(inks) = inks {
+            p.palette = Some(inks.to_vec());
+        }
+        if let Some(raster) = raster {
+            p.output = raster.output(src, &p);
+        }
+        p
+    }
+
     pub fn last_key(&self) -> Option<usize> {
         let tracks = self
             .tracks
@@ -857,224 +517,10 @@ impl Timeline {
     }
 }
 
-pub struct VideoReader {
-    child: Process,
-    size: (usize, usize),
-}
-
-impl VideoReader {
-    pub fn open(
-        path: &Path,
-        size: (usize, usize),
-        fps: usize,
-        first: usize,
-        count: usize,
-    ) -> Result<Self> {
-        Self::start(path, size, fps, first, count, video::Input::Frames)
-    }
-
-    pub fn open_preview(
-        path: &Path,
-        size: (usize, usize),
-        fps: usize,
-        first: usize,
-        count: usize,
-    ) -> Result<Self> {
-        Self::start(path, size, fps, first, count, video::Input::Preview)
-    }
-
-    fn start(
-        path: &Path,
-        size: (usize, usize),
-        fps: usize,
-        first: usize,
-        count: usize,
-        input: video::Input,
-    ) -> Result<Self> {
-        let (width, height) = size;
-        if !path.is_file() {
-            return Err("Video file missing. Reattach it in Timeline.".into());
-        }
-        if width == 0
-            || height == 0
-            || width > engine::MAX_PIXELS / height
-            || !(1..=120).contains(&fps)
-            || count == 0
-        {
-            return Err("Invalid video dimensions or timing".into());
-        }
-        let mut cmd = video::input(path, fps, first, Some(size), count, input)?;
-        let child = cmd
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Cannot start video decoder: {e}"))?;
-        Ok(Self {
-            child: Process(child),
-            size,
-        })
-    }
-
-    pub fn read(&mut self, bytes: &mut Vec<u8>) -> Result<()> {
-        bytes.resize(self.size.0 * self.size.1 * 4, 0);
-        self.child
-            .0
-            .stdout
-            .as_mut()
-            .unwrap()
-            .read_exact(bytes)
-            .map_err(
-                |_| "Video ended early or failed to decode. Check the frame count and video file.",
-            )?;
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<()> {
-        if !self.child.0.wait()?.success() {
-            return Err("Video decode failed".into());
-        }
-        Ok(())
-    }
-}
-
-pub fn video_timing(path: &Path) -> Result<(usize, usize)> {
-    video::check_import(path)?;
-    let (rate, seconds) = if let Some(cmd) = video::native() {
-        video::timing(cmd, path)?
-    } else {
-        ffprobe_timing(path)?
-    };
-    let fps = rate.round().clamp(1., 120.) as usize;
-    let frames = (seconds * fps as f64).round() as usize;
-    if frames < 2 {
-        return Err("Video is shorter than two timeline frames".into());
-    }
-    Ok((fps, frames.min(1_000_000_000)))
-}
-
-fn ffprobe_timing(path: &Path) -> Result<(f64, f64)> {
-    let info = tool("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "V:0",
-            "-show_entries",
-            "stream=avg_frame_rate,r_frame_rate,duration,nb_frames:format=duration",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("Cannot start ffprobe: {e}"))?;
-    if !info.status.success() {
-        return Err("Cannot read the selected video".into());
-    }
-    let data: serde_json::Value = serde_json::from_slice(&info.stdout)?;
-    let track = &data["streams"][0];
-    let rate = ["avg_frame_rate", "r_frame_rate"]
-        .into_iter()
-        .find_map(|field| {
-            let (n, d) = track[field].as_str()?.split_once('/')?;
-            let r = n.parse::<f64>().ok()? / d.parse::<f64>().ok()?;
-            (r.is_finite() && r > 0.).then_some(r)
-        })
-        .ok_or("No readable video stream")?;
-    let num = |v: &serde_json::Value| {
-        v.as_str()?
-            .parse::<f64>()
-            .ok()
-            .filter(|x| x.is_finite() && *x > 0.)
-    };
-    let seconds = num(&track["duration"])
-        .or_else(|| num(&track["nb_frames"]).map(|n| n / rate))
-        .or_else(|| num(&data["format"]["duration"]))
-        .ok_or("Unknown video duration")?;
-    Ok((rate, seconds))
-}
-
-fn video_input(
-    path: &Path,
-    fps: usize,
-    first: usize,
-    size: Option<(usize, usize)>,
-    count: usize,
-    input: video::Input,
-) -> Command {
-    let mut cmd = ffmpeg();
-    if matches!(input, video::Input::Preview) {
-        // Frame threading queues decoded pictures before the first one can be displayed.
-        cmd.args(["-threads:v", "2"]);
-    }
-    let seek = (first / fps).saturating_sub(1);
-    if seek > 0 {
-        cmd.args(["-ss", &seek.to_string()]);
-    }
-    let mut filter =
-        format!("setpts=PTS+{seek}/TB,fps={fps},trim=start_pts={first},setpts=PTS-STARTPTS");
-    if let Some((width, height)) = size {
-        filter.push_str(&format!(
-            ",scale={width}:{height}:force_original_aspect_ratio=decrease"
-        ));
-        filter.push_str(&format!(",pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"));
-    }
-    cmd.arg("-i").arg(path).args([
-        "-map",
-        "0:V:0",
-        "-an",
-        "-vf",
-        &filter,
-        "-frames:v",
-        &count.to_string(),
-    ]);
-    cmd
-}
-
-pub fn poster(clip: &Clip, thumbnail: bool) -> Result<Vec<u8>> {
-    if clip.fps == 0 {
-        return Err("Invalid video rate".into());
-    }
-    let mut cmd = video::input(
-        &clip.path,
-        clip.fps,
-        clip.first,
-        thumbnail.then_some((640, 360)),
-        1,
-        video::Input::Poster,
-    )?;
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Cannot start video decoder: {e}"))?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return Err("Cannot decode first video frame".into());
-    }
-    Ok(output.stdout)
-}
-
-fn tool(name: &str) -> Command {
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        let path = Path::new(dir).join(name);
-        if path.is_file() {
-            return Command::new(path);
-        }
-    }
-    Command::new(name)
-}
-fn ffmpeg() -> Command {
-    let mut cmd = tool("ffmpeg");
-    cmd.args(["-nostdin", "-loglevel", "error"]);
-    cmd
-}
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::effects::{EffectKind, Field};
 
     #[test]
     fn palette_lookup_borrows_tracks_and_invalidates_on_edit() {

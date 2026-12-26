@@ -5,7 +5,7 @@ use super::*;
 use halfgrain::project::{Project, Revision, Session, SourceFile, Variation};
 mod variations;
 pub(super) use store::DocumentStore;
-use store::Editor;
+pub(super) use store::Editor;
 
 pub(super) struct VariationEntry {
     pub(super) key: u64,

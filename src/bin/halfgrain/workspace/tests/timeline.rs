@@ -280,22 +280,20 @@ fn timeline_toolbar_fits_and_settings_are_one_click_away() {
     assert_eq!(d.app.studio.player.frame, 38);
     click(&mut d, "Advanced");
     assert!(!d.draw(vec![]).iter().any(|(s, _)| s == "Drift"));
+    let field = |fields: &[(String, Rect)], name: &str| {
+        let label = fields.iter().find(|(s, _)| s == name).unwrap().1;
+        fields
+            .iter()
+            .filter(|(_, rect)| {
+                rect.left() > label.right() && (rect.center().y - label.center().y).abs() < 4.
+            })
+            .min_by(|a, b| a.1.left().total_cmp(&b.1.left()))
+            .unwrap_or_else(|| panic!("Missing {name} field in {fields:?}"))
+            .1
+            .center()
+    };
     let fields = d.draw(vec![]);
-    let label = fields
-        .iter()
-        .find(|(s, _)| s == "Starting frame")
-        .unwrap()
-        .1;
-    let field = fields
-        .iter()
-        .find(|(s, rect)| {
-            s == "1"
-                && rect.left() > label.right()
-                && (rect.center().y - label.center().y).abs() < 4.
-        })
-        .unwrap()
-        .1;
-    d.type_into(field.center(), "13");
+    d.type_into(field(&fields, "Starting frame"), "13");
     d.key(Key::Enter);
     assert_eq!(d.app.studio.player.frame, 12);
     assert_eq!(d.app.doc().unwrap().book.timeline.output_frames(), 60);
@@ -311,10 +309,14 @@ fn timeline_toolbar_fits_and_settings_are_one_click_away() {
         };
         assert_eq!(position(&before), position(&after), "{name}");
     }
+    d.type_into(field(&after, "Smoothing"), "37");
+    d.key(Key::Enter);
+    assert_eq!(d.app.doc().unwrap().book.timeline.smoothing, 37.);
     click(&mut d, "Vary seed");
     click(&mut d, "Seamless loop");
     assert!(!d.app.store.docs()[0].book.timeline.looping());
     assert!(d.app.store.docs()[0].book.timeline.animate_seed);
+    assert_eq!(d.app.doc().unwrap().book.timeline.smoothing, 37.);
     d.key(Key::Escape);
     click(&mut d, "Black point");
     click(&mut d, "Linear");
@@ -373,6 +375,66 @@ fn timeline_navigation_pauses_and_clamps_without_changing_keys() {
         assert!(!d.app.studio.player.playing);
     }
     assert_eq!(d.app.store.docs()[0].book.timeline, before);
+}
+
+#[test]
+fn loop_preview_matches_export_after_seeks_and_start_key_edits() {
+    use halfgrain::engine::temporal::MotionKind;
+    use halfgrain::motion::{Format, Property, Timeline, Track};
+    let mut desk = Desk::new();
+    let (doc, editor) = desk.app.store.editing().unwrap();
+    let src = Arc::new(Source::new(
+        96,
+        64,
+        96,
+        64,
+        &[128, 128, 128, 255].repeat(96 * 64),
+    ));
+    doc.source = src.clone();
+    doc.proxy = src.clone();
+    editor.params.algorithm = Algorithm::FloydSteinberg;
+    editor.params.mode = Mode::Tonal;
+    editor.params.output = Output::Source;
+    editor.params.temporal.kind = MotionKind::Drift;
+    doc.book.timeline = Timeline {
+        start_frame: 2,
+        frames: 10,
+        seamless: true,
+        smoothing: 70.,
+        format: Format::Frames,
+        tracks: vec![Track::new(Property::Black)],
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("hg-loop-preview-{}", std::process::id()));
+    let mut first = None;
+    for black in [0., 40.] {
+        let (doc, editor) = desk.app.store.editing().unwrap();
+        let t = &mut doc.book.timeline;
+        t.tracks[0].keys.extend([(2, black), (6, 12.)]);
+        t.export_until(&src, &editor.params, &dir, |_| {}, || false)
+            .unwrap();
+        for frame in [6, 7, 9, 2, 3, 6] {
+            desk.app.studio.player.seek(frame);
+            desk.app.request_preview();
+            let shown = desk.requested_image();
+            let png = image::open(dir.join(format!("{:06}.png", frame - 1)))
+                .unwrap()
+                .into_rgba8();
+            assert!(
+                shown
+                    .pixels()
+                    .iter()
+                    .flat_map(|p| p.to_array())
+                    .eq(png.into_raw()),
+                "frame {frame}"
+            );
+            if frame == 6 {
+                let original = first.get_or_insert_with(|| shown.clone());
+                assert_eq!(original.pixels() == shown.pixels(), black == 0.);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[test]

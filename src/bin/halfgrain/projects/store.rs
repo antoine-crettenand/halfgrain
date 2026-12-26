@@ -25,6 +25,27 @@ impl Baseline {
     }
 }
 
+/// What happens to a document's own editor when its first save fails.
+#[derive(Debug, PartialEq)]
+enum Rejoin {
+    /// Only the document changed. Its settings go back to the batch.
+    Adopt,
+    /// The document did not change. The batch carries on as it is.
+    KeepBatch,
+    /// Both changed. Neither history can absorb the other.
+    Separate,
+}
+
+impl Rejoin {
+    fn decide(batch_unchanged: bool, document_unchanged: bool) -> Self {
+        match (batch_unchanged, document_unchanged) {
+            (true, _) => Self::Adopt,
+            (false, true) => Self::KeepBatch,
+            (false, false) => Self::Separate,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Editor {
     pub(crate) params: Params,
@@ -302,11 +323,13 @@ impl DocumentStore {
         let Some(editor) = detached.take() else {
             return false;
         };
-        if fork.unchanged(shared) {
-            *shared = editor;
-        } else if !fork.unchanged(&editor) {
-            *detached = Some(editor);
-            return false;
+        match Rejoin::decide(fork.unchanged(shared), fork.unchanged(&editor)) {
+            Rejoin::Adopt => *shared = editor,
+            Rejoin::KeepBatch => {}
+            Rejoin::Separate => {
+                *detached = Some(editor);
+                return false;
+            }
         }
         true
     }
@@ -576,6 +599,56 @@ mod tests {
         assert_eq!(app.store.active.params, other);
         app.select(0);
         assert_eq!(app.store.active.params, edited);
+    }
+
+    #[test]
+    fn rejoining_loses_neither_side_when_both_were_edited() {
+        assert_eq!(Rejoin::decide(true, true), Rejoin::Adopt);
+        assert_eq!(Rejoin::decide(true, false), Rejoin::Adopt);
+        assert_eq!(Rejoin::decide(false, true), Rejoin::KeepBatch);
+        assert_eq!(Rejoin::decide(false, false), Rejoin::Separate);
+    }
+
+    #[test]
+    fn failed_background_save_keeps_the_active_images_redo_and_the_saved_images_edit() {
+        let mut test = batch_pair();
+        let app = &mut test.app;
+        let edit = |app: &mut App, change: fn(&mut Params)| {
+            let before = app.store.active.params.clone();
+            change(&mut app.store.active.params);
+            app.record_edit(&test.ctx, history::SettingsEdit::new(before), true);
+        };
+        let start = app.store.active.params.clone();
+        let (id, _, _) = app
+            .store
+            .prepare_save(std::path::Path::new("new.halfgrain"))
+            .unwrap();
+        edit(app, |p| p.angle += 5.);
+        let first = app.store.active.params.clone();
+        app.select(1);
+        edit(app, |p| p.invert = !p.invert);
+        let second = app.store.active.params.clone();
+        app.step_history(Step::Back);
+        // Undo leaves the settings equal to the baseline. Only the redo record differs.
+        assert_eq!(app.store.active.params, start);
+        app.finish_save(id, Err("write failed".into()));
+
+        app.step_history(Step::Forward);
+        assert_eq!(app.store.active.params, second);
+        app.select(0);
+        assert_eq!(app.store.active.params, first);
+
+        // The two images stay independent from here on.
+        edit(app, |p| p.angle += 5.);
+        app.select(1);
+        assert_eq!(app.store.active.params, second);
+        app.step_history(Step::Back);
+        assert_eq!(app.store.active.params, start);
+        app.select(0);
+        app.step_history(Step::Back);
+        assert_eq!(app.store.active.params, first);
+        app.step_history(Step::Back);
+        assert_eq!(app.store.active.params, start);
     }
 
     #[test]

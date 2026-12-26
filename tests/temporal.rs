@@ -67,6 +67,96 @@ fn sequence(p: &Params, smoothing: f64, noise: f64, frames: usize) -> (f64, f64)
 }
 
 #[test]
+fn smoothed_shimmer_reduces_diffusion_flicker_across_the_loop_seam() {
+    use halfgrain::engine::temporal::{MotionKind, Temporal};
+    use halfgrain::motion::Timeline;
+    let src = frame(0, 0., None);
+    let base = Params {
+        algorithm: Algorithm::FloydSteinberg,
+        temporal: Temporal {
+            kind: MotionKind::Shimmer,
+            amount: 20.,
+            ..Default::default()
+        },
+        ..params(Mode::Tonal)
+    };
+    let changes = |smoothing| {
+        let t = Timeline {
+            frames: 48,
+            fps: 24,
+            seamless: true,
+            smoothing,
+            ..Default::default()
+        };
+        let reference = t.smoothing_reference(&src, &base, None, None);
+        let mut memory = Memory::default();
+        let mut render = |i| {
+            let p = t.sample(&base, i);
+            RenderRequest::production(&src, &p, p.output)
+                .animation(t.smoothing_amount(p.mode), &mut memory, reference.as_ref())
+                .render()
+                .unwrap()
+                .px
+        };
+        let first = render(0);
+        let mut prev = first.clone();
+        let mut steps = Vec::new();
+        for i in 1..=t.frames {
+            let next = render(i);
+            steps.push(
+                prev.iter().zip(&next).filter(|(a, b)| a != b).count() as f64 / first.len() as f64,
+            );
+            prev = next;
+        }
+        assert!(prev == first);
+        let seam = steps.pop().unwrap();
+        (steps.iter().sum::<f64>() / steps.len() as f64, seam)
+    };
+    let (plain, _) = changes(0.);
+    let (average, seam) = changes(50.);
+    println!("Shimmer: {plain:.4} → {average:.4} changed, {seam:.4} across seam");
+    assert!(average > 0. && average < plain * 0.8);
+    assert!((0.85..1.15).contains(&(seam / average)));
+}
+
+#[test]
+fn loop_preview_rebuilds_for_a_new_picture_and_releases_history_on_exit() {
+    use halfgrain::engine::{Quality, RenderContext, temporal::MotionKind};
+    use std::sync::Arc;
+    let mut context = RenderContext::default();
+    let mut memory = Memory::default();
+    let still = params(Mode::Tonal);
+    let mut moving = still.clone();
+    moving.temporal.kind = MotionKind::Drift;
+    let first = Arc::new(frame(0, 0., None));
+    let second = Arc::new(frame(1, 5., Some(80)));
+    for (src, side) in [
+        (&first, 1024),
+        (&second, 1024),
+        (&second, 100),
+        (&second, 1024),
+    ] {
+        let request = || RenderRequest::preview(src, &moving, Quality::Standard, side);
+        let render = |ctx: &mut RenderContext, m: &mut Memory| {
+            ctx.render(request().animation(0.7, m, Some(&still)))
+                .unwrap()
+                .px
+        };
+        let expected = render(&mut RenderContext::default(), &mut Memory::default());
+        assert!(render(&mut context, &mut memory) == expected);
+        context
+            .preview_adjusted(request().animation(0.7, &mut memory, Some(&still)))
+            .unwrap();
+        assert!(render(&mut context, &mut memory) == expected);
+    }
+    let request = || RenderRequest::preview(&second, &moving, Quality::Standard, 1024);
+    let resumed = context
+        .render(request().temporal(0.7, &mut memory))
+        .unwrap();
+    assert!(resumed.px == request().render().unwrap().px);
+}
+
+#[test]
 fn zero_smoothing_matches_a_still_render() {
     let p = params(Mode::Tonal);
     let mut memory = Memory::default();

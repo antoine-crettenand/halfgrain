@@ -57,18 +57,34 @@ impl PatternSettings {
         }
     }
     pub fn restore(&self, p: &mut Params) {
-        p.size = self.size;
-        p.pixel = self.pixel;
-        p.cell_sampling = self.cell_sampling;
-        p.angle = self.angle;
-        p.depth = self.depth;
-        p.bleed = self.bleed;
-        p.serpentine = self.serpentine;
-        p.round_dots = self.round_dots;
-        p.shape.clone_from(&self.shape);
-        p.glyph_chars.clone_from(&self.glyph_chars);
-        p.glyph_text.clone_from(&self.glyph_text);
-        p.screen.clone_from(&self.screen);
+        // No `..` here, so a new pattern control has to be restored as well as captured.
+        let Self {
+            variant: _,
+            size,
+            pixel,
+            cell_sampling,
+            angle,
+            depth,
+            bleed,
+            serpentine,
+            round_dots,
+            shape,
+            glyph_chars,
+            glyph_text,
+            screen,
+        } = self;
+        p.size = *size;
+        p.pixel = *pixel;
+        p.cell_sampling = *cell_sampling;
+        p.angle = *angle;
+        p.depth = *depth;
+        p.bleed = *bleed;
+        p.serpentine = *serpentine;
+        p.round_dots = *round_dots;
+        p.shape.clone_from(shape);
+        p.glyph_chars.clone_from(glyph_chars);
+        p.glyph_text.clone_from(glyph_text);
+        p.screen.clone_from(screen);
     }
 }
 

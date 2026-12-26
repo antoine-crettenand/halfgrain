@@ -150,6 +150,7 @@ pub(super) struct PlaybackFrame {
 pub(super) enum PreviewContent {
     Live {
         params: Box<Params>,
+        reference: Option<Box<Params>>,
         adjusted: bool,
         solo: Option<usize>,
         image_drag: Option<Arc<Params>>,
@@ -181,20 +182,18 @@ impl PreviewJob {
             }
             PreviewContent::Live {
                 params,
+                reference,
                 adjusted,
                 solo,
                 image_drag,
                 steady,
             } => {
-                if let Some(start) = image_drag
-                    && params.mode == Mode::Indexed
-                    && params.palette.is_none()
-                {
-                    params.palette = Some(cache.drag_palette(&self.source, start, params));
+                if let Some(start) = image_drag {
+                    use_drag_palette(cache, &self.source, start, params, reference.as_deref_mut());
                 }
                 let mut request = RenderRequest::preview(&self.source, params, self.quality, side);
                 if let Some((amount, memory)) = playback.follow(*steady, self.quality, params) {
-                    request = request.temporal(amount, memory);
+                    request = request.animation(amount, memory, reference.as_deref());
                 }
                 if *adjusted {
                     cache.preview_adjusted(request)
@@ -204,6 +203,21 @@ impl PreviewJob {
                     cache.render(request)
                 }
             }
+        }
+    }
+}
+
+fn use_drag_palette(
+    cache: &mut RenderContext,
+    source: &Arc<Source>,
+    start: &Params,
+    params: &mut Params,
+    reference: Option<&mut Params>,
+) {
+    if params.mode == Mode::Indexed && params.palette.is_none() {
+        params.palette = Some(cache.drag_palette(source, start, params));
+        if let Some(still) = reference {
+            still.palette.clone_from(&params.palette);
         }
     }
 }
@@ -228,7 +242,7 @@ impl Playback {
             return None;
         };
         if current.frame == current.start || self.next != Some((current, quality)) {
-            self.memory.clear();
+            self.memory.seek();
         }
         self.next = Some((
             PlaybackFrame {

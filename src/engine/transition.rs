@@ -1,6 +1,4 @@
-use super::{
-    Adjusted, BASE_SIDE, Plane, Source, detail, filters, hash, lum, resample_with, resize,
-};
+use super::{Adjusted, BASE_SIDE, Plane, Source, detail, filters, hash, lum, resample_with};
 use crate::motion::{TransitionKind, TransitionSettings};
 use rayon::prelude::*;
 use std::ops::Range;
@@ -98,12 +96,14 @@ fn scatter(x: usize, y: usize) -> f64 {
 fn average(
     from: (usize, usize),
     to: (usize, usize),
-    alpha: Option<&[f32]>,
+    alpha: Option<impl Fn(usize) -> f32 + Sync>,
     sample: impl Fn(usize) -> f32 + Sync,
 ) -> (Plane, Option<Plane>) {
     let pitch = (from.0 as f64 / to.0 as f64, from.1 as f64 / to.1 as f64);
-    let mut values = resample_with(from, to, pitch, |i| sample(i) * alpha.map_or(1., |a| a[i]));
-    let opacity = alpha.map(|a| resize(a, from, to));
+    let mut values = resample_with(from, to, pitch, |i| {
+        sample(i) * alpha.as_ref().map_or(1., |a| a(i))
+    });
+    let opacity = alpha.map(|a| resample_with(from, to, pitch, a));
     if let Some(a) = &opacity {
         filters::unpremultiply(&mut values, a);
     }
@@ -122,8 +122,9 @@ fn percentiles(src: &Source, grid: (usize, usize), by_detail: bool) -> Plane {
     };
     let size = (w, h);
     let [r, g, b] = &src.rgb;
-    let (y, alpha) = average(src.raster_size(), size, src.alpha.as_deref(), |i| {
-        lum(f64::from(r[i]), f64::from(g[i]), f64::from(b[i])) as f32
+    let opacity = src.alpha.as_ref().map(|a| |i| a.get(i));
+    let (y, alpha) = average(src.raster_size(), size, opacity, |i| {
+        lum(r.get(i).into(), g.get(i).into(), b.get(i).into()) as f32
     });
     let (mut scores, alpha) = if by_detail {
         let adj = Adjusted {
@@ -134,7 +135,9 @@ fn percentiles(src: &Source, grid: (usize, usize), by_detail: bool) -> Plane {
             alpha,
         };
         let contrast = detail::contrast(&adj);
-        average(size, grid, adj.alpha.as_deref(), |i| contrast[i])
+        average(size, grid, adj.alpha.as_ref().map(|a| |i| a[i]), |i| {
+            contrast[i]
+        })
     } else {
         (y, alpha)
     };

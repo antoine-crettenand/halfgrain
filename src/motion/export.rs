@@ -1,8 +1,9 @@
-use super::{Format, FrameRaster, Process, Timeline, VideoReader, ffmpeg};
+use super::video::{Process, ffmpeg};
+use super::{Format, FrameRaster, Timeline, VideoReader};
 use crate::{
     engine::{self, RenderedFrame, Source},
     files::{self, Result},
-    params::Params,
+    params::{Params, Swatch},
 };
 use std::{
     fs::File,
@@ -15,6 +16,7 @@ struct Sequence<'a> {
     timeline: &'a Timeline,
     src: &'a Source,
     base: &'a Params,
+    inks: Option<&'a [Swatch]>,
     raster: FrameRaster,
     progress: &'a mut dyn FnMut(usize),
     cancelled: &'a dyn Fn() -> bool,
@@ -41,12 +43,7 @@ impl Timeline {
         }
         self.format.check_destination(dest)?;
         let raster = self.raster(src, base)?;
-        let shared = self
-            .sequence_palette_until(src, base, &cancelled)?
-            .map(|inks| Params {
-                palette: Some(inks),
-                ..base.clone()
-            });
+        let inks = self.sequence_palette_until(src, base, &cancelled)?;
         if cancelled() {
             return Err("Export cancelled".into());
         }
@@ -54,7 +51,8 @@ impl Timeline {
         Sequence {
             timeline: self,
             src,
-            base: shared.as_ref().unwrap_or(base),
+            base,
+            inks: inks.as_deref(),
             raster,
             progress: &mut progress,
             cancelled: &cancelled,
@@ -134,6 +132,8 @@ impl Sequence<'_> {
             .transpose()?;
         let mut bytes = Vec::new();
         let mut memory = engine::Memory::default();
+        let smoothing = timeline.smoothing_amount(self.base.mode);
+        let reference = timeline.smoothing_reference(src, self.base, self.inks, Some(&self.raster));
         let mut renderer = engine::RenderContext::default();
         let mut variations = engine::VariationCache::default();
         for frame in 0..timeline.output_frames() {
@@ -158,11 +158,14 @@ impl Sequence<'_> {
                     renderer.render(engine::RenderRequest::production(input, p, p.output))
                 })?
             } else {
-                let p = timeline.sample(self.base, position);
-                let out = self.raster.output(input, &p);
+                let p =
+                    timeline.live_frame(input, self.base, self.inks, Some(&self.raster), position);
                 renderer.render(
-                    engine::RenderRequest::production(input, &p, out)
-                        .temporal(timeline.smoothing_amount(self.base.mode), &mut memory),
+                    engine::RenderRequest::production(input, &p, p.output).animation(
+                        smoothing,
+                        &mut memory,
+                        reference.as_ref(),
+                    ),
                 )?
             };
 

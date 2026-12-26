@@ -476,6 +476,36 @@ fn every_shape_control_changes_its_pattern_and_no_other() {
 }
 
 #[test]
+fn contour_density_limit_leaves_gentle_gradients_and_transparent_edges_alone() {
+    let rgba: Vec<_> = (0..256 * 32)
+        .flat_map(|i| {
+            let v = (i % 256) as u8;
+            if (100..145).contains(&v) {
+                [255, 0, 0, 0]
+            } else {
+                [v, v, v, 255]
+            }
+        })
+        .collect();
+    let source = Source::new(256, 32, 256, 32, &rgba);
+    let mut p = Params {
+        algorithm: Algorithm::Contour,
+        size: 1.,
+        depth: 40.,
+        ..Default::default()
+    };
+    let draw = |p: &Params| {
+        RenderRequest::production(&source, p, Output::Source)
+            .render()
+            .unwrap()
+            .px
+    };
+    let original = draw(&p);
+    p.shape.density_limit = 1.;
+    assert!(original == draw(&p));
+}
+
+#[test]
 fn ripple_rings_follow_their_centre() {
     let src = Source::new(200, 200, 200, 200, &[128; 200 * 200 * 4].map(|v: u8| v));
     let f = RenderRequest::production(

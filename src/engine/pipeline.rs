@@ -3,6 +3,7 @@ use crate::files::Result;
 use std::borrow::Cow;
 use std::sync::Weak;
 
+#[derive(Clone, Copy)]
 enum Target<'a> {
     Production(&'a Source),
     Preview {
@@ -12,12 +13,36 @@ enum Target<'a> {
     },
 }
 
+pub(super) struct ReferenceKey {
+    params: Params,
+    preview: Option<(Weak<Source>, Quality, usize)>,
+}
+
+impl ReferenceKey {
+    fn matches(&self, params: &Params, target: Target<'_>) -> bool {
+        self.params == *params
+            && match (&self.preview, target) {
+                (None, Target::Production(_)) => true,
+                (
+                    Some((id, q, side)),
+                    Target::Preview {
+                        source,
+                        quality,
+                        max_side,
+                    },
+                ) => id.ptr_eq(&Arc::downgrade(source)) && *q == quality && *side == max_side,
+                _ => false,
+            }
+    }
+}
+
 pub struct RenderRequest<'a> {
     target: Target<'a>,
     params: &'a Params,
     output: Output,
     clean: bool,
     history: Option<(f64, &'a mut Memory)>,
+    reference: Option<&'a Params>,
 }
 
 impl<'a> RenderRequest<'a> {
@@ -28,6 +53,7 @@ impl<'a> RenderRequest<'a> {
             output,
             clean: false,
             history: None,
+            reference: None,
         }
     }
 
@@ -47,6 +73,7 @@ impl<'a> RenderRequest<'a> {
             output: params.output,
             clean: false,
             history: None,
+            reference: None,
         }
     }
 
@@ -55,8 +82,20 @@ impl<'a> RenderRequest<'a> {
         self
     }
 
-    pub fn temporal(mut self, amount: f64, memory: &'a mut Memory) -> Self {
+    pub fn temporal(self, amount: f64, memory: &'a mut Memory) -> Self {
+        self.animation(amount, memory, None)
+    }
+
+    /// Use one Memory per sequence. A loop reads the same unanimated print at every position.
+    /// Start a fresh Memory when replacing the production still. Preview sources are tracked here.
+    pub fn animation(
+        mut self,
+        amount: f64,
+        memory: &'a mut Memory,
+        reference: Option<&'a Params>,
+    ) -> Self {
         self.history = Some((amount, memory));
+        self.reference = reference.filter(|_| amount > 0.);
         self
     }
 
@@ -159,9 +198,10 @@ impl RenderContext {
 
     fn render_inner(
         &mut self,
-        request: RenderRequest<'_>,
+        mut request: RenderRequest<'_>,
         adjusted: bool,
     ) -> Result<RenderedFrame> {
+        request.prepare_history(&mut self.cache)?;
         let mut job = request.prepare(&mut self.cache, adjusted)?;
         let frame = job.clean_frame(&mut self.cache);
         Ok(self.finish_frame(job, frame))
@@ -204,6 +244,18 @@ impl RenderContext {
 
 type CleanKey = (Params, Quality, usize);
 
+impl Params {
+    fn has_finishing(&self) -> bool {
+        self.print.enabled || self.effects.iter().any(|e| !e.before && e.active())
+    }
+
+    pub(crate) fn without_finishing(mut self) -> Self {
+        self.print = Default::default();
+        self.effects.retain(|e| e.before);
+        self
+    }
+}
+
 struct PreparedRender<'a> {
     target: Target<'a>,
     params: Params,
@@ -214,6 +266,49 @@ struct PreparedRender<'a> {
 }
 
 impl<'a> RenderRequest<'a> {
+    fn prepare_history(&mut self, cache: &mut PreviewCache) -> Result<()> {
+        let Some((amount, memory)) = &mut self.history else {
+            return Ok(());
+        };
+        let Some(params) = self.reference else {
+            if memory.reference.is_some() {
+                memory.clear();
+            }
+            return Ok(());
+        };
+        if memory
+            .reference
+            .as_ref()
+            .is_some_and(|key| key.matches(params, self.target))
+        {
+            return Ok(());
+        }
+        memory.clear();
+        let request = RenderRequest {
+            target: self.target,
+            params,
+            output: params.output,
+            clean: true,
+            history: Some((*amount, memory)),
+            reference: None,
+        };
+        // Capture the adjusted image and the separate diffusion grids, before any finishing effects.
+        request.prepare(cache, false)?.rasterise(cache);
+        let preview = match self.target {
+            Target::Production(_) => None,
+            Target::Preview {
+                source,
+                quality,
+                max_side,
+            } => Some((Arc::downgrade(source), quality, max_side)),
+        };
+        memory.reference = Some(Box::new(ReferenceKey {
+            params: params.clone(),
+            preview,
+        }));
+        Ok(())
+    }
+
     fn prepare(self, cache: &mut PreviewCache, adjusted: bool) -> Result<PreparedRender<'a>> {
         let RenderRequest {
             target,
@@ -221,6 +316,7 @@ impl<'a> RenderRequest<'a> {
             output,
             clean,
             history,
+            ..
         } = self;
         if params.effects.len() > MAX_EFFECTS {
             return Err("At most 16 effects are supported".into());
@@ -248,17 +344,12 @@ impl<'a> RenderRequest<'a> {
         } else {
             Some(layout(original, &p, output)?)
         };
-        let mut history = history;
-        if let Some((_, m)) = &mut history {
-            m.trails.retain(|t| {
-                !clean && !adjusted && p.effects.iter().any(|e| e.id == t.id && e.persistent())
-            });
-        }
-        let history =
-            history.filter(|(amount, _)| *amount > 0. || p.effects.iter().any(|e| e.persistent()));
-        let finishing = !adjusted
-            && !clean
-            && (p.print.enabled || p.effects.iter().any(|e| !e.before && e.active()));
+        let include_effects = !adjusted && !clean;
+        let history = history.and_then(|(amount, memory)| {
+            memory.update_trails(&p, include_effects);
+            (amount > 0. || p.effects.iter().any(|e| e.persistent())).then_some((amount, memory))
+        });
+        let finishing = include_effects && p.has_finishing();
 
         Ok(PreparedRender {
             target,
@@ -268,6 +359,23 @@ impl<'a> RenderRequest<'a> {
             history,
             finishing,
         })
+    }
+}
+
+impl Memory {
+    fn update_trails(&mut self, p: &Params, include_effects: bool) {
+        self.trails.retain(|t| {
+            include_effects && p.effects.iter().any(|e| e.id == t.id && e.persistent())
+        });
+    }
+
+    fn adjusted_still(&self, adjustments: &Adjustments) -> Option<Arc<Adjusted>> {
+        let key = self.reference.as_ref()?;
+        if key.params.adjustments() == *adjustments {
+            self.picture.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -295,10 +403,7 @@ impl PreparedRender<'_> {
         {
             return None;
         }
-        let mut key = self.params.clone();
-        key.print = Default::default();
-        key.effects.retain(|e| e.before);
-        Some((key, quality, side))
+        Some((self.params.clone().without_finishing(), quality, side))
     }
 
     fn clean_frame(&mut self, cache: &mut PreviewCache) -> RenderedFrame {
@@ -334,7 +439,14 @@ impl PreparedRender<'_> {
             .map(|(a, m)| (*a, &mut **m));
         let picture;
         let (src, adj) = match self.target {
-            Target::Production(src) => (src, Arc::new(adjust(src, &p.adjustments()))),
+            Target::Production(src) => {
+                let adjustments = p.adjustments();
+                let adj = history
+                    .as_ref()
+                    .and_then(|(_, m)| m.adjusted_still(&adjustments))
+                    .unwrap_or_else(|| Arc::new(adjust(src, &adjustments)));
+                (src, adj)
+            }
             Target::Preview {
                 source, quality, ..
             } => {
@@ -349,16 +461,14 @@ impl PreparedRender<'_> {
             None => adj,
         };
         let Some(export) = self.export else {
-            if let Some((_, memory)) = history {
+            if let Some((_, memory)) = history
+                && memory.reference.is_none()
+            {
                 memory.cells = Default::default();
             }
             return adjusted_frame(&adj, src.size(), p.palette.take());
         };
-        let field = match (p.split_enabled(), p.split.kind) {
-            (true, SplitKind::Detail) if preview.is_some() => Cow::Borrowed(cache.detail(&adj)),
-            (true, SplitKind::Detail) => Cow::Owned(detail::contrast(&adj)),
-            _ => Cow::Borrowed(adj.y.as_slice()),
-        };
+        let field = cache.split_field(&adj, p, preview.is_some());
         layers::render(src, &adj, p, export, preview, history, &field)
     }
 }
@@ -376,6 +486,19 @@ struct PreviewCache {
 }
 
 impl PreviewCache {
+    fn split_field<'a>(
+        &'a mut self,
+        adj: &'a Arc<Adjusted>,
+        p: &Params,
+        preview: bool,
+    ) -> Cow<'a, [f32]> {
+        match (p.split_enabled(), p.split.kind) {
+            (true, SplitKind::Detail) if preview => Cow::Borrowed(self.detail(adj)),
+            (true, SplitKind::Detail) => Cow::Owned(detail::contrast(adj)),
+            _ => Cow::Borrowed(&adj.y),
+        }
+    }
+
     fn detail(&mut self, picture: &Arc<Adjusted>) -> &[f32] {
         // Changing the split or either pattern leaves the adjusted image intact.
         let id = Arc::downgrade(picture);

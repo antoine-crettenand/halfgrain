@@ -51,6 +51,22 @@ At 50% smoothing, 1080p Standard p95 increased from 27.84 to 30.62 ms. A first a
 
 A final isolation run measured 1080p Standard with 50% smoothing at 27.43 ms for the baseline, 27.92 ms after phase 1, 27.48 ms after phase 2 and 27.95 ms in the combined workspace. The benchmark calls the worker directly, bypassing desktop preview state. These measurements do not identify a single cause for the small slowdown. The initial p95 spike did not persist across trials.
 
+## Packed sources, history and frame selection
+
+26 December 2026 · Linux x86-64, two cores, FFmpeg 6.1 · Compared with the workspace as it stood on 25 December
+
+Eight-bit pictures without a colour profile now stay packed in memory. Pictures with an ICC profile and deeper formats still use floats. Four copies of a 4900 × 5880 px JPEG without a profile were open during the memory check. Values are medians.
+
+| Measurement | Before | After |
+|---|---:|---:|
+| Memory for four open pictures, MiB | 1,452 | 463 |
+| Open one picture, ms | 888 | 369 |
+| Export with Blur 20, ms | 2,603 | 2,082 |
+| Plain export, ms | 855 | 858 |
+| 1600 × 900 video frame, Standard preview, ms | 90.4 | 92.4 |
+
+All 62 reference files matched byte for byte before and after on this machine. That run predates the merge with the Contour density limit. The two large-image checks passed. Six of the seven FFmpeg checks passed. `movies_report_colour_and_preserve_native_pixels` fails with FFmpeg 6.1 before and after, because the ProRes stream reports no colour range. macOS packaging, native codecs and the animation benchmark were not run.
+
 ## Code distribution
 
 The combined working tree contains 44,974 code lines across Rust, Objective-C, Swift, Python and shell. Counts exclude 2,068 blank and 141 comment-only lines. Embedded catalogue declarations count as code. Binary assets, project fixtures, dependencies and build output are excluded. Rust test-only items are counted separately even inside production modules.

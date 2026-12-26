@@ -314,6 +314,69 @@ fn seamless_png_sequence_matches_preview_including_last_frame() {
 }
 
 #[test]
+fn loop_smoothing_uses_the_trimmed_still_for_every_frame() {
+    use halfgrain::engine::Memory;
+    let src = grey();
+    let base = Params {
+        algorithm: Algorithm::FloydSteinberg,
+        mode: Mode::Tonal,
+        output: Output::Source,
+        temporal: Temporal {
+            kind: MotionKind::Shimmer,
+            amount: 20.,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut t = Timeline {
+        frames: 14,
+        start_frame: 2,
+        seamless: true,
+        smoothing: 65.,
+        format: halfgrain::motion::Format::Frames,
+        ..Default::default()
+    };
+    let mut black = Track::new(Property::Black);
+    black.keys.extend([(0, 100.), (2, 22.), (8, 24.)]);
+    t.tracks.push(black);
+    let mut still = t.sample(&base, t.start_frame);
+    still.temporal.kind = MotionKind::Off;
+    let dir = std::env::temp_dir().join(format!("hg-smooth-loop-{}", std::process::id()));
+    t.export_until(&src, &base, &dir, |_| {}, || false).unwrap();
+    let mut changed = false;
+    for (i, frame) in (t.start_frame..t.frames).enumerate() {
+        let p = t.sample(&base, frame);
+        // Independently prime a fresh renderer from the still, never from frame i - 1.
+        let mut memory = Memory::default();
+        let mut render = |p: &Params| {
+            RenderRequest::production(&src, p, p.output)
+                .temporal(0.65, &mut memory)
+                .render()
+                .unwrap()
+                .px
+        };
+        render(&still);
+        let expected = render(&p);
+        let plain = RenderRequest::production(&src, &p, p.output)
+            .render()
+            .unwrap();
+        changed |= expected != plain.px;
+        let png = image::open(dir.join(format!("{:06}.png", i + 1)))
+            .unwrap()
+            .into_rgba8();
+        assert!(
+            expected
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .eq(png.into_raw()),
+            "frame {frame}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(changed);
+}
+
+#[test]
 fn crawl_and_shimmer_move_on_every_frame_across_the_loop_seam() {
     let src = grey();
     let t = Timeline {
@@ -610,4 +673,74 @@ fn text_bleed_has_no_effect_even_at_indexed_palette_thresholds() {
         assert!(printed.iter().any(|pixel| *pixel != printed[0]), "{mode:?}");
         assert!(printed == render(100.), "{mode:?}");
     }
+}
+
+#[test]
+fn playback_matches_export_with_automatic_inks_and_persistent_effects() {
+    use halfgrain::engine::effects::{Effect, EffectKind};
+    use halfgrain::engine::{Memory, Quality, RenderContext};
+    let (w, h) = (96, 64);
+    let pixels: Vec<_> = (0..w * h)
+        .flat_map(|i| [(i % w * 2) as u8, (i / w * 3) as u8, 90, 255])
+        .collect();
+    let src = std::sync::Arc::new(Source::new(w, h, w, h, &pixels));
+    // Auto output on a changing grid. The first frame fixes the exported size.
+    let base = Params {
+        mode: Mode::Indexed,
+        colours: 4,
+        size: 3.,
+        effects: vec![Effect {
+            angle: 50.,
+            ..Effect::new(EffectKind::Phosphor)
+        }],
+        ..Default::default()
+    };
+    let mut timeline = Timeline {
+        frames: 7,
+        start_frame: 2,
+        smoothing: 40.,
+        format: halfgrain::motion::Format::Frames,
+        ..Default::default()
+    };
+    for (property, values) in [(Property::Hue, [0., 90.]), (Property::Size, [2., 4.])] {
+        let mut track = Track::new(property);
+        track.keys.extend([(2, values[0]), (6, values[1])]);
+        timeline.tracks.push(track);
+    }
+    let dir = std::env::temp_dir().join(format!("hg-auto-inks-{}", std::process::id()));
+    timeline
+        .export_until(&src, &base, &dir, |_| {}, || false)
+        .unwrap();
+
+    let raster = timeline.raster(&src, &base).unwrap();
+    let inks = timeline
+        .sequence_palette_until(&src, &base, || false)
+        .unwrap()
+        .unwrap();
+    let mut context = RenderContext::default();
+    let mut memory = Memory::default();
+    let mut frames = Vec::new();
+    for n in timeline.start_frame..timeline.frames {
+        // Spelled out here because export goes through `live_frame` as well.
+        let mut p = timeline.sample(&base, n);
+        p.palette = Some(inks.clone());
+        p.output = raster.output(&src, &p);
+        let live = timeline.live_frame(&src, &base, Some(&inks), Some(&raster), n);
+        assert_eq!(live, p, "frame {n}");
+        let request = RenderRequest::preview(&src, &p, Quality::Full, 1024)
+            .temporal(timeline.smoothing_amount(base.mode), &mut memory);
+        let shown = context.render(request).unwrap();
+        let name = format!("{:06}.png", n - timeline.start_frame + 1);
+        let png = image::open(dir.join(name)).unwrap().into_rgba8();
+        assert_eq!(
+            png.dimensions(),
+            (shown.width as u32, shown.height as u32),
+            "frame {n}"
+        );
+        let exported: Vec<_> = png.pixels().map(|p| u32::from_le_bytes(p.0)).collect();
+        assert!(exported == shown.px, "frame {n}");
+        frames.push(exported);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(frames[0] != frames[4]);
 }

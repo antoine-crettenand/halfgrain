@@ -41,6 +41,12 @@ impl Player {
         timeline.variation_frame(live, self.frame)
     }
 
+    /// The extracted palette, as long as nothing it depends on has changed.
+    fn sequence_inks(&self, timeline: &Timeline, live: &Params) -> Option<&[Swatch]> {
+        let (key, inks) = self.inks.as_ref()?;
+        (timeline.palette_key(live)? == *key).then_some(inks)
+    }
+
     fn accept_inks(
         &mut self,
         token: std::sync::Weak<()>,
@@ -145,24 +151,23 @@ impl App {
     }
 
     pub(super) fn frame_params(&self) -> Params {
+        self.preview_frames().0
+    }
+
+    pub(super) fn preview_frames(&self) -> (Params, Option<Box<Params>>) {
         let player = &self.studio.player;
+        let live = &self.store.active.params;
         if player.preview
             && let Some(d) = self.doc()
         {
             let timeline = &d.book.timeline;
-            let mut p = timeline.sample(&self.store.active.params, player.frame);
-            if let Some((k, inks)) = &player.inks
-                && let Some(key) = timeline.palette_key(&self.store.active.params)
-                && *k == key
-            {
-                p.palette = Some(inks.clone());
-            }
-            if let Ok(raster) = timeline.raster(&d.source, &self.store.active.params) {
-                p.output = raster.output(&d.source, &p);
-            }
-            p
+            let inks = player.sequence_inks(timeline, live);
+            let raster = timeline.raster(&d.source, live).ok();
+            let frame = timeline.live_frame(&d.source, live, inks, raster.as_ref(), player.frame);
+            let reference = timeline.smoothing_reference(&d.source, live, inks, raster.as_ref());
+            (frame, reference.map(Box::new))
         } else {
-            self.store.active.params.clone()
+            (live.clone(), None)
         }
     }
     fn request_sequence_inks(&mut self) {
@@ -339,8 +344,7 @@ impl App {
             if !self.dragging {
                 doc.book
                     .history
-                    .record(history::Edit::Timeline(Box::new(old)));
-                editor.redo.clear();
+                    .record(history::Edit::Timeline(Box::new(old)), editor);
             }
             self.dragging = ctx.input(|i| i.pointer.primary_down());
         }

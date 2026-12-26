@@ -331,6 +331,10 @@ const GLYPHS: [[u8; 7]; 10] = [
     [31, 21, 31, 21, 31, 21, 31],
 ];
 
+pub(super) fn contour_cycles(depth: f64) -> f64 {
+    4.0 + 36.0 * depth.abs()
+}
+
 pub(super) struct Field<'a> {
     pub(super) map: Option<&'a ScreenMap>,
     pub(super) algo: Algorithm,
@@ -709,7 +713,7 @@ impl Field<'_> {
                         * self.depth
                     + (band as i64 & 1) as f64 * shape.stagger / 100.)
             }
-            Contour => tri(self.soft(x, y) * (4.0 + 36.0 * self.depth.abs()) + off),
+            Contour => tri(self.soft(x, y) * contour_cycles(self.depth) + off),
             Ripple => tri(polar().0 + self.soft(x, y) * 9.0 * self.depth + off),
             Spiral => {
                 let (radius, turn) = polar();

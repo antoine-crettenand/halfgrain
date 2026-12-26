@@ -61,8 +61,7 @@ impl App {
                     .as_secs(),
             },
         });
-        b.history.record(history::Edit::Remove(key));
-        editor.redo.clear();
+        b.history.record(history::Edit::Remove(key), editor);
         Some(key)
     }
 
@@ -74,8 +73,7 @@ impl App {
             let previous = std::mem::replace(&mut s.data.name, name);
             doc.book
                 .history
-                .record(history::Edit::Rename(key, previous));
-            editor.redo.clear();
+                .record(history::Edit::Rename(key, previous), editor);
         }
     }
 
@@ -89,8 +87,7 @@ impl App {
         let shot = doc.book.remove_variation(index, &mut self.workspace.mode);
         doc.book
             .history
-            .record(history::Edit::Restore(index, Box::new(shot)));
-        editor.redo.clear();
+            .record(history::Edit::Restore(index, Box::new(shot)), editor);
     }
 
     pub(crate) fn export_variation(&mut self, key: u64) {
@@ -199,9 +196,10 @@ impl App {
         if let Some(track) = track
             && track != book.timeline.transitions
         {
-            book.history
-                .record(history::Edit::Timeline(Box::new(book.timeline.clone())));
-            editor.redo.clear();
+            book.history.record(
+                history::Edit::Timeline(Box::new(book.timeline.clone())),
+                editor,
+            );
             book.timeline.transitions = track;
             if book.path.is_none() && book.timeline.clip.is_none() {
                 self.timeline_defaults = timeline::preferences(&book.timeline);

@@ -91,6 +91,7 @@ shape! {
     sway "Sway" 0.0..100.0 step 1.0 = 0.0 "Bends the whole pattern into a wave, whatever the picture."
     sway_length "Sway length" 2.0..100.0 step 1.0 = 20.0 "Length of one sway, in lines or dots."
     smoothing "Smoothing %" 0.0..400.0 step 5.0 = 100.0 "How much picture detail is blurred before it bends the lines. Low values follow fine detail, high values give calm curves."
+    density_limit "Density limit" 0.0..1.0 step 1.0 = 0.0 "Keep contour lines from crowding together where tones change sharply."
     grain "Edge grain" 0.0..100.0 step 1.0 = 0.0 "Roughens the edges of the shapes."
     grain_size "Grain size %" 25.0..400.0 step 5.0 = 100.0 "Coarseness of the edge grain."
     angle_c "Cyan angle" 0.0..180.0 step 1.0 = 15.0 "Screen angle of the cyan plate, before Angle turns all four."
@@ -233,7 +234,7 @@ impl Algorithm {
                 "sway_length",
                 "smoothing",
             ],
-            Contour => &["phase", "skew", "smoothing"],
+            Contour => &["phase", "skew", "smoothing", "density_limit"],
             Ripple => &["centre_x", "centre_y"],
             Spiral => &["centre_x", "centre_y", "arms"],
             Square | Diamond => &["roundness"],

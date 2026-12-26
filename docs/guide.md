@@ -79,6 +79,8 @@ Classic diffusion scans left to right by default. Enable **Alternate row directi
 
 In Tonal mode, **Line warp** uses ink and paper. **Beam modulation** uses the swatches directly, so it has no ink strength sliders. In RGB it skips the guide blur. **Text** ignores Ink bleed. When two patterns share a setting, the inspector keeps it available if either pattern uses it.
 
+If **Contour** lines break into speckles at sharp edges, turn on **Pattern → Advanced → Density limit**. It smooths the paths of crowded lines. Leave it off for the original texture. In Overprint, set it separately for each ink. Overlapping inks can still create dark colours.
+
 Halftones rank sampled spot values across the output grid before applying the image tones. A deterministic blue-noise ordering splits ties along the same contour. Calibration depends on raster geometry and screen settings, so cropping or resizing can change pixel decisions. Dots and other symmetric spots repeat every 90°, lines every 180°. CMYK uses 15°, 75°, 0° and 45° offsets for C, M, Y and K relative to the base screen and user angle. At very short periods even correct average coverage can leave too few pixels for the dot shape. The inspector says when dots are too fine.
 
 ### Indexed halftone sampling
@@ -215,6 +217,10 @@ Choose **Edit live** to use the inspector values. Change a setting and click **S
 **Advanced** contains sequence length, starting frame, frame rate, smoothing, seed variation and seamless looping. Imported video sets the frame rate. Use **Trim…** to change the source range or **Advanced → Unlink video** to return to the still image. **Render…** opens the format and destination options.
 
 **Vary seed** changes random marks on each frame, including seeded glyphs, both sides of a split, every Overprint ink and Gaussian noise. Returning to a frame gives the same marks. **Seamless loop** keeps the seeds fixed.
+
+For a still image, turn on **Seamless loop** and raise **Smoothing** to reduce flicker in diffusion patterns. Each frame uses the same reference print, made at **Starting frame** with Motion off. Try 50% first. Higher values hold more dots in place and can soften the movement. **0%** leaves the animation unchanged.
+
+Imported video and stills with **Seamless loop** off use the previous frame for smoothing. **Recolour** and variation transitions pause smoothing and keep your setting.
 
 For continuous grain, choose **Crawl** or **Shimmer** in **Motion**. Crawl moves the texture diagonally. Shimmer lets individual dots brighten and fade in place. Both work with **Seamless loop**. Adjust **Strength** for contrast and **Motion → Advanced → Scale** for grain size.
 

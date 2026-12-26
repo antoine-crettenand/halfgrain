@@ -6,6 +6,81 @@ use halfgrain::{
 use std::{fs, process::Command, sync::Arc};
 
 #[test]
+#[ignore = "requires FFmpeg with libx264"]
+fn imported_video_keeps_sequential_smoothing_with_a_saved_loop_preference() {
+    use halfgrain::engine::Memory;
+    use halfgrain::motion::{Clip, VideoReader};
+    use halfgrain::params::Algorithm;
+    let dir = std::env::temp_dir().join(format!("hg-smooth-video-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("gradient.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=96x64:r=8:d=1,geq=lum='30+2*X+N':cb=128:cr=128",
+            "-c:v",
+            "libx264",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let t = Timeline {
+        clip: Some(Clip {
+            path: path.clone(),
+            fps: 8,
+            first: 0,
+            end: 8,
+        }),
+        fps: 8,
+        frames: 8,
+        start_frame: 2,
+        seamless: true,
+        smoothing: 60.,
+        format: Format::Frames,
+        ..Default::default()
+    };
+    let p = Params {
+        mode: Mode::Tonal,
+        algorithm: Algorithm::FloydSteinberg,
+        output: Output::Source,
+        ..Default::default()
+    };
+    let poster = Source::new(96, 64, 96, 64, &[255; 96 * 64 * 4]);
+    let out = dir.join("frames");
+    t.export_until(&poster, &p, &out, |_| {}, || false).unwrap();
+    let mut reader =
+        VideoReader::open(&path, (96, 64), t.fps, t.start_frame, t.output_frames()).unwrap();
+    let mut memory = Memory::default();
+    let mut bytes = Vec::new();
+    let mut changed = false;
+    for frame in 1..=t.output_frames() {
+        reader.read(&mut bytes).unwrap();
+        let src = Source::new(96, 64, 96, 64, &bytes);
+        let request = || RenderRequest::production(&src, &p, p.output);
+        let expected = request().temporal(0.6, &mut memory).render().unwrap();
+        changed |= request().render().unwrap().px != expected.px;
+        let png = image::open(out.join(format!("{frame:06}.png")))
+            .unwrap()
+            .into_rgba8();
+        assert!(
+            expected
+                .px
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .eq(png.into_raw()),
+            "frame {frame}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(changed);
+}
+
+#[test]
 fn only_auto_movies_enlarge_the_native_grid() {
     let mut timeline = Timeline::default();
     let p = Params::default();

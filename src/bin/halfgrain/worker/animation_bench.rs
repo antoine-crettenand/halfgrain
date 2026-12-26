@@ -66,8 +66,8 @@ fn animation_preview_benchmark() {
                 let mut first = 0.;
                 for frame in 0..timeline.frames {
                     let start = Instant::now();
-                    let mut params = timeline.sample(&base, frame);
-                    params.output = timeline.raster(&src, &base).unwrap().output(&src, &params);
+                    let raster = timeline.raster(&src, &base).unwrap();
+                    let params = timeline.live_frame(&src, &base, None, Some(&raster), frame);
                     worker.preview(
                         PreviewJob {
                             id: frame as u64,
@@ -82,6 +82,7 @@ fn animation_preview_benchmark() {
                             }),
                             content: PreviewContent::Live {
                                 params: Box::new(params),
+                                reference: None,
                                 adjusted: false,
                                 solo: None,
                                 image_drag: None,

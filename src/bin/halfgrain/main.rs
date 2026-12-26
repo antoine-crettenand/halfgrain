@@ -192,34 +192,36 @@ impl App {
         self.request_preview();
     }
 
+    fn preview_plate(&self) -> Option<usize> {
+        let p = &self.store.active.params;
+        self.patterns.solo.filter(|&i| {
+            p.mode == Mode::Overprint && i < p.overprint.inks.len() && !self.previewing_variations()
+        })
+    }
+
     fn request_preview(&mut self) {
         let Some(d) = self.store.current() else {
             return;
         };
         let adjusted = self.workspace.mode == Preview::Adjusted;
-        let p = &self.store.active.params;
-        if p.mode != Mode::Overprint
-            || self.previewing_variations()
-            || self
-                .patterns
-                .solo
-                .is_some_and(|i| i >= p.overprint.inks.len())
-        {
-            self.patterns.solo = None;
-        }
-        let solo = self.patterns.solo;
+        let solo = self.preview_plate();
+        self.patterns.solo = solo;
         let request = self.preview.begin(adjusted, solo, self.dragging);
         let draft = self.palettes.draft();
         let content = if !adjusted && let Some(frame) = self.variation_frame() {
             PreviewContent::Variations(Box::new(frame))
         } else {
-            let mut params = self.frame_params();
+            let (mut params, mut reference) = self.preview_frames();
             if let Some(adjustment) = draft {
                 // Keep the draft out of project files, undo and autosave until Apply.
                 adjustment.set_inks(&mut params);
+                if let Some(still) = &mut reference {
+                    adjustment.set_inks(still);
+                }
             }
             PreviewContent::Live {
                 params: Box::new(params),
+                reference,
                 adjusted,
                 solo,
                 image_drag: self.image_drag.clone(),
@@ -576,10 +578,7 @@ impl App {
     fn record_edit(&mut self, ctx: &egui::Context, before: history::SettingsEdit, typed: bool) {
         self.workspace.feedback.clear();
         if !self.dragging || typed {
-            self.store.active.undo.push(history::Record::new(before));
-            if self.store.active.undo.len() > 100 {
-                self.store.active.undo.remove(0);
-            }
+            history::push(&mut self.store.active.undo, before);
         }
         self.dragging = !typed && ctx.input(|i| i.pointer.primary_down());
         self.store.active.redo.clear();

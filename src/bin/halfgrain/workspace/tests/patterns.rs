@@ -676,6 +676,29 @@ fn dot_size_notes_point_out_problems() {
 }
 
 #[test]
+fn contour_density_limit_is_saved_per_ink() {
+    let mut desk = Desk::new();
+    desk.app.set_colour_mode(Mode::Overprint);
+    desk.app.select_pattern(Algorithm::Contour);
+    desk.open_controls("+");
+    desk.app.select_pattern(Algorithm::Contour);
+    assert!(!desk.inspector_shows("Density limit"));
+    desk.open_controls("Advanced");
+    desk.open_controls("Density limit");
+
+    let mut saved = serde_json::to_value(&desk.app.store.active.params).unwrap();
+    saved["shape"]
+        .as_object_mut()
+        .unwrap()
+        .remove("density_limit");
+    let restored: Params = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.shape.density_limit, 0.);
+    assert_eq!(restored.pattern_for(2, false).shape.density_limit, 1.);
+    desk.open_controls("Ink 2");
+    assert!(!desk.inspector_shows("Density limit"));
+}
+
+#[test]
 fn indexed_halftone_sampling_is_remembered_and_undoable() {
     let mut desk = Desk::new();
     desk.app.store.active.params.mode = Mode::Indexed;

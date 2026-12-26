@@ -19,12 +19,15 @@ mod plan;
 mod preview_tests;
 pub mod print;
 mod screens;
+mod source;
+pub use source::Source;
+pub(crate) use source::{BASE_SIDE, Samples};
 mod transition;
 mod variations;
 pub(crate) use variations::VariationCache;
 pub mod temporal;
 mod threshold;
-use filters::{blur, encoded, filter_channel, linear, weighted_filter};
+use filters::{blur, filter_channel, weighted_filter};
 use palette::PaletteMatcher;
 pub use palette::{ChromaRamp, extract_palette, gamut_map, indexed_pair, oklch};
 pub(crate) use palette::{Clusters, mix_oklab};
@@ -68,84 +71,6 @@ fn hash(x: i64, y: i64) -> f64 {
 }
 fn fract(v: f64) -> f64 {
     v - v.floor()
-}
-
-pub struct Source {
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-    pub(crate) w: usize,
-    pub(crate) h: usize,
-    pub(crate) rgb: [Plane; 3],
-    pub(crate) alpha: Option<Plane>,
-}
-
-pub(crate) const BASE_SIDE: usize = 1600;
-
-impl Source {
-    pub fn new(width: usize, height: usize, w: usize, h: usize, rgba: &[u8]) -> Self {
-        Self::from_bytes::<4>(width, height, w, h, rgba)
-    }
-
-    pub(crate) fn from_bytes<const N: usize>(
-        width: usize,
-        height: usize,
-        w: usize,
-        h: usize,
-        bytes: &[u8],
-    ) -> Self {
-        assert_eq!(bytes.len(), w * h * N);
-        let (pixels, _) = bytes.as_chunks::<N>();
-        let plane = |c: usize| {
-            let read = |p: &[u8; N]| f32::from(p[c]);
-            if pixels.len() < 65536 {
-                pixels.iter().map(read).collect::<Plane>()
-            } else {
-                pixels.par_iter().with_min_len(32768).map(read).collect()
-            }
-        };
-        let alpha = (N == 4 && pixels.iter().any(|p| p[3] != 255))
-            .then(|| pixels.iter().map(|p| f32::from(p[3]) / 255.).collect());
-        Self {
-            width,
-            height,
-            w,
-            h,
-            rgb: [plane(0), plane(1), plane(2)],
-            alpha,
-        }
-    }
-
-    pub fn size(&self) -> (usize, usize) {
-        (self.width, self.height)
-    }
-
-    pub fn raster_size(&self) -> (usize, usize) {
-        (self.w, self.h)
-    }
-
-    pub fn has_alpha(&self) -> bool {
-        self.alpha.is_some()
-    }
-
-    #[inline]
-    pub fn rgb_at(&self, x: usize, y: usize) -> [f32; 3] {
-        assert!(x < self.w && y < self.h);
-        self.rgb.each_ref().map(|plane| plane[y * self.w + x])
-    }
-
-    #[inline]
-    pub fn rgba8(&self, x: usize, y: usize) -> [u8; 4] {
-        let [r, g, b] = self.rgb_at(x, y).map(|v| v.round() as u8);
-        let a = self
-            .alpha
-            .as_ref()
-            .map_or(255, |a| (a[y * self.w + x] * 255.).round() as u8);
-        [r, g, b, a]
-    }
-
-    fn unit(&self) -> f64 {
-        (self.width.max(self.height) as f64 / BASE_SIDE as f64).max(1.0)
-    }
 }
 
 #[derive(Clone)]
@@ -288,7 +213,7 @@ pub(crate) fn adjust(src: &Source, p: &Adjustments) -> Adjusted {
         [*r, *g, *b] = c.map(|v| v as f32);
         c
     };
-    let mut alpha = src.alpha.clone();
+    let mut alpha = src.alpha.as_ref().map(Samples::to_plane);
     let [red, green, blue] = &mut rgb;
     let pixels = red.par_iter_mut().zip(green).zip(blue);
     let filtered =
@@ -802,10 +727,18 @@ fn dither(
         adj
     };
     let period = period(src, p);
-    let soft = p
-        .algorithm
-        .follows_tone()
-        .then(|| soft_tone(adj, p, span.0, period));
+    let depth = p.depth / 100.;
+    let soft = p.algorithm.follows_tone().then(|| {
+        let mut guide = soft_tone(adj, p, span.0, period);
+        if p.algorithm == Algorithm::Contour && p.shape.density_limit >= 0.5 {
+            let samples = (
+                grid.w.min(plan.raster.size.0),
+                grid.h.min(plan.raster.size.1),
+            );
+            filters::limit_contours(&mut guide, adj, samples, patterns::contour_cycles(depth));
+        }
+        guide
+    });
 
     let px = if let Some(k) = kernel(p.algorithm) {
         let colours = sys.diffusion_slots(p);
@@ -839,7 +772,7 @@ fn dither(
             step,
             period,
             size: p.size * src.unit(),
-            depth: p.depth / 100.0,
+            depth,
             shape: &p.shape,
             cmyk: p.mode == Mode::Cmyk,
             width: size.0,
@@ -910,6 +843,7 @@ pub struct Memory {
     trails: Vec<effects::Trail>,
     picture: Option<Arc<Adjusted>>,
     cells: [Option<Cells>; 4],
+    reference: Option<Box<pipeline::ReferenceKey>>,
 }
 
 const MOTION_GATE: f32 = 16.0;
@@ -919,7 +853,16 @@ impl Memory {
         *self = Self::default();
     }
 
-    fn steady(&mut self, adj: Arc<Adjusted>, amount: f64) -> Arc<Adjusted> {
+    /// Seeking invalidates sequential history. A still reference is independent of play order.
+    pub fn seek(&mut self) {
+        if self.reference.is_some() {
+            self.trails.clear();
+        } else {
+            self.clear();
+        }
+    }
+
+    fn steady(&mut self, mut adj: Arc<Adjusted>, amount: f64) -> Arc<Adjusted> {
         let Some(last) = self
             .picture
             .as_mut()
@@ -929,9 +872,21 @@ impl Memory {
             self.cells = Default::default();
             return adj;
         };
-        let hold = (amount.clamp(0., 1.) * 0.75) as f32;
+        if self.reference.is_some() {
+            if !Arc::ptr_eq(last, &adj) {
+                Self::blend(Arc::make_mut(&mut adj), last, amount, true);
+            }
+            return adj;
+        }
         let picture = Arc::make_mut(last);
         picture.alpha.clone_from(&adj.alpha);
+        Self::blend(picture, &adj, amount, false);
+        last.clone()
+    }
+
+    // Write into the current frame for a fixed still, or into the running history for video.
+    fn blend(picture: &mut Adjusted, other: &Adjusted, amount: f64, fixed: bool) {
+        let hold = (amount.clamp(0., 1.) * 0.75) as f32;
         let [r, g, b] = &mut picture.rgb;
         let y = &mut picture.y;
         r.par_iter_mut()
@@ -940,18 +895,23 @@ impl Memory {
             .zip(y.par_iter_mut())
             .enumerate()
             .for_each(|(i, (((r, g), b), y))| {
-                let now = [adj.rgb[0][i], adj.rgb[1][i], adj.rgb[2][i], adj.y[i]];
-                let change = (now[0] - *r)
+                let sample = [
+                    other.rgb[0][i],
+                    other.rgb[1][i],
+                    other.rgb[2][i],
+                    other.y[i],
+                ];
+                let change = (sample[0] - *r)
                     .abs()
-                    .max((now[1] - *g).abs())
-                    .max((now[2] - *b).abs())
-                    .max((now[3] - *y).abs());
+                    .max((sample[1] - *g).abs())
+                    .max((sample[2] - *b).abs())
+                    .max((sample[3] - *y).abs());
                 let k = hold * (1. - change / MOTION_GATE).max(0.);
-                for (v, n) in [r, g, b, y].into_iter().zip(now) {
-                    *v = n + (*v - n) * k;
+                for (v, n) in [r, g, b, y].into_iter().zip(sample) {
+                    let (now, prior) = if fixed { (*v, n) } else { (n, *v) };
+                    *v = now + (prior - now) * k;
                 }
             });
-        last.clone()
     }
 
     fn previous(&self, index: usize, amount: f64) -> Option<(&Cells, f64)> {
@@ -959,6 +919,9 @@ impl Memory {
     }
 
     fn keep(&mut self, index: usize, r: &Rendered) {
+        if self.reference.is_some() {
+            return;
+        }
         if r.fine {
             self.cells[index] = None;
             return;
@@ -1094,41 +1057,6 @@ pub fn coverage(f: &RenderedFrame) -> Vec<Coverage> {
     out
 }
 
-impl Source {
-    pub fn proxy(&self) -> Self {
-        self.proxy_to(BASE_SIDE)
-    }
-
-    pub fn proxy_to(&self, side: usize) -> Self {
-        let factor = (side as f64 / self.w.max(self.h) as f64).min(1.);
-        let w = ((self.w as f64 * factor).round() as usize).max(1);
-        let h = ((self.h as f64 * factor).round() as usize).max(1);
-        let resize = |q: &[f32]| resize(q, (self.w, self.h), (w, h));
-        let alpha = self.alpha.as_deref().map(resize);
-        let rgb = std::array::from_fn(|k| {
-            let mut small = resample_with(
-                (self.w, self.h),
-                (w, h),
-                (self.w as f64 / w as f64, self.h as f64 / h as f64),
-                |i| linear(self.rgb[k][i]) * self.alpha.as_ref().map_or(1., |a| a[i]),
-            );
-            for (i, v) in small.iter_mut().enumerate() {
-                let a = alpha.as_ref().map_or(1., |a| a[i]);
-                *v = if a > 0. { encoded(*v / a) } else { 0. };
-            }
-            small
-        });
-        Self {
-            width: self.width,
-            height: self.height,
-            w,
-            h,
-            rgb,
-            alpha,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,6 +1155,6 @@ mod tests {
             ..Default::default()
         };
         let a = adjust(&src, &p.adjustments());
-        assert_eq!(a.rgb, src.rgb);
+        assert_eq!(a.rgb, src.rgb.each_ref().map(Samples::to_plane));
     }
 }

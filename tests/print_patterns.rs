@@ -73,6 +73,55 @@ fn overprint() -> Params {
 }
 
 #[test]
+fn contour_density_limit_reduces_speckles_only_on_the_selected_plate() {
+    // Narrow, slanted shadow with a steep gradient on either side.
+    let (w, h) = (192, 128);
+    let rgba: Vec<_> = (0..w * h)
+        .flat_map(|i| {
+            let d = ((i % w) as f64 + (i / w) as f64 * 0.31 - 116.).abs();
+            let v = (20. + (d - 4.).max(0.) * 12.) as u8;
+            [v, v, v, 255]
+        })
+        .collect();
+    let source = Arc::new(Source::new(w, h, w, h, &rgba));
+    let mut p = overprint();
+    p.add_ink();
+    let mut contour = Params {
+        algorithm: Algorithm::Contour,
+        size: 1.,
+        depth: 40.,
+        ..Default::default()
+    };
+    for ink in 0..3 {
+        p.set_pattern_for(ink, false, &contour);
+    }
+    let original = render(&source, &p);
+    contour.shape.density_limit = 1.;
+    p.set_pattern_for(2, false, &contour);
+    let limited = render(&source, &p);
+    let preview = RenderRequest::preview(&source, &p, Quality::Full, 1024)
+        .render()
+        .unwrap();
+    assert!(preview.px == limited.px && preview.masks == limited.masks);
+    assert_eq!(original.cmyk, limited.cmyk);
+    let before = original.masks.unwrap();
+    let after = limited.masks.unwrap();
+    assert!(before.iter().zip(&after).all(|(a, b)| (a ^ b) & 3 == 0));
+    assert!(after.contains(&7));
+    let isolated = |m: &[u8]| {
+        (w..w * (h - 1))
+            .filter(|&i| {
+                i % w > 0
+                    && i % w < w - 1
+                    && m[i] & 4 != 0
+                    && (m[i - 1] | m[i + 1] | m[i - w] | m[i + w]) & 4 == 0
+            })
+            .count()
+    };
+    assert!(isolated(&after) * 2 < isolated(&before));
+}
+
+#[test]
 fn overprint_ignores_stored_split_settings_in_preview_and_export() {
     let src = sample();
     let mut p = overprint();
@@ -624,4 +673,32 @@ fn switching_out_of_a_two_colour_pattern_preserves_structural_ink_edits() {
     assert_eq!(p.algorithm_for(2, false), Algorithm::GrainTouch);
     assert!(p.remove_ink(1));
     assert!(!p.remove_ink(0));
+}
+
+#[test]
+fn an_empty_cell_on_the_last_plate_does_not_clip_other_inks() {
+    let source = Source::new(2, 1, 2, 1, &[0, 0, 0, 255, 0, 0, 0, 0]);
+    let mut p = overprint();
+    p.algorithm = Algorithm::GrainTouch;
+    p.overprint.inks[1].opacity = 0.;
+    let output = Output::Custom {
+        width: 4,
+        height: 1,
+    };
+    for algorithm in [Algorithm::GrainTouch, Algorithm::FloydSteinberg] {
+        p.set_pattern_for(
+            1,
+            false,
+            &Params {
+                algorithm,
+                ..Default::default()
+            },
+        );
+        let frame = RenderRequest::production(&source, &p, output)
+            .render()
+            .unwrap();
+        assert_eq!(frame.masks.unwrap(), [1, 1, 1, 0], "{algorithm:?}");
+        let alpha: Vec<_> = frame.px.iter().map(|px| px >> 24).collect();
+        assert_eq!(alpha, [255, 191, 64, 0]);
+    }
 }

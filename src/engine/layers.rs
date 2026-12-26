@@ -55,9 +55,21 @@ impl Patterns<'_> {
             .history
             .as_ref()
             .and_then(|(amount, m)| m.previous(index, *amount));
-        let raster = dither(self.src, adj, p, &plan, previous);
+        let mut raster = dither(self.src, adj, p, &plan, previous);
         if let Some((_, m)) = &mut self.history {
             m.keep(index, &raster);
+        }
+        // The last plate carries the composite alpha. Empty cells mean no ink
+        // here, even where an earlier plate still covers part of a scaled edge.
+        if self.p.mode == Mode::Overprint
+            && index + 1 == self.p.overprint.inks.len()
+            && adj.alpha.is_some()
+        {
+            for pixel in &mut raster.px {
+                if *pixel == 0 {
+                    *pixel = raster.paper;
+                }
+            }
         }
         composition::compose(
             self.src,

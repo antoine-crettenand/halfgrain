@@ -101,7 +101,7 @@ pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>, mode: Mode
         timeline.animate_seed,
         timeline.smoothing,
     );
-    let (mut frames, mut fps, mut animate_seed, mut smoothing) = previous;
+    let (mut frames, mut fps, mut animate_seed, _) = previous;
     let still = timeline.clip.is_none();
     ui.horizontal(|ui| {
         ui.strong("Timing");
@@ -130,7 +130,7 @@ pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>, mode: Mode
         if still {
             let mut seamless = timeline.seamless;
             if length.checkbox(&mut seamless, "Seamless loop")
-                .on_hover_text("Wrap tracks and fit motion to whole cycles. The seed stays fixed and smoothing is off. A matching last key starts the next cycle.")
+                .on_hover_text("Wrap tracks and fit motion to whole cycles. The seed stays fixed. A matching last key starts the next cycle.")
                 .changed() {
                 timeline.to_mut().seamless = seamless;
             }
@@ -157,13 +157,27 @@ pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>, mode: Mode
     if start - 1 != timeline.start_frame {
         timeline.to_mut().start_frame = start - 1;
     }
-    let locked = timeline.looping() || timeline.recolouring(mode) || timeline.has_variations();
-    let mut displayed = if locked { 0. } else { smoothing };
-    ui.add_enabled_ui(!locked, |ui| {
+    let smoothing = smoothing_slider(ui, timeline, mode);
+    let current = (frames, fps, animate_seed, smoothing);
+    if current != previous {
+        let t = timeline.to_mut();
+        (t.frames, t.fps, t.animate_seed, t.smoothing) = current;
+    }
+}
+
+fn smoothing_slider(ui: &mut Ui, timeline: &Timeline, mode: Mode) -> f64 {
+    let enabled = timeline.allows_smoothing(mode);
+    let hint = if timeline.looping() {
+        "Reduce flicker by anchoring diffusion dots to the starting frame with Motion off."
+    } else {
+        "Reduce shimmer in still areas. Higher values can leave trails behind movement."
+    };
+    let mut displayed = if enabled { timeline.smoothing } else { 0. };
+    ui.add_enabled_ui(enabled, |ui| {
         widgets::slider_with_help(
             ui,
             ("Smoothing", "%"),
-            Some("Reduce shimmer in still areas. Higher values can leave trails behind movement."),
+            Some(hint),
             &mut displayed,
             0.0..=100.,
             1.,
@@ -171,20 +185,15 @@ pub(super) fn settings(ui: &mut Ui, timeline: &mut Cow<'_, Timeline>, mode: Mode
         );
     })
     .response
-    .on_disabled_hover_text(if timeline.looping() {
-        "Seamless loop keeps smoothing off."
-    } else if timeline.has_variations() {
+    .on_disabled_hover_text(if timeline.has_variations() {
         "Transitions between variations keep smoothing off so each print stays distinct."
     } else {
         "Recolour keeps smoothing off."
     });
-    if !locked {
-        smoothing = displayed;
-    }
-    let current = (frames, fps, animate_seed, smoothing);
-    if current != previous {
-        let t = timeline.to_mut();
-        (t.frames, t.fps, t.animate_seed, t.smoothing) = current;
+    if enabled {
+        displayed
+    } else {
+        timeline.smoothing
     }
 }
 

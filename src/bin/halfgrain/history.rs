@@ -22,6 +22,15 @@ impl<T> Record<T> {
 
 pub(super) type Settings = Vec<Record<SettingsEdit>>;
 
+const LIMIT: usize = 100;
+
+pub(super) fn push<T>(stack: &mut Vec<Record<T>>, value: T) {
+    stack.push(Record::new(value));
+    if stack.len() > LIMIT {
+        stack.remove(0);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct SettingsEdit {
     pub(super) params: Params,
@@ -108,12 +117,11 @@ impl Local {
     fn stacks(&mut self, step: Step) -> (&mut Vec<Record<Edit>>, &mut Vec<Record<Edit>>) {
         step.stacks(&mut self.undo, &mut self.redo)
     }
-    pub(super) fn record(&mut self, edit: Edit) {
-        self.undo.push(Record::new(edit));
-        if self.undo.len() > 100 {
-            self.undo.remove(0);
-        }
+    /// A new edit ends the redo chain in both histories.
+    pub(super) fn record(&mut self, edit: Edit, settings: &mut projects::Editor) {
+        push(&mut self.undo, edit);
         self.redo.clear();
+        settings.redo.clear();
     }
     pub(super) fn clear_redo(&mut self) {
         self.redo.clear();
@@ -140,6 +148,19 @@ impl Target<'_> {
     }
 }
 
+/// The later edit wins. The undo hint and the operation both go through here.
+fn latest<'a>(
+    settings: Option<&'a Record<SettingsEdit>>,
+    local: Option<&'a Record<Edit>>,
+) -> Option<Target<'a>> {
+    match (settings, local) {
+        (Some(s), Some(l)) if l.order > s.order => Some(Target::Local(&l.value)),
+        (Some(s), _) => Some(Target::Settings(&s.value.params)),
+        (_, Some(l)) => Some(Target::Local(&l.value)),
+        _ => None,
+    }
+}
+
 impl App {
     fn target(&self, step: Step) -> Option<Target<'_>> {
         let settings = if step == Step::Back {
@@ -148,12 +169,7 @@ impl App {
             self.store.active.redo.last()
         };
         let local = self.doc().and_then(|d| d.book.history.stack(step).last());
-        match (settings, local) {
-            (Some(s), Some(l)) if l.order > s.order => Some(Target::Local(&l.value)),
-            (Some(s), _) => Some(Target::Settings(&s.value.params)),
-            (_, Some(l)) => Some(Target::Local(&l.value)),
-            _ => None,
-        }
+        latest(settings, local)
     }
     pub(super) fn step_history(&mut self, step: Step) {
         let Some(target) = self.target(step) else {
@@ -329,12 +345,76 @@ impl App {
 }
 
 fn describe(a: &Params, b: &Params) -> String {
+    // No `..` here, so the compiler asks for a label whenever Params gains a field.
+    let Params {
+        glyph_chars,
+        glyph_text,
+        screen,
+        print,
+        output,
+        alpha_mode,
+        alpha_threshold,
+        linear_filters,
+        algorithm,
+        size,
+        pixel,
+        cell_sampling,
+        angle,
+        depth,
+        shape,
+        serpentine,
+        round_dots,
+        bleed,
+        black,
+        mid,
+        white,
+        out_low,
+        out_high,
+        sharpen,
+        sharpen_threshold,
+        median,
+        gaussian,
+        grain_seed,
+        radius,
+        noise,
+        invert,
+        mode,
+        ink_pair,
+        split,
+        overprint,
+        inks,
+        highlights,
+        highlights_amount,
+        midtones,
+        midtones_amount,
+        shadows,
+        shadows_amount,
+        background,
+        knockout,
+        colours,
+        palette,
+        locked,
+        disabled_inks,
+        ink_edits,
+        levels,
+        spread,
+        effects,
+        temporal,
+        // Named by their image controls.
+        blur: _,
+        hue: _,
+        saturation: _,
+        // Derived values, never edited on their own.
+        standard_colours: _,
+        time: _,
+        recolour_reference: _,
+    } = b;
     let mut changes = Vec::new();
     macro_rules! field {
         ($field:ident,$label:literal,$fmt:expr) => {
-            if a.$field != b.$field {
+            if a.$field != *$field {
                 let fmt = $fmt;
-                changes.push(format!("{}  {} → {}", $label, fmt(a.$field), fmt(b.$field)));
+                changes.push(format!("{}  {} → {}", $label, fmt(a.$field), fmt(*$field)));
             }
         };
         ($field:ident,$label:literal) => {
@@ -351,21 +431,24 @@ fn describe(a: &Params, b: &Params) -> String {
     let state = |on: bool| if on { "On" } else { "Off" };
     let colour = |v| format!("#{}", hex(v).to_uppercase());
     field!(algorithm, "Pattern", |v: Algorithm| v.label());
-    if a.glyph_chars != b.glyph_chars {
+    if a.glyph_chars != *glyph_chars {
         changes.push("Custom characters".into());
     }
-    if a.glyph_text != b.glyph_text {
+    if a.glyph_text != *glyph_text {
         changes.push("Halftone text".into());
+    }
+    if a.screen != *screen {
+        changes.push("Custom screen".into());
     }
     field!(mode, "Colour", |v: Mode| Mode::ALL
         .iter()
         .find(|(m, _)| *m == v)
         .unwrap()
         .1);
-    if a.print != b.print {
+    if a.print != *print {
         changes.push("Print simulation".to_owned());
     }
-    if b.algorithm.is_fine() {
+    if algorithm.is_fine() {
         field!(size, "Pattern size");
         field!(pixel, "Pixel size");
     } else {
@@ -380,7 +463,7 @@ fn describe(a: &Params, b: &Params) -> String {
     field!(depth, "Depth");
     field!(bleed, "Ink bleed");
     for c in halfgrain::params::CONTROLS {
-        let (from, to) = (c.get(&a.shape), c.get(&b.shape));
+        let (from, to) = (c.get(&a.shape), c.get(shape));
         if from != to {
             let tidy = |v: f64| (v * 10.).round() / 10.;
             changes.push(format!("{}  {} → {}", c.label, tidy(from), tidy(to)));
@@ -418,8 +501,8 @@ fn describe(a: &Params, b: &Params) -> String {
     field!(SATURATION);
     field!(levels, "Steps per channel");
     field!(alpha_threshold, "Alpha cutoff");
-    if a.split != b.split {
-        let label = match b.split.enabled.then_some(b.split.kind) {
+    if a.split != *split {
+        let label = match split.enabled.then_some(split.kind) {
             None => "Pattern split off",
             Some(SplitKind::Tone) => "Split by tone",
             Some(SplitKind::Detail) => "Split by detail",
@@ -427,16 +510,16 @@ fn describe(a: &Params, b: &Params) -> String {
         changes.push(label.to_owned());
     }
     for (changed, label) in [
-        (a.overprint != b.overprint, "Overprint"),
-        (a.palette != b.palette, "Palette"),
-        (a.ink_pair != b.ink_pair, "Ink and paper"),
-        (a.locked != b.locked, "Locked colours"),
-        (a.disabled_inks != b.disabled_inks, "Disabled inks"),
-        (a.ink_edits != b.ink_edits, "Ink colour"),
-        (a.alpha_mode != b.alpha_mode, "Source alpha"),
-        (a.output != b.output, "Output resolution"),
-        (a.effects != b.effects, "Effects"),
-        (a.temporal != b.temporal, "Motion"),
+        (a.overprint != *overprint, "Overprint"),
+        (a.palette != *palette, "Palette"),
+        (a.ink_pair != *ink_pair, "Ink and paper"),
+        (a.locked != *locked, "Locked colours"),
+        (a.disabled_inks != *disabled_inks, "Disabled inks"),
+        (a.ink_edits != *ink_edits, "Ink colour"),
+        (a.alpha_mode != *alpha_mode, "Source alpha"),
+        (a.output != *output, "Output resolution"),
+        (a.effects != *effects, "Effects"),
+        (a.temporal != *temporal, "Motion"),
     ] {
         if changed {
             changes.push(label.to_owned());
@@ -454,6 +537,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_later_edit_is_undone_first_in_either_history() {
+        let settings = || Record::new(SettingsEdit::new(Params::default()));
+        let local = || Record::new(Edit::Remove(3));
+        assert!(latest(None, None).is_none());
+        let (first, second) = (settings(), local());
+        assert!(matches!(
+            latest(Some(&first), Some(&second)),
+            Some(Target::Local(_))
+        ));
+        assert!(matches!(
+            latest(Some(&first), None),
+            Some(Target::Settings(_))
+        ));
+        assert!(matches!(
+            latest(None, Some(&second)),
+            Some(Target::Local(_))
+        ));
+        let third = settings();
+        assert!(matches!(
+            latest(Some(&third), Some(&second)),
+            Some(Target::Settings(_))
+        ));
+    }
+
+    #[test]
     fn image_history_uses_the_same_units_as_the_inspector() {
         let start = Params::default();
         for (control, expected) in [
@@ -465,6 +573,20 @@ mod tests {
             *control.value(&mut edited) = 17.;
             assert_eq!(describe(&start, &edited), expected);
         }
+    }
+
+    #[test]
+    fn loading_a_custom_screen_is_named_in_history() {
+        let path = std::env::temp_dir().join(format!("hg-hint-{}.png", std::process::id()));
+        image::GrayImage::new(2, 2).save(&path).unwrap();
+        let screen = halfgrain::params::ScreenMap::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let start = Params::default();
+        let edited = Params {
+            screen: Some(screen),
+            ..start.clone()
+        };
+        assert_eq!(describe(&start, &edited), "Custom screen");
     }
 
     #[test]

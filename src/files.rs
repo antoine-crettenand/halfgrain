@@ -1,4 +1,4 @@
-use crate::engine::{self, RenderRequest, RenderedFrame, Source};
+use crate::engine::{self, RenderRequest, RenderedFrame, Samples, Source};
 use crate::params::{Params, hex};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 use std::collections::{HashMap, HashSet};
@@ -67,11 +67,12 @@ fn float_source(img: DynamicImage, icc: Option<&[u8]>) -> Result<Source> {
     if let Some(bytes) = icc {
         crate::colour::convert_input(&mut rgba, bytes)?;
     }
-    let channel = |k: usize| rgba.pixels().map(|p| p[k].clamp(0., 1.) * 255.).collect();
+    let channel =
+        |k: usize| Samples::Floats(rgba.pixels().map(|p| p[k].clamp(0., 1.) * 255.).collect());
     let alpha = rgba
         .pixels()
         .any(|p| p[3] < 1.)
-        .then(|| rgba.pixels().map(|p| p[3].clamp(0., 1.)).collect());
+        .then(|| Samples::Floats(rgba.pixels().map(|p| p[3].clamp(0., 1.)).collect()));
     Ok(Source {
         width: w,
         height: h,
@@ -592,8 +593,11 @@ mod tests {
         for img in [DynamicImage::ImageRgb8(image.to_rgb8()), image] {
             let expected = float_source(img.clone(), None).unwrap();
             let actual = prepare_with_profile(img, None).unwrap().source;
-            assert_eq!(actual.alpha, expected.alpha);
-            assert_eq!(actual.rgb, expected.rgb);
+            let planes = |s: &Source| {
+                let rgb = s.rgb.each_ref().map(Samples::to_plane);
+                (rgb, s.alpha.as_ref().map(Samples::to_plane))
+            };
+            assert_eq!(planes(&actual), planes(&expected));
         }
     }
 

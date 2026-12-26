@@ -291,7 +291,7 @@ fn category(algorithm: Algorithm, id: &str) -> &'static str {
         "angle_c" | "angle_m" | "angle_y" | "angle_k" => "plates",
         "calibrate" | "glyph_dither" | "glyph_seed" | "seed" | "beam_smooth" | "beam_blur"
         | "smoothing" | "sway" | "sway_length" | "grain" | "grain_size" | "shift_x" | "shift_y"
-        | "row_shift" => "advanced",
+        | "row_shift" | "density_limit" => "advanced",
         _ => "shape",
     }
 }
@@ -300,7 +300,7 @@ fn control(ui: &mut Ui, p: &mut Params, c: &halfgrain::params::Control) {
     let value = c.value(&mut p.shape);
     if matches!(
         c.id,
-        "calibrate" | "rotate_tile" | "glyph_negative" | "glyph_typed"
+        "calibrate" | "rotate_tile" | "glyph_negative" | "glyph_typed" | "density_limit"
     ) {
         let mut enabled = *value >= 0.5;
         if ui

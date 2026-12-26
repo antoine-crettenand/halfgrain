@@ -1,8 +1,8 @@
 # Halfgrain refactoring plan
 
-**25 December 2026 · Phases 0–2 implemented** · [Verification and baseline](refactoring-verification.md)
+**25 December 2026 · Phases 0–2 implemented · Phases 3–4 extracted, with one check open in each** · [Verification and baseline](refactoring-verification.md)
 
-Preview state now owns which worker results can replace the canvas and when a palette draft can restore the displayed frame. Hue, Saturation and Blur share control definitions. The next independent changes concern document history and timeline sampling.
+Preview state now owns which worker results can replace the canvas and when a palette draft can restore the displayed frame. Hue, Saturation and Blur share control definitions. Document history and timeline sampling now have single owners too. Unticked items below are still to do.
 
 Keep the current Rust and egui stack, compact interface, rendering algorithms and macOS helper. Preserve the behaviour of the agreed development build. Leave older project formats and retired effects unsupported. Any intentional change to pixels, controls or file formats belongs in a separate feature or bug fix.
 
@@ -64,9 +64,9 @@ Use **Saturation** as the first complete example. The adjustment stage now reads
 
 ## 3. Separate edit history from document ownership
 
-- [ ] In [history.rs](../src/bin/halfgrain/history.rs), test the chronological choice between shared settings and document-local timeline or variation edits. Use the same selection for the undo hint and the operation itself. Keep both histories and their existing ownership.
-- [ ] In [DocumentStore](../src/bin/halfgrain/projects/store.rs), extract the decision inside `rejoin_batch`. Compare each editor with the saved baseline, including the latest undo and redo record IDs. Cover keeping the batch, adopting the detached editor and preserving two divergent editors. Let the store move editors and let the app update the UI.
-- [ ] Exercise the difficult case. Begin saving image A as a project, edit A, switch to B, edit B and undo B. Fail A's save while B is active. Redo on B must work without changing A. Verify recovery after further independent edits to both documents.
+- [x] In [history.rs](../src/bin/halfgrain/history.rs), test the chronological choice between shared settings and document-local timeline or variation edits. Use the same selection for the undo hint and the operation itself. Keep both histories and their existing ownership.
+- [x] In [DocumentStore](../src/bin/halfgrain/projects/store.rs), extract the decision inside `rejoin_batch`. Compare each editor with the saved baseline, including the latest undo and redo record IDs. Cover keeping the batch, adopting the detached editor and preserving two divergent editors. Let the store move editors and let the app update the UI.
+- [x] Exercise the difficult case. Begin saving image A as a project, edit A, switch to B, edit B and undo B. Fail A's save while B is active. Redo on B must work without changing A. Verify recovery after further independent edits to both documents.
 - [ ] Check that dragging creates one edit, switching the selected ink or solo plate creates none, and undoing a plate removal restores its locks and a valid selection. Save immediately after changing Seamless loop and reopen the project.
 
 **Exit when** the UI can report a save result without deciding which settings or history survive. External file changes still prevent overwrite. A failed save or document switch loses no edits.
@@ -76,8 +76,8 @@ Use **Saturation** as the first complete example. The adjustment stage now reads
 [Timeline::sample](../src/motion.rs) already applies tracks and motion. The remaining choices are spread across the [desktop timeline](../src/bin/halfgrain/timeline.rs), [worker](../src/bin/halfgrain/worker.rs) and [sequence export](../src/motion/export.rs).
 
 - [ ] Compare the first, middle, last and wraparound frames of a trimmed loop. Include a variation transition on moving video, Recolour, automatic inks, a reused effect ID with a different kind and a seek with Phosphor enabled.
-- [ ] Extract the shared decision for one timeline position. Resolve the look or variation pair, sequence palette and output grid once. Keep proxy quality, Adjusted, solo and palette drafts in the preview path. Keep file writing, cancellation, audio and codec handling in export.
-- [ ] Move video reader, timing and poster functions alongside the existing video backend in a separate mechanical change. Keep the Rust entry points used by the app and integration tests. Skip this move if it requires changing decoder behaviour.
+- [x] Extract the shared decision for one timeline position. Resolve the look or variation pair, sequence palette and output grid once. Keep proxy quality, Adjusted, solo and palette drafts in the preview path. Keep file writing, cancellation, audio and codec handling in export.
+- [x] Move video reader, timing and poster functions alongside the existing video backend in a separate mechanical change. Keep the Rust entry points used by the app and integration tests. Skip this move if it requires changing decoder behaviour.
 
 **Exit when** Full previews and lossless sequence frames agree at matching dimensions, input and history. Both variation looks use the same decoded frame. Draft and Standard retain their own reference checks. The last frame advances naturally into the first without inserting a duplicate.
 

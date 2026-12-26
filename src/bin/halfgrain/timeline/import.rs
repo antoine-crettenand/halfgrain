@@ -396,8 +396,7 @@ impl App {
                 let book = &mut doc.book;
                 let t = &mut book.timeline;
                 book.history
-                    .record(history::Edit::Timeline(Box::new(t.clone())));
-                editor.redo.clear();
+                    .record(history::Edit::Timeline(Box::new(t.clone())), editor);
                 t.clip = Some(clip);
                 t.frames = frames;
                 t.start_frame = 0;

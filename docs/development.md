@@ -98,7 +98,15 @@ Adjust palette captures a settled frame at the selected quality, including its c
 
 For Hue, Saturation and Blur, update the control definition in `src/params/image_controls.rs`. The inspector, validation, history and timeline read the same definition. A new input to the adjustment stage belongs in `Adjustments` and `Params::adjustments()` in `src/engine.rs`. The preview cache and automatic timeline palette key both use these inputs. Keep positive noise and finishing effects outside the adjustment stage.
 
+`Params` lists are checked by the compiler where a missing entry would otherwise go unnoticed. A new field needs a label in `describe` in `src/bin/halfgrain/history.rs`, and a new pattern field needs a line in `PatternSettings::restore`. Neither pattern uses `..`, so the build fails until the field is handled.
+
 See the [refactoring checks](refactoring-verification.md) for reproduction steps and measurements.
+
+## Changing history or timeline frames
+
+Record timeline and variation edits with `history::Local::record`. It also clears the shared redo stack, so call sites cannot forget to. Settings edits go through `App::record_edit`. When a first save fails, `Rejoin` in `src/bin/halfgrain/projects/store.rs` decides whether the document returns to the batch or keeps separate settings.
+
+Playback and export both use `Timeline::live_frame` and `Timeline::variation_frame` to choose the settings for a position. Put rules that affect a frame's content there. Preview quality, Adjusted, Solo and palette drafts belong to the preview. Encoding, audio and cancellation belong to `src/motion/export.rs`.
 
 ## Source layout
 
@@ -108,6 +116,7 @@ See the [refactoring checks](refactoring-verification.md) for reproduction steps
 | `src/params/image_controls.rs` | Hue, Saturation and Blur defaults, limits, labels, units and availability |
 | `src/shape.rs` | Pattern-specific controls and their geometry |
 | `src/engine.rs` | Sampling, adjustments, ink systems and frame history |
+| `src/engine/source.rs` | Source pixels and preview proxies. Eight-bit channels stay packed until a render reads them |
 | `src/engine/pipeline.rs` | Render requests, proxy selection, caches and finishing |
 | `src/engine/plan.rs` | Logical output, sampling grid and preview budgets |
 | `src/engine/diffusion.rs` | Error diffusion and temporal recall |
@@ -119,6 +128,10 @@ See the [refactoring checks](refactoring-verification.md) for reproduction steps
 | `src/engine/patterns.rs` | Diffusion kernels, matrices and screens |
 | `src/engine/palette.rs` | OKLab extraction and swatch matching |
 | `src/colour.rs` | ICC input conversion |
+| `src/motion.rs` | Timeline, frame selection and sequence palettes |
+| `src/motion/track.rs`, `src/motion/property.rs` | Keyframes, easing and the settings that tracks can drive |
+| `src/motion/video.rs` | Video backends, decoding, timing and posters |
+| `src/motion/export.rs` | Movie, GIF, WebP and PNG sequence output |
 | `src/files.rs` | Decoding, encoding, ink layers and staged writes |
 | `src/vector.rs` | SVG of the inks |
 | `src/bin/halfgrain/` | Desktop controls and background workers |
@@ -132,7 +145,9 @@ Use `Source::size()` for logical dimensions and `Source::raster_size()` for the 
 
 Use `RenderRequest::production(&picture.source, &params, params.output).render()?` for a still. Pass another `Output` to override the saved dimensions. Production requires a full-resolution source. Add `.clean()` before rendering for SVG or separated inks. This keeps pre-dither effects and skips paper, ink simulation and post-dither effects.
 
-For repeated work, reuse one `RenderContext` per worker. Pass `RenderRequest::preview(&picture.source, &params, quality, max_side)` to `context.render(request)?`. The context selects a proxy and can reuse the decoded one through `context.set_proxy(&picture.source, &picture.proxy)`. For playback or animation export, add `.temporal(amount, &mut memory)` to each request, submit frames in order and clear `Memory` after a seek. Smoothing uses a value from 0 to 1.
+For repeated work, reuse one `RenderContext` per worker. Pass `RenderRequest::preview(&picture.source, &params, quality, max_side)` to `context.render(request)?`. The context selects a proxy and can reuse the decoded one through `context.set_proxy(&picture.source, &picture.proxy)`.
+
+For animation, create a fresh `Memory` per sequence. Pass the same source, base settings, sequence inks and raster to `Timeline::smoothing_reference` and `Timeline::live_frame`. Add `.animation(timeline.smoothing_amount(base.mode), &mut memory, reference.as_ref())` to each request. The reference holds the adjusted image and diffusion cells from a motionless print at the selected start. With no reference, this is equivalent to `.temporal(amount, &mut memory)`, which follows previous frames. Amounts range from 0 to 1. Call `memory.seek()` after skipping frames to reset sequential history, including Phosphor trails, while keeping the fixed print. Call `memory.clear()` when replacing the source.
 
 `RenderedFrame.width` and `.height` describe the returned pixels. `.cover` gives the logical export dimensions. `.px` contains packed sRGB pixels and `.masks` holds the CMYK bits before finishing. Preview coverage is measured on the clean inks.
 
