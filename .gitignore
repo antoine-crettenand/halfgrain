@@ -1,0 +1,12 @@
+/target/
+/generated_images/
+/mutants.out*/
+*.profraw
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+.metrics/
+/render-audit/
+macos/
