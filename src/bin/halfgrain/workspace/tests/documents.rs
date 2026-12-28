@@ -30,9 +30,10 @@ fn netpbm_drop_palette_extraction_and_project_reopening() {
         dropped_files: vec![Arc::new(DropImage(path.clone()))],
         ..Default::default()
     };
-    let _ = desk
-        .ctx
-        .run_ui(input, |ui| desk.app.ui(ui, &mut desk.frame));
+    desk.ctx
+        .run_ui(input, |ui| desk.app.ui(ui, &mut desk.frame))
+        .textures_delta
+        .clear();
     desk.wait_for("dropping a PPM image", |app| {
         app.doc()
             .is_some_and(|d| d.book.source.path.as_ref() == Some(&path))

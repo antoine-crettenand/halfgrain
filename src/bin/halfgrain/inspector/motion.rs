@@ -39,7 +39,12 @@ impl App {
         let remaining = self.browser.motion_remaining && t.inks.filtered(mode);
         let mut settings = t.settings(remaining);
         if settings.kind != MotionKind::Off {
-            ui.push_id(remaining, |ui| sliders(ui, &mut settings, remaining));
+            if mode != Mode::Rgb {
+                ui.add_space(design::BUTTON_GAP);
+            }
+            ui.push_id(remaining, |ui| {
+                parameter_group(ui, |ui| sliders(ui, &mut settings, remaining));
+            });
             t.set_settings(remaining, settings);
         }
         self.store.active.params.temporal = t;

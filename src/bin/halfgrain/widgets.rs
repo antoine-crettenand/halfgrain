@@ -82,6 +82,14 @@ pub(super) fn panel_scroll() -> egui::ScrollArea {
         .auto_shrink(false)
 }
 
+pub(super) fn section_gap(ui: &mut Ui, expanded: bool) {
+    if expanded {
+        ui.add_space(design::BUTTON_GAP);
+    } else {
+        ui.separator();
+    }
+}
+
 pub(super) fn row_label(ui: &mut Ui, text: &str, width: f32) -> Response {
     ui.allocate_ui_with_layout(
         vec2(width, 20.0),

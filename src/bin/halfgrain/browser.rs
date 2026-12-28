@@ -1,4 +1,5 @@
 use super::*;
+use widgets::section_gap;
 use workspace::Tab;
 
 mod motion;
@@ -78,6 +79,23 @@ fn grid_arrow(ui: &Ui, rect: Rect, focused: bool) -> Option<Key> {
     ]
     .into_iter()
     .find(|&key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)))
+}
+
+fn grid_columns(ui: &Ui) -> usize {
+    if ui.available_width() >= 312. { 3 } else { 2 }
+}
+
+fn tile_grid<R>(ui: &mut Ui, columns: usize, contents: impl FnOnce(&mut Ui, f32) -> R) -> R {
+    inspector::parameter_frame(ui)
+        .inner_margin(design::BOX_PADDING - design::BORDER as i8)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let gap = f32::from(design::BOX_PADDING);
+            ui.spacing_mut().item_spacing.x = gap;
+            let width = ((ui.available_width() + gap) / columns as f32 - gap).floor();
+            contents(ui, width)
+        })
+        .inner
 }
 
 fn heading_row(ui: &mut Ui, title: &str, count: usize, active: bool) -> bool {

@@ -43,15 +43,19 @@ impl App {
         let Some((doc, editor)) = self.store.editing() else {
             return;
         };
+        ui.add_space(design::BUTTON_GAP);
         let mut softness = editor
             .params
             .split_enabled()
             .then_some(editor.params.split.softness);
         let changed = target.edit(&mut editor.params, |p| {
             let d = crate::patterns::defaults(p.algorithm);
-            let changed = pattern_fields(ui, p, &d, &mut doc.book.pattern_locks, &mut self.status);
-            shape_groups(ui, p, &d, softness.as_mut());
-            changed
+            parameter_group(ui, |ui| {
+                let changed =
+                    pattern_fields(ui, p, &d, &mut doc.book.pattern_locks, &mut self.status);
+                shape_groups(ui, p, &d, softness.as_mut());
+                changed
+            })
         });
         if let Some(value) = softness {
             editor.params.split.softness = value;

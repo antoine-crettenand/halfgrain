@@ -97,6 +97,15 @@ pub(super) fn parameter_frame(ui: &Ui) -> egui::Frame {
         .inner_margin(design::BOX_PADDING)
 }
 
+fn parameter_group<R>(ui: &mut Ui, controls: impl FnOnce(&mut Ui) -> R) -> R {
+    parameter_frame(ui)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            controls(ui)
+        })
+        .inner
+}
+
 fn section_header(
     ui: &mut Ui,
     key: &str,
@@ -206,33 +215,26 @@ impl App {
     pub(super) fn inspector(&mut self, ui: &mut Ui) {
         widgets::panel_scroll()
             .id_salt("adjustments")
-            .max_height((ui.available_height() - 16.).max(60.))
             .show(ui, |ui| {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(INSET, 0))
                     .show(ui, |ui| animation::controls(self, ui));
             });
         self.animation_menu(ui);
-        ui.separator();
     }
 
     fn controls(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = design::GAP;
-        let divider = |ui: &mut Ui| {
-            ui.add_space(design::GAP / 2.);
-            ui.separator();
-        };
         let d = Params::default();
         self.pattern_section(ui);
-        divider(ui);
-        if disclosure(ui, "colour", "Colour", &self.colour_summary(), None) {
+        let colour_open = disclosure(ui, "colour", "Colour", &self.colour_summary(), None);
+        if colour_open {
             ui.push_id("colour controls", |ui| self.colour_controls(ui, &d));
         } else {
             self.palettes.sampling = None;
         }
-        divider(ui);
+        widgets::section_gap(ui, colour_open);
         self.image_section(ui, &d);
-        divider(ui);
         let p = &self.store.active.params;
         let split = p.temporal.inks.filtered(p.mode);
         if self.timeline_visible()
@@ -243,19 +245,22 @@ impl App {
             } else {
                 p.temporal.kind.label()
             };
-            if disclosure(
+            let open = disclosure(
                 ui,
                 "motion",
                 "Motion",
                 summary,
                 Some("Animate the pattern over time. Strength can be keyframed."),
-            ) {
+            );
+            if open {
                 ui.push_id("motion controls", |ui| self.motion_controls(ui));
             }
-            divider(ui);
+            widgets::section_gap(ui, open);
         }
         self.effects_section(ui);
-        ui.add_space(12.);
+        if !self.store.active.params.effects.is_empty() {
+            ui.add_space(f32::from(INSET));
+        }
     }
 
     fn pattern_section(&mut self, ui: &mut Ui) {
@@ -294,6 +299,7 @@ impl App {
                 self.pattern_controls(ui)
             });
         }
+        widgets::section_gap(ui, open);
     }
 
     fn colour_summary(&self) -> String {
@@ -343,13 +349,16 @@ impl App {
                 && !self.studio.player.playing
                 && ui.input(|i| i.pointer.primary_down()))
             .then(|| self.store.active.params.clone());
-            ui.push_id("image controls", |ui| self.image_controls(ui, d));
+            ui.push_id("image controls", |ui| {
+                parameter_group(ui, |ui| self.image_controls(ui, d));
+            });
             if let Some(start) = start
                 && self.store.active.params != start
             {
                 self.image_drag = Some(Arc::new(start));
             }
         }
+        widgets::section_gap(ui, header.inner);
     }
 
     fn effects_section(&mut self, ui: &mut Ui) {
@@ -478,11 +487,8 @@ impl App {
             ui.weak("Use Indexed to limit the colours.");
             return;
         }
-        ui.add_space(4.);
-        parameter_frame(ui).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            self.colour_parameters(ui, d);
-        });
+        ui.add_space(design::BUTTON_GAP);
+        parameter_group(ui, |ui| self.colour_parameters(ui, d));
     }
 
     fn colour_parameters(&mut self, ui: &mut Ui, d: &Params) {

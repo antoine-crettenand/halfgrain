@@ -49,31 +49,29 @@ impl App {
         let grid = widgets::panel_scroll()
             .id_salt("motion grid")
             .show(ui, |ui| {
-                let gap = design::GRID_GAP;
-                let side = ((ui.available_width() - gap) / 2.).floor();
-                ui.add_space(design::GAP + design::EMPHASIS);
-                let mut textures = self.browser.motion_tiles.iter();
-                for row in &rows {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for &kind in *row {
-                            let selected = current == kind;
-                            let image = textures.next().map(TextureHandle::id);
-                            let r = tile(ui, image, kind.label(), selected, side);
-                            if selected && reveal {
-                                r.scroll_to_me(Some(egui::Align::Center));
+                tile_grid(ui, 2, |ui, side| {
+                    let mut textures = self.browser.motion_tiles.iter();
+                    for row in &rows {
+                        ui.horizontal(|ui| {
+                            for &kind in *row {
+                                let selected = current == kind;
+                                let image = textures.next().map(TextureHandle::id);
+                                let r = tile(ui, image, kind.label(), selected, side);
+                                if selected && reveal {
+                                    r.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if r.clicked() {
+                                    choice = Some(kind);
+                                }
+                                if grid_focus(ui, &r) {
+                                    focused = Some(r.id);
+                                }
+                                r.on_hover_text(kind.hint())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                             }
-                            if r.clicked() {
-                                choice = Some(kind);
-                            }
-                            if grid_focus(ui, &r) {
-                                focused = Some(r.id);
-                            }
-                            r.on_hover_text(kind.hint())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        }
-                    });
-                }
+                        });
+                    }
+                });
             });
         self.browser.motion_focus = focused;
         if let Some(key) = grid_arrow(ui, grid.inner_rect, focused.is_some()) {

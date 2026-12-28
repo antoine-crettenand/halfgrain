@@ -23,15 +23,16 @@ fn label(frame: &egui::FullOutput, name: &str) -> Rect {
 
 fn button(frame: &egui::FullOutput, name: &str) -> Rect {
     let text = label(frame, name);
+    // A modal button may cover a smaller control in the inspector beneath it.
     frame
         .shapes
         .iter()
+        .rev()
         .filter(|shape| shape.clip_rect.contains(text.center()))
-        .filter_map(|shape| match &shape.shape {
+        .find_map(|shape| match &shape.shape {
             egui::Shape::Rect(r) if r.rect.contains(text.center()) => Some(r.rect),
             _ => None,
         })
-        .min_by(|a, b| a.area().total_cmp(&b.area()))
         .unwrap_or_else(|| panic!("Missing button {name}"))
 }
 
@@ -175,9 +176,11 @@ fn toolbar_and_inspector_rows_are_centred() {
         let pixel = label(&frame, "Pixel size");
         let value = label(&frame, "1.0");
         aligned(pixel.center().y, value.center().y);
+        let group = button(&frame, "Pixel size");
+        aligned(group.right(), size.x - design::PANEL_PADDING as f32);
         aligned(
-            button(&frame, "1.0").right(),
-            size.x - design::PANEL_PADDING as f32,
+            group.right() - button(&frame, "1.0").right(),
+            f32::from(design::BOX_PADDING) + design::BORDER,
         );
     }
 }
@@ -326,6 +329,40 @@ fn saved_style_chips_follow_automatic_ink_edits_and_leave_room_for_the_name() {
 }
 
 #[test]
+fn inspector_parameter_frames_line_up_at_every_panel_width() {
+    use halfgrain::engine::{effects::Effect, temporal::MotionKind};
+
+    let mut desk = Desk::new();
+    desk.app.studio.player.open = true;
+    let p = &mut desk.app.store.active.params;
+    p.temporal.kind = MotionKind::Ripple;
+    p.print.enabled = true;
+    p.effects.push(Effect::default());
+    for width in [300., 316., 480.] {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1600.))),
+            ..Default::default()
+        };
+        let mut frame = desk.ctx.run_ui(input, |ui| desk.app.inspector(ui));
+        frame.textures_delta.clear();
+        let margin = f32::from(design::PANEL_PADDING);
+        for (title, control) in [
+            ("Pattern", "Pixel size"),
+            ("Colour", "Inks"),
+            ("Image", "Sharpen"),
+            ("Motion", "Speed"),
+            ("Paper and ink", "Ink density"),
+            ("Glow", "Radius"),
+        ] {
+            let group = button(&frame, control);
+            aligned(group.left(), margin);
+            aligned(group.right(), width - margin);
+            assert!(label(&frame, title).bottom() < group.top(), "{title}");
+        }
+    }
+}
+
+#[test]
 fn browser_content_starts_at_the_same_height_across_tabs() {
     let mut desk = Desk::new();
     desk.app.studio.player.open = true;
@@ -357,6 +394,47 @@ fn browser_content_starts_at_the_same_height_across_tabs() {
             aligned(patterns, top(Tab::Palettes));
             let motion = top(Tab::Motion);
             assert!((patterns - motion).abs() <= 1., "{patterns} vs {motion}");
+        }
+    }
+}
+
+#[test]
+fn browser_frames_group_tiles_and_leave_headings_clear() {
+    let mut desk = Desk::new();
+    desk.app.studio.player.open = true;
+    desk.app.palettes.saved.insert(
+        "Proof".into(),
+        vec![Swatch::new([10; 3]), Swatch::new([240; 3])],
+    );
+    for width in [194., 220., 312., 336.] {
+        for (tab, first, last, heading) in [
+            (
+                Tab::Patterns,
+                "Floyd–Steinberg",
+                "Wave diffusion",
+                "Diffusion",
+            ),
+            (Tab::Palettes, "Lava lamp", "Tilt shift", "Electric nights"),
+            (Tab::Motion, "Off", "Current", "Field"),
+        ] {
+            desk.app.workspace.tab = tab;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+                ..Default::default()
+            };
+            let mut frame = desk.ctx.run_ui(input, |ui| desk.app.sidebar(ui));
+            frame.textures_delta.clear();
+            let grid = button(&frame, first);
+            aligned(grid.width(), width);
+            assert!(grid.contains_rect(label(&frame, last)));
+            assert!(!grid.intersects(label(&frame, heading)));
+            if tab == Tab::Palettes {
+                let saved = button(&frame, "Proof");
+                let image = button(&frame, "Current image");
+                aligned(saved.width(), width);
+                aligned(image.width(), width);
+                assert!(saved.bottom() < grid.top() && grid.bottom() < image.top());
+            }
         }
     }
 }

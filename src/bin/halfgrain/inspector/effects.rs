@@ -397,7 +397,7 @@ impl App {
             })
             .inner;
         if open && p.enabled {
-            parameter_frame(ui).show(ui, |ui| self.print_parameters(ui));
+            parameter_group(ui, |ui| self.print_parameters(ui));
         }
     }
 
@@ -527,7 +527,7 @@ fn effect_row(
         })
         .inner;
     if open {
-        parameter_frame(ui).show(ui, |ui| controls(ui, e, inks));
+        parameter_group(ui, |ui| controls(ui, e, inks));
     }
 
     remove

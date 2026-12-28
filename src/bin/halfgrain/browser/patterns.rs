@@ -21,10 +21,10 @@ impl App {
         let list = widgets::panel_scroll()
             .id_salt("pattern grid")
             .show(ui, |ui| {
-                let gap = design::GRID_GAP;
-                let columns = if ui.available_width() >= 312. { 3 } else { 2 };
+                let columns = grid_columns(ui);
                 let mut remaining = items.as_slice();
                 let sections = TILES.chunk_by(|a, b| a.section == b.section);
+                let mut open = false;
                 for (index, section) in sections.enumerate() {
                     let (items, tail) = remaining.split_at(section.len());
                     remaining = tail;
@@ -34,47 +34,47 @@ impl App {
                         reveal_group(ui, name);
                     }
                     if index != 0 {
-                        ui.separator();
+                        section_gap(ui, open);
                     }
-                    if !heading_row(ui, name, items.len(), selected) {
+                    open = heading_row(ui, name, items.len(), selected);
+                    if !open {
                         continue;
                     }
-                    ui.add_space(design::SEGMENT_GAP);
-                    let side = ((ui.available_width() + gap) / columns as f32 - gap).floor();
-                    for row in items.chunks(columns) {
-                        rows.push(row);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for &a in row {
-                                let image = self.tiles.get(&(id, a)).map(|t| t.id());
-                                let entry = tile_for(a);
-                                let r = tile(ui, image, entry.title, current == a, side);
-                                let r = r.on_hover_ui(|ui| {
-                                    ui.set_max_width(260.);
-                                    ui.strong(a.label());
-                                    ui.label(hint(a));
-                                    if entry.members.len() > 1 {
-                                        ui.weak(format!(
-                                            "{} · {} options in the inspector",
-                                            entry.selector,
-                                            entry.members.len()
-                                        ));
+                    tile_grid(ui, columns, |ui, side| {
+                        for row in items.chunks(columns) {
+                            rows.push(row);
+                            ui.horizontal(|ui| {
+                                for &a in row {
+                                    let image = self.tiles.get(&(id, a)).map(|t| t.id());
+                                    let entry = tile_for(a);
+                                    let r = tile(ui, image, entry.title, current == a, side);
+                                    let r = r.on_hover_ui(|ui| {
+                                        ui.set_max_width(260.);
+                                        ui.strong(a.label());
+                                        ui.label(hint(a));
+                                        if entry.members.len() > 1 {
+                                            ui.weak(format!(
+                                                "{} · {} options in the inspector",
+                                                entry.selector,
+                                                entry.members.len()
+                                            ));
+                                        }
+                                    });
+                                    if ui.is_rect_visible(r.rect) {
+                                        visible.push(a);
                                     }
-                                });
-                                if ui.is_rect_visible(r.rect) {
-                                    visible.push(a);
+                                    if current == a && reveal {
+                                        r.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if r.clicked() {
+                                        choice = Some(a);
+                                    }
+                                    focused |= grid_focus(ui, &r);
+                                    r.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 }
-                                if current == a && reveal {
-                                    r.scroll_to_me(Some(egui::Align::Center));
-                                }
-                                if r.clicked() {
-                                    choice = Some(a);
-                                }
-                                focused |= grid_focus(ui, &r);
-                                r.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            }
-                        });
-                    }
+                            });
+                        }
+                    });
                 }
             });
         self.request_tiles(id, thumb, visible);

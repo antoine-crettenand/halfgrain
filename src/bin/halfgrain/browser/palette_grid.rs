@@ -62,21 +62,7 @@ fn palette_tile(
     } else {
         0.
     };
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        name.to_owned(),
-        egui::FontId::proportional(design::SMALL),
-        colour,
-    );
-    job.wrap.max_width = width - 20. - inset;
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let title = pen.layout_job(job);
-    pen.galley(
-        pos2(rect.left() + inset, strip.bottom() + 4.),
-        title,
-        colour,
-    );
-    pen.text(
+    let count_rect = pen.text(
         pos2(rect.right(), strip.bottom() + 4.),
         egui::Align2::RIGHT_TOP,
         if count == 0 {
@@ -86,6 +72,20 @@ fn palette_tile(
         },
         egui::FontId::monospace(design::SMALL),
         v.weak_text_color(),
+    );
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        name.to_owned(),
+        egui::FontId::proportional(design::SMALL),
+        colour,
+    );
+    job.wrap.max_width = width - inset - count_rect.width() - design::BUTTON_GAP;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let title = pen.layout_job(job);
+    pen.galley(
+        pos2(rect.left() + inset, strip.bottom() + 4.),
+        title,
+        colour,
     );
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, name));
     r.on_hover_ui(|ui| {
@@ -334,15 +334,17 @@ impl App {
             && !self.animating_palette();
         self.update_image_palette(ui, auto && !self.previewing_variations());
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            let image = palette_tile(
-                ui,
-                "Current image",
-                &self.browser.image_palette.inks,
-                ui.available_width(),
-                auto,
-                true,
-            );
-            ui.separator();
+            let image = tile_grid(ui, 1, |ui, width| {
+                palette_tile(
+                    ui,
+                    "Current image",
+                    &self.browser.image_palette.inks,
+                    width,
+                    auto,
+                    true,
+                )
+            });
+            ui.add_space(design::BUTTON_GAP);
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 self.palette_collections(ui, &image);
             });
@@ -365,8 +367,10 @@ impl App {
                 if open {
                     grid.saved(ui, &self.palettes.saved, saved.as_deref());
                 }
+                let mut after_grid = !grid.rows.is_empty();
                 for group in palettes::collections() {
-                    grid.collection(ui, group);
+                    section_gap(ui, after_grid);
+                    after_grid = grid.collection(ui, group);
                 }
                 grid.register(ui, image, None);
                 grid.rows.push(vec![(image.id, None)]);
@@ -446,17 +450,17 @@ impl<'a> PaletteGrid<'a> {
         });
     }
 
-    fn collection(&mut self, ui: &mut Ui, group: &'a palettes::Collection) {
+    fn collection(&mut self, ui: &mut Ui, group: &'a palettes::Collection) -> bool {
         let active = group.palettes.iter().any(|(_, p)| self.current == Some(p));
-        ui.separator();
         if !heading_row(ui, group.name, group.palettes.len(), active) {
-            return;
+            return false;
         }
         let entries = group
             .palettes
             .iter()
             .map(|(name, inks)| (*name, inks.as_slice()));
         self.tiles(ui, entries, |_, _| false);
+        true
     }
 
     fn tiles(
@@ -468,30 +472,26 @@ impl<'a> PaletteGrid<'a> {
         if entries.len() == 0 {
             return;
         }
-        let gap = design::GRID_GAP;
         let columns = if entries.clone().any(|(_, p)| p.len() > 10) {
             1
-        } else if ui.available_width() >= 312. {
-            3
         } else {
-            2
+            grid_columns(ui)
         };
-        let width = ((ui.available_width() + gap) / columns as f32 - gap).floor();
-        ui.add_space(design::SEGMENT_GAP);
-        while entries.len() > 0 {
-            let mut tiles = Vec::with_capacity(columns);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (name, inks) in entries.by_ref().take(columns) {
-                    let r = self.tile(ui, name, inks, width);
-                    tiles.push((r.id, Some(inks)));
-                    if remove_requested(&r, name) {
-                        self.remove = Some(name.to_owned());
+        tile_grid(ui, columns, |ui, width| {
+            while entries.len() > 0 {
+                let mut tiles = Vec::with_capacity(columns);
+                ui.horizontal(|ui| {
+                    for (name, inks) in entries.by_ref().take(columns) {
+                        let r = self.tile(ui, name, inks, width);
+                        tiles.push((r.id, Some(inks)));
+                        if remove_requested(&r, name) {
+                            self.remove = Some(name.to_owned());
+                        }
                     }
-                }
-            });
-            self.rows.push(tiles);
-        }
+                });
+                self.rows.push(tiles);
+            }
+        });
     }
 }
 
